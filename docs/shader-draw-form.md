@@ -3799,7 +3799,8 @@ compute, and drawn from what the waves exported.
    **The rule:** an entry whose HLSL is at least
    `ANACONDA_DXC_LEAST_BYTES` (1 MiB by default, 512 KiB since step 37;
    0 none, 1 every entry)
-   is compiled by DXC at `-HV 2021 -O0 -Gis` for the 6.0 profile of its stage
+   is compiled by DXC at `-HV 2021 -O0 -Gis` (`-HV 2018` since step 137)
+   for the 6.0 profile of its stage
    (`cs_6_0`, `vs_6_0`, `ps_6_0`, `gs_6_0`), into DXIL for the same root
    signatures; every other entry by FXC as before. The choice is made in
    `compiled`, by the text's length alone, so it is the same every run
@@ -3851,7 +3852,8 @@ compute, and drawn from what the waves exported.
    guards rely on `||` not evaluating its right side, which HLSL 2021
    gives; the version is pinned with `-HV 2021` because a compiler whose
    default is older evaluates both sides, and a compiler that does not
-   know 2021 fails the probe, so DXC then counts as not available. Not built: a second compile at -O3 swapped in
+   know 2021 fails the probe, so DXC then counts as not available (since
+   step 137 it is pinned to 2018, and the guards no longer rely on it). Not built: a second compile at -O3 swapped in
    later; the whole corpus through DXC.
 
    Proof: compiled and unit tested (the threshold and its 0, the switch
@@ -3920,7 +3922,7 @@ compute, and drawn from what the waves exported.
    error ("source register relative index temp register ... uninitialized").
    So cases share a function only once their text is
    `SHARE_LEAST_BYTES` (1 MiB) or more (whole waves from 128 KiB, steps
-   73 and 77; an entry given eight regions to read from the first byte,
+   73 and 77; a vertex or pixel entry from 256 KiB, step 137; an entry given eight regions to read from the first byte,
    steps 86 and 93); below it each case keeps a
    function of its own with its literals, through the same rows table.
    In that run the large entry came to 436,555 chars, compiled by DXC in
@@ -5022,7 +5024,7 @@ compute, and drawn from what the waves exported.
     `region_header`, `region_place` and `region_load`, one expression of
     a region's number each; `mem_dword` and `mem_place`
     (regions_wide.hlsl, the only prelude text kept twice until
-    regions_read.hlsl, step 86) loop over
+    regions_read.hlsl, step 86; one text again since step 137) loop over
     `MEMORY_REGIONS` with `[unroll]`, the last region first, so the
     first region that gives an address wins; `region_load` reads each
     region but `n` at index 0, so a compiler that does not fold `n`
@@ -5069,7 +5071,7 @@ compute, and drawn from what the waves exported.
     times, and `anaconda-measure` before and after. **Not taken:** a loop over
     the headers that is not unrolled, with one switch for the load
     (fewer tests to compile, more run time; a candidate for the wide
-    entry only if its compiles hurt); a UAV array indexed with
+    entry only if its compiles hurt: taken in step 137); a UAV array indexed with
     `NonUniformResourceIndex` (needs shader model 5.1, and the FXC
     profile is 5.0); sizing the wide entry by the slots a program names
     (the rows give only an upper bound, and each size is one more shape
@@ -5449,7 +5451,7 @@ compute, and drawn from what the waves exported.
     rule that reads records by root constant on the CPU can give it a
     region (an inference from the stop names and earlier disassembly
     notes, not read again). The likely next step: the wide prelude
-    (`regions_wide.hlsl`) reports the first address not given, and the
+    (`regions_wide.hlsl` then) reports the first address not given, and the
     resolver learns that commit per program for later dispatches; not
     designed here.
 
@@ -7830,7 +7832,7 @@ compute, and drawn from what the waves exported.
     `COMPUTE_SHARE_LEAST_BYTES` (128 KiB). Step 31's reasons for 1 MiB
     do not hold there: a compute entry's registers are in a buffer, so
     an index read from a table makes no indexed temporary. Draw and lane
-    entries keep 1 MiB for those reasons, but for those step 93 gives eight
+    entries keep 1 MiB for those reasons (256 KiB since step 137), but for those step 93 gives eight
     regions, which share in spite of them; mesh waves entries, which have
     no table buffers (step 36), kept it until step 77. Both of a
     program's entries
@@ -8649,7 +8651,8 @@ compute, and drawn from what the waves exported.
     read, the root view and the tables already take three regions and the
     buffers more, so an entry of three, as a compute program starts with,
     would be compiled, found short and compiled again. The waves
-    have a lowering (`lower_mesh`), a prelude text (`regions_read.hlsl`) and a
+    have a lowering (`lower_mesh`), a prelude text (`regions_read.hlsl`,
+    every entry's `regions.hlsl` since step 137) and a
     root signature (`mesh_root_signature`, 21 of 64 dwords, 26 since step
     134) of their own.
     The texts of plain draws, of the assembly and pixel entries and of every
@@ -8665,7 +8668,8 @@ compute, and drawn from what the waves exported.
     whatever their case text, while their constant arrays fit the 62 KiB of
     step 77. And `mem_dword` has its eight tests written out
     (`mesh::try_regions`), not in the unrolled loop of a wide compute entry,
-    over which DXC takes far longer. Measured with DXC (`cs_6_0`, `-O0`) under
+    over which DXC takes far longer (one loop, not unrolled, for every entry
+    since step 137). Measured with DXC (`cs_6_0`, `-O0`) under
     Wine in a container: the mesh tests' program after 30, 60 and 100 buffer
     loads, its DXIL and the time to compile it.
 
@@ -9364,8 +9368,8 @@ compute, and drawn from what the waves exported.
     vertex entry that stores, since step 130. So whoever
     keeps an entry by its container and targets needs no more to tell the two
     forms apart. An entry of eight regions has step 86's read-only form
-    (`regions_read.hlsl`, t0, t3 and t71 to t76); nothing in the HLSL files
-    changed.
+    (`regions_read.hlsl`, `regions.hlsl` since step 137; t0, t3 and t71 to
+    t76); nothing in the HLSL files changed.
 
     A pixel that needs its neighbours runs as its quad (step 91) all the
     same. Its rows say how many regions it reads and its program how many
@@ -9403,7 +9407,8 @@ compute, and drawn from what the waves exported.
     the next, is read slot by slot. This is for mesh draws too.
 
     **Shared functions, against a written rule.** Steps 31 and 73 keep a draw
-    entry's functions unshared below 1 MiB of case text, as its registers are
+    entry's functions unshared below 1 MiB of case text (256 KiB since step
+    137), as its registers are
     an array and not a buffer: an index read from a table makes indexed
     temporaries, slower on the GPU, and FXC once failed on such a pixel
     entry. Steps 77 and 86 could share since a wave's registers are in a
@@ -11751,7 +11756,8 @@ compute, and drawn from what the waves exported.
      its rows name (step 93), and may write one of them, which its launch block
      names after all else but the images (`give_written`). It writes that one
      through a buffer of its own (u1), and reads it through the same buffer, so
-     a vertex loads back what it stored (`regions_stored.hlsl`). An address is
+     a vertex loads back what it stored (`regions_stored.hlsl`, a part of
+     `region_load` since step 137). An address is
      answered by the same region as in a load; when that is not the region it
      may write, the store stops by name. Only stores of whole dwords run
      (`store::VERTEX_WRITE`).
@@ -12102,8 +12108,8 @@ compute, and drawn from what the waves exported.
      when taken out, but the two barriers round a dispatch, which that adapter
      does not need. In those runs, and in no other, each region is read before
      the test of it, as that adapter reads an address all lanes share also in
-     a branch that no lane took. Not run on WARP, in the game or on a real
-     card.
+     a branch that no lane took. The seven tests passed on WARP too, in 1.5 to
+     4.7 s each. Not run in the game or on a real card.
 
      **To read from the next run:** the line above, where `replaced` and the
      commits left out should stay 0 and `learned` go level after the first
@@ -12132,3 +12138,91 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** no line `rows name ..., past the 512 slots
      read of a table`, and what stops programs 1040, 1042 and 1043 next.
+
+137. Built, entries that DXC compiles two to sixty times as fast. Some of
+     the scene's programs are long, and each is compiled once, on this machine
+     and on every other. DXC's own times by pass (`-ftime-report`) showed that
+     little of it goes to the program: most goes to two passes that go over a
+     whole entry again and again, once for each loop they unroll ("Dxil Loop
+     Unroll") and for each branch whose value is not used ("Dxil Erase Dead
+     Region"). By then every helper has been put in every place that calls it.
+
+     **Three cuts.**
+
+     - **Regions are read by one loop that is not unrolled, in one text for
+       every entry** (`regions.hlsl`). A wide compute entry had two unrolled
+       loops over its eight regions in each function that reads or writes
+       memory (step 46), and a mesh draw's waves and wide lanes had the eight
+       tests written out (step 86). Now a loop ends at the first region that
+       gives the address, and the dword is then read from that one
+       (`region_load`, a chain of branches by the region's number). What is
+       given is the same: the first region wins, a 32-bit address asks the low
+       regions alone, and a vertex that stores reads that region through the
+       buffer that writes it. `regions_wide.hlsl`, `regions_read.hlsl` and
+       `regions_stored.hlsl` are gone, and so is the editing of the text for
+       entries that learn: `mem_dword_in` is every entry's. A load or store of
+       a lane also looks at the memory once, whether its descriptor is raw or
+       has records (`lane_at`), where it had a look for each.
+     - **HLSL 2018 in place of 2021.** From 2021 on `?:`, `&&` and `||` are
+       branches. In 2018 both sides are evaluated, as FXC does, so the
+       compiler has hundreds of branches fewer. The text may no longer lean on
+       a side not being evaluated: each read of the state or the memory that
+       could lie out of bounds is now in an `if`, and a divisor is never 0.
+     - **A vertex's or pixel's lane shares functions from 256 KiB of cases**
+       (`LANE_SHARE_LEAST_BYTES`, proposed), not 1 MiB. Below the bound each
+       instruction keeps a function of its own, and a pixel of 862
+       instructions just under 1 MiB had that many.
+
+     **Measured,** DXC 1.9 as the host calls it, on programs made up of the
+     scene's opcodes in their own shares, each opcode's encodings from the
+     tests (processor time of the whole call, the best of three, before the
+     best of two, on a cloud machine):
+
+     | entry | before | now |
+     |---|---|---|
+     | compute, 2,765 dwords of all opcodes, three regions | 7.0 s, 705,940 bytes | 2.4 s, 532,856 bytes |
+     | the same, eight regions | 22.2 s, 1,101,036 bytes | 2.9 s, 609,992 bytes |
+     | compute, 169 dwords of stores and atomics, three regions | 2.6 s, 693,356 bytes | 1.2 s, 403,320 bytes |
+     | the same, eight regions | 87.6 s, 1,570,592 bytes | 1.4 s, 440,432 bytes |
+     | compute, 1,273 dwords of a draw's opcodes, eight regions | 5.6 s, 528,756 bytes | 1.3 s, 350,064 bytes |
+     | the waves of a mesh draw, the same dwords | 2.9 s, 506,376 bytes | 1.4 s, 350,968 bytes |
+     | pixel, the same, two regions, unshared before | 37.8 s, 1,631,176 bytes | 1.4 s, 290,008 bytes |
+     | pixel, the same, eight regions | 3.2 s, 507,976 bytes | 1.7 s, 350,612 bytes |
+
+     FXC takes about as long as before: a sixteenth of the tests' programs
+     126 s before and 136 s now, which ran beside other work.
+
+     **What it costs, not measured:** the GPU's time. A loop that ends early
+     runs fewer tests than eight written out, but a loop has a cost of its
+     own. A shared function in a vertex or pixel entry reads its registers at
+     indices from a table, which makes indexed temporaries; that was the
+     reason for 1 MiB. Every entry's text changed, so every entry is compiled
+     once more; no run was made since step 123, whose entries were new too.
+     **Where DXC is missing** (or `ANACONDA_DXC_LEAST_BYTES` is 0) a vertex or
+     pixel entry that shares only since this step may hold more than the 4,096
+     constant values FXC takes, as a wide one may since step 93: it is then
+     refused by name, where FXC compiled it before. The pixel above would be.
+     Image accesses cost little (16 of them under half a second) and were left.
+     The typed loads' and stores' helpers are now the largest part left.
+
+     No switch and no hatch: nothing is skipped or approximated.
+
+     **Proof:** unit tested: the text of each kind of entry, that it reads
+     each of its regions once, and the two bounds for sharing. On a software
+     adapter in a container, built with FXC and then with DXC: the tests of
+     compute passes, draws, mesh draws and the resolver; and built with FXC,
+     every instruction's. All have the results they had. Seen failing when
+     taken out: the low regions alone for a 32-bit address, the first region
+     winning, the read of the second and of the last region, the place of a
+     write, which region a vertex writes and that it is read back, the bound
+     of an address that is reported, a raw descriptor apart from one of
+     records, a load and a store past a raw one's bound (two programs new in
+     the tests, as none asked that), and the permute of bytes written out.
+     Not seen failing: the divisor of 0, whose result no compiler promises;
+     and the reported address of a vertex buffer that runs past the top of
+     the address space, which no draw is given. Not run on WARP, in the game
+     or on a real card.
+
+     **To read from the next run:** the compile times in the log beside run
+     339's, above all of the programs over 10 s; the time the driver takes for
+     their pipelines; the frame time of the scene, for the indexed temporaries.

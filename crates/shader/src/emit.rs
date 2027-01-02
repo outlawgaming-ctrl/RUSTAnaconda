@@ -119,7 +119,7 @@ const TOWARD_ZERO: &str = "ld(HALF_TOWARD_ZERO) != 0u";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
 
-/// Where `mem_place`, `buffer_place` and `indexed_place` (prelude.hlsl)
+/// Where `mem_place` (regions.hlsl) and `lane_place` (prelude_rest.hlsl)
 /// put a written dword, as their y: no region gives it, the first region,
 /// the second, out of range and not written, out of range and straddling
 /// `num_records` bytes, or the third region (a compute program's only).
@@ -138,7 +138,7 @@ pub(crate) const PLACES: [(&str, usize); 6] = [
 const REGION_PLACES: [&str; 3] = ["PLACE_FIRST", "PLACE_SECOND", "PLACE_THIRD"];
 
 /// The `PLACE_` constant a write to region `n` is given (`mem_place`,
-/// prelude.hlsl): [`REGION_PLACES`]' for the first three, then
+/// regions.hlsl): [`REGION_PLACES`]' for the first three, then
 /// `PLACE_REGIONn` ([`later_places`]).
 pub(crate) fn region_place(n: usize) -> String {
     REGION_PLACES
@@ -163,7 +163,7 @@ pub(crate) fn later_places(regions: usize) -> impl Iterator<Item = (String, usiz
 }
 
 /// Each of the first `regions` memory regions a write may name, by its
-/// place and its buffer, in the order `mem_place` (prelude.hlsl) gives
+/// place and its buffer, in the order `mem_place` (regions.hlsl) gives
 /// them: a compute program's (`compute::written_memory`).
 pub(crate) fn written_regions(regions: usize) -> impl Iterator<Item = (String, String)> {
     (0..regions).map(|n| (region_place(n), region_buffer(n)))
@@ -359,21 +359,26 @@ struct Record {
 }
 
 impl Record {
-    /// The HLSL of the descriptor's lines, its refusal (from 1, or 0)
-    /// and an access: `record`, through the record's helpers, with
-    /// `idxen`; without it `raw` through a raw shape (`base`,
-    /// `descriptor_base`'s) and `record` through any other descriptor.
-    fn or_raw(&self, raw: &str, record: String) -> (String, String, String) {
+    /// The HLSL of the descriptor's line, `base`: with `idxen` none (z 0),
+    /// without it a raw shape's (`descriptor_base`) or none; and of its
+    /// refusal (from 1, or 0).
+    fn descriptor(&self) -> (String, String) {
         let first = self.first;
         let why = format!("indexed_refusal({first}u)");
         if self.indexed {
-            return (String::new(), why, record);
+            return ("uint4 base = uint4(0u, 0u, 0u, 0u);\n".to_string(), why);
         }
         (
             format!("uint4 base = descriptor_base({first}u);\n"),
             format!("(base.z != 0u ? 0u : {why})"),
-            format!("(base.z != 0u ? {raw} : {record})"),
         )
+    }
+
+    /// The HLSL of one of prelude_rest.hlsl's `lane_` helpers, `helper`, of
+    /// the dword at `at`: of `base` where that is a buffer, else of the
+    /// record.
+    fn of(&self, helper: &str, at: &str) -> String {
+        format!("{helper}(base, {}u, {}, {at})", self.first, self.index)
     }
 }
 
@@ -589,7 +594,7 @@ pub(crate) struct Emitter<'a> {
     /// Whether a gather was lowered with that value.
     pub(crate) gathers: bool,
     /// Whether cases alike in all but their literals share a function
-    /// whatever the program's size (`crate::SHARE_LEAST_BYTES`,
+    /// whatever the program's size (`crate::LANE_SHARE_LEAST_BYTES`,
     /// `crate::COMPUTE_SHARE_LEAST_BYTES`).
     pub(crate) share_always: bool,
     /// Whether shape tables past `crate::STATIC_SHAPE_BYTES` are read from
@@ -706,9 +711,9 @@ impl<'a> Emitter<'a> {
     /// shader's (docs/shader-draw-form.md §12.4
     /// step 86), and a vertex's or pixel's whose launch names a table after
     /// the first (step 93) or the view heap (step 104). Its cases share
-    /// functions however small the program: a case that loads tests eight
-    /// regions, so a function for each instruction comes to twice the code it
-    /// had with two.
+    /// functions however small the program, since eight regions' tests written
+    /// out at each load came to twice the code of two. They are one loop now
+    /// (step 137); whether such an entry still needs it is not measured.
     pub(crate) fn wide(self, wide: bool) -> Self {
         match wide {
             true => Emitter {
@@ -1184,10 +1189,8 @@ impl<'a> Emitter<'a> {
         // The descriptor's checks are numbered as the refusals they give.
         let refusals = [&INDEXED_REFUSALS[..], &[NOT_GIVEN, SELECTS_ONE, STRADDLES]].concat();
         let record = self.record(first, load.index_vgpr);
-        let (descriptor, why, read) = record.or_raw(
-            "buffer_dword(base, at)",
-            format!("indexed_dword({first}u, {}, at, i)", record.index),
-        );
+        let (descriptor, why) = record.descriptor();
+        let read = record.of("lane_dword", "at, i");
         let number = |refusal| refusal_number(&refusals, refusal);
         let (not_given, selects_one, straddles) =
             (number(NOT_GIVEN), number(SELECTS_ONE), number(STRADDLES));
@@ -1276,19 +1279,12 @@ impl<'a> Emitter<'a> {
         };
         let mut refusals = [&INDEXED_REFUSALS[..], &[NOT_GIVEN, STRADDLES]].concat();
         let record = self.record(first, place.index_vgpr);
-        let index = &record.index;
-        let (descriptor, why, placed) = record.or_raw(
-            "buffer_place(base, at)",
-            format!("indexed_place({first}u, {index}, at)"),
-        );
+        let (descriptor, why) = record.descriptor();
+        let placed = record.of("lane_place", "at");
         // Whether dword `i`'s range is the same without the SGPR offset
         // (`memory::soffset_place`): its range code at `unshifted`.
-        let (_, _, unshifted_range) = record.or_raw(
-            "buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES)",
-            format!(
-                "indexed_at({first}u, {index}, at).z == indexed_at({first}u, {index}, unshifted).z"
-            ),
-        );
+        let [range, unshifted] = ["at", "unshifted"].map(|at| record.of("lane_at", at) + ".z");
+        let unshifted_range = format!("{range} == {unshifted}");
         if write.returns {
             refusals.push(ATOMIC_RETURN);
         }
@@ -1477,7 +1473,7 @@ impl<'a> Emitter<'a> {
     /// names and gives the dword as it was, added to the program's tables
     /// the first time an instruction needs it. It writes through
     /// `RWByteAddressBuffer`'s atomics, whose signed minimum and maximum
-    /// are the forms given an `int` (lib.rs, WRITTEN_MEMORY).
+    /// are the forms given an `int` (`compute::written_memory`).
     fn atomic_function(&mut self, atomic: Atomic) -> String {
         let (method, value, signed) = interlocked(atomic);
         let name = format!("memory_{}", format!("{atomic:?}").to_lowercase());
@@ -3347,7 +3343,7 @@ static const uint LAUNCH_BUFFER_VERTICES = {LAUNCH_BUFFER_VERTICES}u;
 uint2 fetch_dword(uint2 base, uint bytes)
 {{
 uint2 address = add_pair(base, bytes);
-return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);
+return mem_dword_in(address, address.y >= base.y);
 }}
 "
     );

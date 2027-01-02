@@ -26,6 +26,16 @@ const SMALL: &str = "RWByteAddressBuffer waves : register(u0);
 /// An entry that names a variable it never declares.
 const WRONG: &str = "[numthreads(1, 1, 1)] void main() { undeclared_name = 1; }";
 
+/// An entry whose `?:` chooses by a vector, which HLSL 2021 refuses: there
+/// `?:` is a branch. The host compiles for 2018, where it reads both sides
+/// as FXC does (docs/shader-draw-form.md §12.4 step 137).
+const BY_VECTOR: &str = "RWByteAddressBuffer waves : register(u0);
+[numthreads(1, 1, 1)] void main(uint3 at : SV_GroupID)
+{
+uint2 given = at.xy == at.yz ? at.xy : uint2(1u, 2u);
+waves.Store2(0, given);
+}";
+
 #[test]
 fn dxc_is_loaded_at_first_use_and_its_entry_becomes_a_warp_compute_pipeline() {
     // SAFETY: only asks whether a module is loaded.
@@ -43,6 +53,7 @@ fn dxc_is_loaded_at_first_use_and_its_entry_becomes_a_warp_compute_pipeline() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = compute_root_signature(gpu.device(), COMPUTE_REGIONS_FIRST, false).unwrap();
     compute_pipeline(gpu.device(), &root, &code).unwrap();
+    dxc.compile(BY_VECTOR, "main", "cs_6_0").unwrap();
     let e = dxc.compile(WRONG, "main", "cs_6_0").unwrap_err();
     assert!(e.contains("undeclared_name"), "{e}");
 }

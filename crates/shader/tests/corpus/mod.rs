@@ -1298,6 +1298,36 @@ pub const FLOWS: &[&[u32]] = &[
         0x0400_0400,
         ENDPGM,
     ],
+    // The last dword in a bound of 16 bytes, which a lane loads, and the one
+    // past it, which a raw descriptor does not give; a record's out-of-range
+    // dword would read 0.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_0390, // s_mov_b32 s2, 16
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0xe030_000c, // buffer_load_dword v2, off, s[0:3], 0 offset:12
+        0x8000_0200,
+        0xe030_0010, // buffer_load_dword v3, off, s[0:3], 0 offset:16
+        0x8000_0300,
+        ENDPGM,
+    ],
+    // The same of a store, which a record would drop past the bound.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_0390, // s_mov_b32 s2, 16
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0xe070_000c, // buffer_store_dword v4, off, s[0:3], 0 offset:12
+        0x8000_0400,
+        0xe070_0010, // buffer_store_dword v5, off, s[0:3], 0 offset:16
+        0x8000_0500,
+        ENDPGM,
+    ],
     // Byte offsets through a host view's structured record (stride 16,
     // OOB_SELECT 1, compute replay plan D): without idxen the index is 0,
     // so with one record every load reads at its offset, past the stride

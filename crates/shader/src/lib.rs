@@ -169,21 +169,25 @@ pub const FXC_SHAPE_ENTRIES: usize = 3072;
 /// §12.4 step 36). Half that, so the prelude's and the instructions' own
 /// tables keep a static entry far from it.
 pub const STATIC_SHAPE_BYTES: usize = 32 << 10;
-/// The bytes of case text from which cases alike in all but their
-/// literals share one function (`shape`). A shared function reads its
-/// registers at indices from a table, which FXC compiles to indexed
-/// temporaries: slower on the GPU, and FXC has failed with an internal
-/// error on one such pixel entry. Below this every case keeps a function
-/// of its own with its literals, as before; above it the text of one
-/// function per instruction grows past what compilers and drivers take.
+/// The bytes of case text from which the cases of a vertex's or pixel's lane
+/// that are alike in all but their literals share one function (`shape`).
+/// A shared function reads its registers at indices from a table, which a
+/// compiler makes indexed temporaries of: slower on the GPU, by how much is
+/// not measured, and FXC has failed with an internal error on one such pixel
+/// entry. So below this every case keeps a function of its own with its
+/// literals. Above it DXC takes two to eight times as long over those, and
+/// they come to more than the 450 KB of code past which a driver's time for
+/// one pipeline rises faster than its size (docs/shader-draw-form.md §12.4
+/// steps 73 and 137).
 /// Whole waves have their own bound, [`COMPUTE_SHARE_LEAST_BYTES`], and a
 /// wide vertex or pixel entry ([`LaneLaunch::wide`]) shares below this one
-/// in spite of it: eight regions written out in each case's own function
-/// came to 636 KB of code for a pixel of 216 dwords, shared to 132 KB
-/// (docs/shader-draw-form.md §12.4 step 93). What the indexed temporaries
-/// cost the GPU there is not measured.
+/// (step 93).
+pub const LANE_SHARE_LEAST_BYTES: usize = 1 << 18;
+/// The bytes of case text from which every entry shares functions, though
+/// its tables are past [`STATIC_ARRAY_BYTES`]: the text of a function for
+/// each instruction is past what compilers and drivers take.
 pub const SHARE_LEAST_BYTES: usize = 1 << 20;
-/// [`SHARE_LEAST_BYTES`] for whole waves, which run in a compute entry: a
+/// [`LANE_SHARE_LEAST_BYTES`] for whole waves, which run in a compute entry: a
 /// compute program's; a mesh pass's of eight regions share below it too
 /// ([`lower_mesh`]). Its registers are in a buffer, so
 /// an index read from a table makes no indexed temporary, and a driver's
@@ -192,7 +196,7 @@ pub const SHARE_LEAST_BYTES: usize = 1 << 20;
 pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 /// The most bytes of constant arrays, its shape tables and its
 /// instructions' own, with which an entry that has no table buffers, a
-/// mesh pass's or a wide vertex or pixel entry, shares functions under
+/// mesh pass's or a vertex or pixel entry, shares functions under
 /// [`SHARE_LEAST_BYTES`]: a driver takes 64 KiB in a compute pipeline
 /// (§12.4 step 36), and the prelude's take less than the 2 KiB left.
 /// Whether it takes more in a graphics pipeline is not known.
@@ -280,71 +284,27 @@ const NO_REASON: &str = "(not a reason)";
 /// text a lowered shader and a setup geometry entry share
 /// (docs/shader-draw-form.md §11.5).
 pub(crate) const FLOAT: &str = include_str!("float.hlsl");
-/// The helpers every lowered shader starts with, its memory reads
-/// (`regions.hlsl`) for at most three regions. Its comment that the block
-/// of a wave given two regions holds no third header is out of date: a mesh
-/// draw's does, and a plain draw's with one wide stage, which the other
-/// stage's entry does not read. It stays, as a changed byte of an entry
-/// misses the compilers' and drivers' caches.
-const PRELUDE: &str = concat!(
-    include_str!("float.hlsl"),
-    include_str!("prelude.hlsl"),
-    include_str!("regions.hlsl"),
-    include_str!("prelude_rest.hlsl")
-);
-/// [`PRELUDE`] for a wide compute entry ([`lower_compute_wide`]): its
-/// memory reads loop over every region (`regions_wide.hlsl`), then search
-/// the table of its program's learned commits (`learned.hlsl`). The prelude
-/// is in files of its parts so that [`PRELUDE`] stays the text every other
-/// entry had before the wide count, byte for byte (§12.4 step 46).
-const PRELUDE_WIDE: &str = concat!(
-    include_str!("float.hlsl"),
-    include_str!("prelude.hlsl"),
-    "#if __SHADER_TARGET_MAJOR >= 6
-// Dword `at` of the list of learned commits, in the launch block.
+/// The helpers every lowered shader starts with, before the functions that
+/// reach its memory regions ([`region_functions`]).
+const PRELUDE: &str = concat!(include_str!("float.hlsl"), include_str!("prelude.hlsl"));
+/// The memory reads and the writes' places of every lowered shader, over
+/// the regions it declares (§12.4 step 137).
+const REGIONS: &str = include_str!("regions.hlsl");
+/// The helpers of every lowered shader that read through [`REGIONS`], before
+/// the program's own text.
+const PRELUDE_REST: &str = include_str!("prelude_rest.hlsl");
+/// Where an entry that learns reads dword `at` of the list of learned
+/// commits: a compute entry in its launch block, and a draw's in a buffer
+/// that every draw reads.
+const COMPUTE_LEARNED_WORD: &str = "#if __SHADER_TARGET_MAJOR >= 6
 uint learned_word(uint at)
 {
     return launch[LAUNCH_LEARNED + at];
 }
 #endif
 
-",
-    include_str!("learned.hlsl"),
-    include_str!("regions_wide.hlsl"),
-    include_str!("prelude_rest.hlsl")
-);
-/// [`PRELUDE`] for a mesh shader's waves ([`lower_mesh`]) and for a wide
-/// vertex or pixel entry ([`LaneLaunch::wide`]), which are given as many
-/// regions as a wide compute entry and write none (`regions_read.hlsl`,
-/// §12.4 steps 86 and 93; its comment names the mesh shader's waves alone
-/// and stays, as [`PRELUDE`]'s does). [`TRY_REGIONS`] in it stands
-/// for the steps that try each region ([`mesh::try_regions`]).
-const PRELUDE_READ: &str = concat!(
-    include_str!("float.hlsl"),
-    include_str!("prelude.hlsl"),
-    include_str!("regions_read.hlsl"),
-    include_str!("prelude_rest.hlsl")
-);
-/// [`PRELUDE_READ`] for a wide vertex entry that stores
-/// ([`LaneLaunch::stores`]): it may write one of the regions it reads
-/// (`regions_stored.hlsl`, §12.4 step 130).
-const PRELUDE_STORED: &str = concat!(
-    include_str!("float.hlsl"),
-    include_str!("prelude.hlsl"),
-    include_str!("regions_stored.hlsl"),
-    include_str!("prelude_rest.hlsl")
-);
-/// The text [`PRELUDE_READ`] and [`PRELUDE_STORED`] end with, before which
-/// that of an entry that learns ([`LaneLaunch::learns`]) has its own
-/// `mem_dword`.
-const PRELUDE_REST: &str = include_str!("prelude_rest.hlsl");
-/// What an entry that learns has for it: the table of learned commits and a
-/// `mem_dword` that reads it where no region gives the dword (§12.4 step
-/// 134).
-const LEARNED_DWORD: &str = concat!(
-    "#if __SHADER_TARGET_MAJOR >= 6
-// Dword `at` of the list of learned commits, which every draw reads: in a
-// buffer of its own, and not in each one's launch block.
+";
+const DRAWS_LEARNED_WORD: &str = "#if __SHADER_TARGET_MAJOR >= 6
 StructuredBuffer<uint> learned_list : register(t0, space2);
 uint learned_word(uint at)
 {
@@ -352,38 +312,16 @@ uint learned_word(uint at)
 }
 #endif
 
-",
+";
+/// What an entry that learns has after [`REGIONS`]: the table of learned
+/// commits, and the `mem_dword` that reads it where no region gives the
+/// dword (§12.4 steps 123 and 134).
+const LEARNED_DWORD: &str = concat!(
     include_str!("learned.hlsl"),
     include_str!("regions_learned.hlsl")
 );
-/// How an entry that learns asks for a dword that may lie past its buffer's
-/// bound, where the load reads 0, or stops whatever is learned: reported, its
-/// address would hide one that a commit can be learned for.
-const MEMORY_DWORD_IN: &str =
-    "// mem_dword's, which notes no miss of an address not `within` its bounds.
-uint2 mem_dword_in(uint2 address, bool within)
-{
-    uint before = missed_set;
-    uint2 dword = mem_dword(address);
-    missed_set = within ? missed_set : before;
-    return dword;
-}
-
-";
-/// The calls in [`PRELUDE_REST`] of a dword that may lie past its bound, and
-/// what an entry that learns has for each.
-const DWORDS_IN_BOUNDS: [(&str, &str); 2] = [
-    (
-        "mem_dword(byte_address(buffer.xy, at))",
-        "mem_dword_in(byte_address(buffer.xy, at), buffer_holds(buffer, at, DWORD_BYTES))",
-    ),
-    ("mem_dword(at.xy)", "mem_dword_in(at.xy, at.z == RANGE_IN)"),
-];
-/// The name the regions' own `mem_dword` takes there.
+/// The name [`REGIONS`]' own `mem_dword` takes there.
 const REGION_DWORD: &str = "uint2 region_dword(uint2 address)";
-/// What [`PRELUDE_READ`] and [`PRELUDE_STORED`] hold in place of the steps
-/// that try each region.
-const TRY_REGIONS: &str = "TRY_REGIONS;";
 /// Spaces a nested block is indented by.
 const INDENT: usize = 4;
 
@@ -674,6 +612,17 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let holds_quads = emitter.holds_quads();
     let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
     let learns = wide && emitter.learns;
+    let regions = if emitter.writable || wide {
+        emitter.regions
+    } else {
+        READ_REGIONS
+    };
+    // Where a wide draw's launch block says how many of its regions answer a
+    // 32-bit address (regions.hlsl); every region of the others does.
+    let low_regions = match wide && !emitter.writable {
+        true => state::launch_region(regions),
+        false => 0,
+    };
     let layout = emitter.layout;
     let launched = layout.lanes();
     // A compute program's default and wide entries have the same cases, so
@@ -682,7 +631,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let least = if launched == emitter.wave.lanes() {
         COMPUTE_SHARE_LEAST_BYTES
     } else {
-        SHARE_LEAST_BYTES
+        LANE_SHARE_LEAST_BYTES
     };
     let shaped = |share| {
         shape::shaped(
@@ -696,7 +645,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let own_entries = array_entries(&emitter.tables) + array_entries(&own_data);
     let share = emitter.share_always || case_bytes >= least;
     let shaped = match shaped(share) {
-        // shortcut: a mesh pass's or a wide vertex or pixel entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
+        // shortcut: a mesh pass's or a vertex or pixel entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
         shared
             if share
                 && !emitter.table_buffers
@@ -742,6 +691,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("LAUNCH_REGION", LAUNCH_REGION),
         ("LAUNCH_REGION1", LAUNCH_REGION1),
         ("LAUNCH_REGION2", LAUNCH_REGION2),
+        ("REGION_DWORDS", REGION_DWORDS),
+        ("LAUNCH_LOW_REGIONS", low_regions),
         ("WAVE_DWORDS", layout.wave_dwords()),
         ("STEP_LIMIT", step_limit as usize),
         ("ENDED", Status::ENDED as usize),
@@ -795,34 +746,26 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
             true => COMPUTE_LEARNED,
             false => DRAWS_LEARNED,
         };
-        let places = [
-            ("LEARNED_MOST", most),
-            ("REGION_DWORDS", REGION_DWORDS),
-            ("LAUNCH_LEARNED", LAUNCH_LEARNED),
-        ];
+        let places = [("LEARNED_MOST", most), ("LAUNCH_LEARNED", LAUNCH_LEARNED)];
         // A draw's launch block holds no list of them.
-        let places = &places[..if emitter.writable { 3 } else { 2 }];
+        let places = &places[..if emitter.writable { 2 } else { 1 }];
         for (name, value) in places {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
     }
-    let tried = || mesh::try_regions(emitter.regions, emitter.stores);
-    let mut program = match (wide, emitter.writable) {
-        (true, true) => PRELUDE_WIDE.to_string(),
-        (true, false) if emitter.stores => PRELUDE_STORED.replace(TRY_REGIONS, &tried()),
-        (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &tried()),
-        (false, _) => PRELUDE.to_string(),
-    };
+    let mut program = PRELUDE.to_string();
+    program += &region_functions(regions, emitter.writable, wide && emitter.stores);
     if learns {
-        let rest = program.split_off(program.len() - PRELUDE_REST.len());
-        if !emitter.writable {
-            program = program.replacen(MEMORY_DWORD, REGION_DWORD, 1) + LEARNED_DWORD;
-        }
-        program += MEMORY_DWORD_IN;
-        program += &DWORDS_IN_BOUNDS
-            .iter()
-            .fold(rest, |rest, (any, within)| rest.replacen(any, within, 1));
+        program += &REGIONS.replacen(MEMORY_DWORD, REGION_DWORD, 1);
+        program += match emitter.writable {
+            true => COMPUTE_LEARNED_WORD,
+            false => DRAWS_LEARNED_WORD,
+        };
+        program += LEARNED_DWORD;
+    } else {
+        program += REGIONS;
     }
+    program += PRELUDE_REST;
     if !own_data.is_empty() {
         program = own_data + &program.replacen(MEMORY_DWORD, GIVEN_DWORD, 1);
     }
@@ -864,11 +807,6 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
     program += RUN_END;
 
-    let regions = if emitter.writable || wide {
-        emitter.regions
-    } else {
-        READ_REGIONS
-    };
     Lowered {
         head: text,
         program,
@@ -992,69 +930,74 @@ uint memory1_load(uint index)
 {
 return memory1[index];
 }
-
-// No third region: mem_dword reads none past MEMORY_REGIONS.
-uint memory2_load(uint index)
-{
-return 0u;
-}
 ";
 
-/// Where the launch block holds the header of region `n`
-/// (`state::launch_region`), as an entry's text says it.
-pub(crate) fn region_header(n: usize) -> String {
-    match n {
-        0 => "LAUNCH_REGION".to_string(),
-        1 => "LAUNCH_REGION1".to_string(),
-        2 => "LAUNCH_REGION2".to_string(),
-        n => format!(
-            "LAUNCH_REGION2 + {}u",
-            state::launch_region(n) - LAUNCH_REGION2
-        ),
-    }
+/// The functions by which an entry's reads and writes (regions.hlsl) reach
+/// region `n` of the `regions` it declares: its dword at an index, from the
+/// buffer of that region, and the place a write to it is given
+/// (`emit::region_place`), which only a compute program's regions have
+/// (`writable`), and of a vertex's that `stores` the one region it writes, read
+/// back through the buffer that writes it ([`mesh::stored_memory`]).
+/// A root view has no bounds and a compiler may run every side of a branch,
+/// so each region but `n` is read at index 0.
+fn region_functions(regions: usize, writable: bool, stores: bool) -> String {
+    // Branches, not a switch: where DXC folds a switch to a branch, its
+    // `[forcecase]` fails the validation.
+    let own = stores.then(|| {
+        let own = "is_written(n)";
+        (
+            own.to_string(),
+            format!("stores_to.Load(({own} ? index : 0u) * DWORD_BYTES)"),
+        )
+    });
+    let others = (0..regions).map(|n| {
+        let own = format!("n == {n}u");
+        let read = format!("{}_load({own} ? index : 0u)", region_buffer(n));
+        (own, read)
+    });
+    let load = own
+        .into_iter()
+        .chain(others)
+        .map(|(own, read)| format!("if ({own})\n{{\nvalue = {read};\n}}\n"))
+        .collect::<Vec<_>>()
+        .join("else ");
+    let written = match stores {
+        true => {
+            "
+// Whether region `n` is the one written.
+bool is_written(uint n)
+{
+return n + 1u == launch[LAUNCH_WRITTEN_REGION];
 }
-
-/// The functions by which a wide compute entry's `mem_dword` and
-/// `mem_place` (regions_wide.hlsl) take region `n` of the first
-/// `regions`: where its header is in the launch
-/// block ([`region_header`]), the place a write to it is given
-/// (`emit::region_place`), and its dword at an index (its buffer's
-/// `_load`). Each is one expression of `n`, which the callers' unrolled
-/// loops give as a literal. A root view has no bounds and a select may run
-/// every side, so `region_load` reads each other region at index 0, not
-/// at region n's index, even if the compiler does not fold `n`.
-pub(crate) fn region_functions(regions: usize) -> String {
-    let chain = |of: &dyn Fn(usize) -> String| {
-        let mut text = String::new();
-        for n in 1..regions {
-            let _ = write!(text, "n == {n}u ? {} : ", of(n));
+"
         }
-        text + &of(0)
+        false => "",
+    };
+    let place = match (writable, stores) {
+        (true, _) => {
+            (1..regions).fold(String::new(), |text, n| {
+                text + &format!("n == {n}u ? {} : ", region_place(n))
+            }) + &region_place(0)
+        }
+        (false, true) => "is_written(n) ? PLACE_FIRST : PLACE_NOT_GIVEN".to_string(),
+        (false, false) => "PLACE_NOT_GIVEN".to_string(),
     };
     format!(
-        "
-// Where the header of region n (below MEMORY_REGIONS) is in the launch
-// block.
-uint region_header(uint n)
-{{
-return {};
-}}
-
-// The place a write to region n is given (mem_place).
-uint region_place(uint n)
-{{
-return {};
-}}
-
-// The dword at `index` of region n.
+        "{written}
+// The dword at `index` of region `n`.
 uint region_load(uint n, uint index)
 {{
-return {};
+uint value = 0u;
+{load}return value;
 }}
-",
-        chain(&region_header),
-        chain(&region_place),
-        chain(&|n| format!("{}_load(n == {n}u ? index : 0u)", region_buffer(n)))
+
+// The place a write to region `n` is given (mem_place).
+uint region_place(uint n)
+{{
+return {place};
+}}
+
+"
     )
 }
 
@@ -1659,10 +1602,7 @@ pub(crate) mod tests {
             lower(FUSED_AND_INTERPOLATED, STEP_LIMIT),
             lower_lane(FUSED_AND_INTERPOLATED, STEP_LIMIT),
         ] {
-            let own = lowered
-                .program
-                .strip_prefix(PRELUDE)
-                .expect("the prelude first");
+            let (_, own) = lowered.program.split_once(PRELUDE_REST).unwrap();
             assert_eq!(own.matches("v_fma_f32(a, b, c, why)").count(), 1, "{own}");
             assert_eq!(own.matches("value = v_").count(), 1, "one case: {own}");
             assert_eq!(
@@ -1703,10 +1643,7 @@ pub(crate) mod tests {
                 "{:?}",
                 lowered.stops()
             );
-            let own = lowered
-                .program
-                .strip_prefix(PRELUDE)
-                .expect("the prelude first");
+            let (_, own) = lowered.program.split_once(PRELUDE_REST).unwrap();
             assert!(own.contains("a = (a >> 16u) & 0xffffu;"), "{own}");
             // The float unit's value to the low word, the high word kept.
             assert!(
@@ -1740,7 +1677,7 @@ pub(crate) mod tests {
             lower_mesh_given(&OWN, VGPRS, true, STEP_LIMIT),
         ] {
             let program = &lowered.program;
-            let of_a_region = usize::from(lowered.learns() && !lowered.writable);
+            let of_a_region = usize::from(lowered.learns());
             assert_eq!(defined(program, "region_dword"), of_a_region);
             assert_eq!(lowered.approximations(), ["s_getpc_b64"]);
             assert!(program.contains("program_data[2] = { 0x11111111u, 0x22222222u };"));
@@ -1765,11 +1702,7 @@ pub(crate) mod tests {
 
     #[test]
     fn the_software_floats_use_no_state_and_call_only_their_own_functions() {
-        // And every form holds them, and the helpers after the memory reads.
-        for prelude in [PRELUDE, PRELUDE_WIDE, PRELUDE_READ, PRELUDE_STORED] {
-            assert!(prelude.starts_with(FLOAT));
-            assert!(prelude.ends_with(include_str!("prelude_rest.hlsl")));
-        }
+        assert!(PRELUDE.starts_with(FLOAT));
         for state in ["ld(", "st(", "HELD", "register(", "LANES"] {
             assert!(!FLOAT.contains(state), "{state}");
         }
@@ -2348,22 +2281,19 @@ pub(crate) mod tests {
         )));
         assert!(hlsl.contains("uint2(launch[header], launch[header + 1u])"));
         assert!(hlsl.contains("index < launch[header + 2u]"));
-        assert!(hlsl.contains("region_index(LAUNCH_REGION, address)"));
-        assert!(hlsl.contains("region_index(LAUNCH_REGION1, address)"));
+        assert!(hlsl.contains("region_index(region_header(n), address)"));
         let at2 = state::LAUNCH_REGION2;
         assert!(hlsl.contains(&format!("static const uint LAUNCH_REGION2 = {at2}u;")));
-        assert!(hlsl.contains(
-            "MEMORY_REGIONS > 2u ? region_index(LAUNCH_REGION2, address) : uint2(0u, 0u)"
-        ));
         assert!(hlsl.contains("static const uint MEMORY_REGIONS = 2u;"));
-        assert!(
-            hlsl.contains(
-                "first.y != 0u ? memory_load(first.x) : second.y != 0u ? memory1_load(second.x) : memory2_load(third.x)"
-            ),
-            "no header in t0 or t3, and the first region first"
-        );
-        // Only a wide compute entry finds a region by its number.
-        assert!(!hlsl.contains("region_load"));
+        // No region past the two, no write, and no header in t0 or t3.
+        for line in [
+            "value = memory_load(n == 0u ? index : 0u);",
+            "value = memory1_load(n == 1u ? index : 0u);",
+            "return PLACE_NOT_GIVEN;",
+        ] {
+            assert_eq!(hlsl.matches(line).count(), 1, "{line}");
+        }
+        assert!(!hlsl.contains("memory2"));
         assert!(hlsl.contains("return memory[index];"));
         assert!(hlsl.contains("return memory1[index];"));
         // The draw entries declare the block once, with the prelude.
@@ -2413,10 +2343,7 @@ pub(crate) mod tests {
     /// places' (compute replay plan C2), which every lowering has and the
     /// prelude reads.
     fn own_text(lowered: &Lowered) -> String {
-        let program = lowered
-            .program
-            .strip_prefix(PRELUDE)
-            .expect("the prelude first");
+        let (_, program) = lowered.program.split_once(PRELUDE_REST).unwrap();
         let head = lowered
             .head
             .lines()
@@ -2445,9 +2372,10 @@ pub(crate) mod tests {
         // after its images (step 87), by the half rounding's dword (step
         // 85), which moves every state offset after it, by the three
         // constants of the sine and the cosine in the head (step 92), and by
-        // the output modifier's there (step 97); the
+        // the output modifier's there (step 97), then by the lane loads'
+        // one helper and two constants of the head (step 137); the
         // rest of the programs' own text is as it was.
-        assert_eq!(digest(&all), 14_165_226_762_048_619_386, "{all}");
+        assert_eq!(digest(&all), 3_795_203_184_532_990_590, "{all}");
     }
 
     /// An index in M0 names a VGPR by its place in the state, so a program

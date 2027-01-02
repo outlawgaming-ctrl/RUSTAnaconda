@@ -104,11 +104,9 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
 /// [`COMPUTE_REGIONS_FIRST`] (docs/shader-draw-form.md §12.4 step 46). Its
 /// regions after the third are bound at the later
 /// [`WRITABLE_MEMORY_REGISTERS`], their headers follow the third's in the
-/// launch block (`Layout::compute_launch`), and each memory access tests
-/// every region, so it costs about three times the default entry to
-/// compile. It agrees with [`lower_compute`]'s on everything else a
-/// dispatch shares: the stops, the layout, the shape tables and what it
-/// assumes.
+/// launch block (`Layout::compute_launch`). It agrees with
+/// [`lower_compute`]'s on everything else a dispatch shares: the stops, the
+/// layout, the shape tables and what it assumes.
 pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
     lower_compute_sized(program, Wave::Wave64, COMPUTE_REGIONS, step_limit)
 }
@@ -161,13 +159,10 @@ fn compute_emitter(program: &[u32], wave: Wave, share_always: bool, regions: usi
 /// The writable memory regions' declarations, before the program: the
 /// first `regions` regions, each at its register
 /// ([`WRITABLE_MEMORY_REGISTERS`]), their dword readers, as
-/// [`READ_MEMORY`](crate::READ_MEMORY)'s, for a wide entry the functions
-/// that find a region by its number (`crate::region_functions`), and
-/// `memory_store`,
-/// which writes a dword where `mem_place` (prelude.hlsl) put it, and
-/// `memory_merge`, which writes some of its bits (a typed store's channel,
-/// store.hlsl). The atomics are the emitter's
-/// (`Emitter::atomic_function`).
+/// [`READ_MEMORY`](crate::READ_MEMORY)'s, and `memory_store`, which writes
+/// a dword where `mem_place` (regions.hlsl) put it, and `memory_merge`, which
+/// writes some of its bits (a typed store's channel, store.hlsl). The atomics
+/// are the emitter's (`Emitter::atomic_function`).
 // shortcut: a dword's byte offset is its index times 4 in 32 bits, so a
 // region of 4 GiB or more wraps; such a region is past what a D3D12 view
 // of a buffer reaches today. Split the region when one is seen.
@@ -193,19 +188,12 @@ pub(crate) fn written_memory(regions: usize) -> String {
             "\nuint {buffer}_load(uint index)\n{{\nreturn {buffer}.Load(index * DWORD_BYTES);\n}}\n"
         );
     }
-    // At the default count the text is the one entries had before the
-    // wide count (step 46), byte for byte, so the compilers' and drivers'
-    // caches of those entries stay warm.
-    let (which, functions) = match regions {
-        COMPUTE_REGIONS_FIRST => ("three ", String::new()),
-        _ => ("", crate::region_functions(regions)),
-    };
     format!(
         "
 // The memory regions a wave is given.
 static const uint MEMORY_REGIONS = {regions}u;
-// The dwords of the {which}memory regions, raw, read and written in place.
-{declarations}{loads}{functions}
+// The dwords of the memory regions, raw, read and written in place.
+{declarations}{loads}
 // Writes `value` to the dword at `place` (mem_place's form); nothing where
 // it names no region.
 void memory_store(uint2 place, uint value)

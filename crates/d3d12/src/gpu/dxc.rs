@@ -150,7 +150,7 @@ impl Dxc {
     }
 
     /// Compiles the `entry` of `hlsl` for the shader model 6 `profile` at
-    /// `-O0` with IEEE strictness and HLSL 2021, into a signed DXIL container; the error
+    /// `-O0` with IEEE strictness and HLSL 2018, into a signed DXIL container; the error
     /// holds the compiler's messages, or says the container is unsigned.
     /// Runs on a thread of its own with a [`DXC_STACK_BYTES`] stack,
     /// joined before it returns.
@@ -158,7 +158,7 @@ impl Dxc {
         // The folder names the SDK version, so a new compiler misses.
         let folder = self.folder.to_string_lossy();
         let parts: [&[u8]; 5] = [
-            b"dxc O0 IEEE HV2021",
+            b"dxc O0 IEEE HV2018",
             folder.as_bytes(),
             entry.as_bytes(),
             profile.as_bytes(),
@@ -204,11 +204,13 @@ impl Dxc {
             PCWSTR(entry.as_ptr()),
             w!("-T"),
             PCWSTR(profile.as_ptr()),
-            // Pinned, not the compiler's default: 2021 is the first version
-            // whose `||` and `&&` skip their right side, which the prelude's
-            // divide guards need, and older defaults differ.
+            // Pinned, as the compiler's default differs by its version. In
+            // 2018 `?:`, `&&` and `||` evaluate both sides, as FXC's do; from
+            // 2021 each is a branch, and two of DXC's passes go over the
+            // whole entry again for every one whose value is not used
+            // (docs/shader-draw-form.md §12.4 step 137).
             w!("-HV"),
-            w!("2021"),
+            w!("2018"),
             DXC_ARG_OPTIMIZATION_LEVEL0,
             DXC_ARG_IEEE_STRICTNESS,
         ];

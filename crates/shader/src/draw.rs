@@ -562,9 +562,15 @@ const DRAW_LAUNCH: &str = "
 // (`launch`, declared with `memory`), zero elsewhere, EXEC the one lane.
 void begin()
 {
-for (uint i = 0u; i < WAVE_DWORDS; i++)
+// Two loops: both arms of a ?: are read, and the launch block ends at
+// LAUNCH_DWORDS.
+for (uint i = 0u; i < LAUNCH_DWORDS; i++)
 {
-state[i] = i < LAUNCH_DWORDS ? launch[i] : 0u;
+state[i] = launch[i];
+}
+for (uint j = LAUNCH_DWORDS; j < WAVE_DWORDS; j++)
+{
+state[j] = 0u;
 }
 st(EXEC, 1u);
 st(EXEC + 1u, 0u);

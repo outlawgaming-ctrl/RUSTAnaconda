@@ -11,8 +11,8 @@ use crate::state::{
     SLOTS, STATUS,
 };
 use crate::{
-    draw_stop_names, indented, lowered, region_header, DrawError, Lowered, Stop, COMPUTE_REGIONS,
-    COMPUTE_STOPS, IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
+    draw_stop_names, indented, lowered, DrawError, Lowered, Stop, COMPUTE_REGIONS, COMPUTE_STOPS,
+    IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
     WRITABLE_MEMORY_REGISTER,
 };
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
@@ -159,19 +159,14 @@ pub fn lower_mesh_given(program: &[u32], vgprs: usize, learns: bool, step_limit:
 }
 
 /// The declarations of the `regions` memory regions a wide read-only entry
-/// reads ([`READ_MEMORY_REGISTERS`]), before the program: their dword
-/// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, where the launch
-/// block says how many answer a 32-bit address
-/// ([`Layout::wide_launch`](crate::Layout::wide_launch)).
+/// reads ([`READ_MEMORY_REGISTERS`]), before the program, and their dword
+/// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s.
 pub(crate) fn read_memory(regions: usize) -> String {
     let mut text = format!(
         "
 // The memory regions a wave is given.
 static const uint MEMORY_REGIONS = {regions}u;
-// Where the launch block holds how many of them answer a 32-bit address.
-static const uint LAUNCH_LOW_REGIONS = {}u;
-",
-        launch_region(regions)
+"
     );
     for (n, register) in READ_MEMORY_REGISTERS.iter().enumerate().take(regions) {
         let buffer = region_buffer(n);
@@ -217,31 +212,6 @@ stores_to.Store(place.x * DWORD_BYTES, value);
 ",
         launch_region(regions) + 1
     )
-}
-
-/// The steps of a wide read-only entry's `mem_dword` (regions_read.hlsl)
-/// that try each of `regions` regions, the last first. With `stores`, a
-/// storing entry's `mem_found` (regions_stored.hlsl).
-pub(crate) fn try_regions(regions: usize, stores: bool) -> String {
-    let step = |n| {
-        let (header, buffer) = (region_header(n), region_buffer(n));
-        let took = match stores {
-            false => format!(
-                "value = at.y != 0u ? {buffer}_load(at.x) : value;
-given |= at.y;"
-            ),
-            true => format!(
-                "found = at.y != 0u ? uint3({buffer}_load(at.x), at.x, {}u) : found;",
-                n + 1
-            ),
-        };
-        format!(
-            "at = region_index({header}, address);
-at = {n}u < answering ? at : uint2(0u, 0u);
-{took}"
-        )
-    };
-    (0..regions).rev().map(step).collect::<Vec<_>>().join("\n")
 }
 
 impl Lowered {

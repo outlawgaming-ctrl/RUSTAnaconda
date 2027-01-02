@@ -23,21 +23,25 @@ uint2 byte_address(uint2 base, uint2 at)
     return address;
 }
 
+// mem_dword's of an address `within` its buffer's bounds, else 0 and 0. One
+// past them is not looked for: no region need hold it, and an entry that
+// learns would report it as an address to learn.
+uint2 mem_dword_in(uint2 address, bool within)
+{
+    uint2 dword = uint2(0u, 0u);
+    if (within)
+    {
+        dword = mem_dword(address);
+    }
+    return dword;
+}
+
 // The dword at byte `at` (a pair) of buffer `buffer` (buffer_shape's
 // form), with y 1 when it lies wholly within the bound and the memory
 // gives it, else 0 and 0.
 uint2 buffer_dword(uint4 buffer, uint2 at)
 {
-    uint2 loaded = mem_dword(byte_address(buffer.xy, at));
-    return buffer_holds(buffer, at, DWORD_BYTES) ? loaded : uint2(0u, 0u);
-}
-
-// Where a write puts the dword at byte `at` (a pair) of buffer `buffer`
-// (buffer_shape's form): mem_place's, PLACE_NOT_GIVEN past the bound.
-uint2 buffer_place(uint4 buffer, uint2 at)
-{
-    uint2 place = mem_place(byte_address(buffer.xy, at));
-    return buffer_holds(buffer, at, DWORD_BYTES) ? place : uint2(0u, PLACE_NOT_GIVEN);
+    return mem_dword_in(byte_address(buffer.xy, at), buffer_holds(buffer, at, DWORD_BYTES));
 }
 
 // Why an indexed lane load does not read through the descriptor at SGPR
@@ -70,17 +74,20 @@ uint2 times_stride(uint a, uint stride)
     return add_pair(uint2(high << HALF_DWORD_BITS, high >> HALF_DWORD_BITS), low);
 }
 
-// What indexed_dword's y gives for an out-of-range dword it does not read
+// What lane_dword's y gives for an out-of-range dword it does not read
 // as 0: its channel select is 1, or (OOB_SELECT 3) it straddles
 // num_records bytes.
 static const uint LOADED_SELECTS_ONE = 2u;
 static const uint LOADED_STRADDLES = 3u;
 
-// How indexed_at finds a dword: in range, out of range, or (OOB_SELECT 3)
-// out of range and straddling num_records bytes.
+// How indexed_at, lane_at and typed_at find a dword or an element: in
+// range, out of range, or (OOB_SELECT 3) out of range and straddling
+// num_records bytes; or past a raw descriptor's bound, where nothing is
+// given.
 static const uint RANGE_IN = 0u;
 static const uint RANGE_OUT = 1u;
 static const uint RANGE_STRADDLES = 2u;
+static const uint RANGE_NOT_GIVEN = 3u;
 
 // The dword at byte `offset` (a pair) of record `index` of the buffer at
 // SGPR `first`: its address as xy, and z RANGE_IN, RANGE_OUT or
@@ -103,29 +110,48 @@ uint3 indexed_at(uint first, uint index, uint2 offset)
     return uint3(byte_address(uint2(ld(first), high & BASE_HIGH), at), range);
 }
 
-// Dword `i` of an indexed lane load, at byte `offset` (a pair) of record
-// `index` of the buffer at SGPR `first`: y 1 when it is read, 0 when the
-// memory does not give it, LOADED_STRADDLES or LOADED_SELECTS_ONE when it
-// is out of range and refused; an out-of-range dword otherwise reads 0
-// (anaconda_wave::memory::Indexed).
-uint2 indexed_dword(uint first, uint index, uint2 offset, uint i)
+// The dword a lane access names, at byte `at` (a pair): of the raw buffer
+// `base` (descriptor_base's form), or where that is none (z 0) of record
+// `index` of the buffer at SGPR `first`. Its address as xy, and z a RANGE_
+// constant. So the two kinds of descriptor share one look at the memory.
+uint3 lane_at(uint4 base, uint first, uint index, uint2 at)
 {
-    uint3 at = indexed_at(first, index, offset);
-    uint2 loaded = mem_dword(at.xy);
-    bool one = ((ld(first + 3u) >> (i * SELECT_BITS)) & SELECT_MASK) == SELECT_ONE;
-    uint refused_y = at.z == RANGE_STRADDLES ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
-    return at.z == RANGE_IN ? loaded : uint2(0u, refused_y);
+    uint3 placed;
+    if (base.z != 0u)
+    {
+        bool holds = buffer_holds(base, at, DWORD_BYTES);
+        placed = uint3(byte_address(base.xy, at), holds ? RANGE_IN : RANGE_NOT_GIVEN);
+    }
+    else
+    {
+        placed = indexed_at(first, index, at);
+    }
+    return placed;
 }
 
-// Where a write puts the dword at byte `offset` (a pair) of record `index`
-// of the buffer at SGPR `first`: mem_place's when in range, else y
-// PLACE_DROPPED (not written) or PLACE_STRADDLES (refused).
-uint2 indexed_place(uint first, uint index, uint2 offset)
+// Dword `i` of a lane load, where lane_at puts it: y 1 when it is read, 0
+// when the memory does not give it, LOADED_STRADDLES or LOADED_SELECTS_ONE
+// when it is out of a record's range and refused; such a dword otherwise
+// reads 0 (anaconda_wave::memory::Indexed).
+uint2 lane_dword(uint4 base, uint first, uint index, uint2 at, uint i)
 {
-    uint3 at = indexed_at(first, index, offset);
-    uint2 place = mem_place(at.xy);
-    uint2 outside = uint2(0u, at.z == RANGE_STRADDLES ? PLACE_STRADDLES : PLACE_DROPPED);
-    return at.z == RANGE_IN ? place : outside;
+    uint3 placed = lane_at(base, first, index, at);
+    uint2 loaded = mem_dword_in(placed.xy, placed.z == RANGE_IN);
+    bool one = ((ld(first + 3u) >> (i * SELECT_BITS)) & SELECT_MASK) == SELECT_ONE;
+    uint refused_y = placed.z == RANGE_STRADDLES ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
+    return placed.z == RANGE_IN || placed.z == RANGE_NOT_GIVEN ? loaded : uint2(0u, refused_y);
+}
+
+// Where a lane's write puts the dword lane_at finds: mem_place's when in
+// range, else y PLACE_NOT_GIVEN (past a raw bound), PLACE_DROPPED (not
+// written) or PLACE_STRADDLES (refused).
+uint2 lane_place(uint4 base, uint first, uint index, uint2 at)
+{
+    uint3 placed = lane_at(base, first, index, at);
+    uint2 place = mem_place(placed.xy);
+    uint outside = placed.z == RANGE_NOT_GIVEN ? PLACE_NOT_GIVEN
+        : placed.z == RANGE_STRADDLES ? PLACE_STRADDLES : PLACE_DROPPED;
+    return placed.z == RANGE_IN ? place : uint2(0u, outside);
 }
 
 // A typed format's facts (lib.rs, `typed_facts`; TYPED_FACTS by
@@ -211,9 +237,6 @@ uint channel_bits(uint word, uint sub, uint bytes)
     uint bits16 = sub == 0u ? word & 0xffffu : word >> HALF_DWORD_BITS;
     return bytes == 1u ? bits8 : bytes == 2u ? bits16 : word;
 }
-
-// How typed_at finds an element past a raw descriptor's bound.
-static const uint RANGE_NOT_GIVEN = 3u;
 
 // The typed element of `bytes` bytes at byte `offset` (a pair), of record
 // `index` when `indexed`, through the descriptor at SGPR `first`: its
@@ -884,14 +907,13 @@ uint permuted_byte(uint a, uint b, uint selector)
     return selector >= PERM_ONES ? 0xffu : constant;
 }
 
+// Its four bytes are written out: DXC goes over the whole entry again for
+// each loop it unrolls.
 uint v_perm_b32(uint a, uint b, uint c)
 {
-    uint d = 0u;
-    [unroll] for (uint place = 0u; place < 4u; place++)
-    {
-        d |= permuted_byte(a, b, (c >> (place * 8u)) & 0xffu) << (place * 8u);
-    }
-    return d;
+    uint low = permuted_byte(a, b, c & 0xffu) | permuted_byte(a, b, (c >> 8u) & 0xffu) << 8u;
+    uint high = permuted_byte(a, b, (c >> 16u) & 0xffu) | permuted_byte(a, b, c >> 24u) << 8u;
+    return low | high << 16u;
 }
 
 // The bits above the highest set bit, below the lowest set bit, and from
