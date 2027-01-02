@@ -323,11 +323,16 @@ impl WriteTargets {
         }
     }
 
-    /// Takes away what was noted of the view that `descriptor` held before
-    /// the one now made there.
+    /// Takes away what was noted of each view that began in the bytes the
+    /// one now made at `descriptor` fills: memory used again may have held
+    /// descriptors at other offsets, and a slot is found by any note in it.
     fn served(&mut self, descriptor: u64) {
-        self.unserved_views.remove(&descriptor);
-        self.unserved_reads.remove(&descriptor);
+        let filled = descriptor..descriptor.saturating_add(DESCRIPTOR_BYTES as u64);
+        for noted in [&mut self.unserved_views, &mut self.unserved_reads] {
+            while let Some(&at) = noted.range(filled.clone()).next() {
+                noted.remove(&at);
+            }
+        }
     }
 
     /// Notes a buffer or shader-resource view creation into the
@@ -1810,6 +1815,31 @@ mod tests {
             false,
         );
         assert!(eight.unserved_slots.is_empty());
+    }
+
+    /// What this proves: a served view, of either kind, takes away the notes
+    /// of every descriptor that began in the bytes it fills, and no other.
+    /// Memory used again may have held them at other offsets.
+    #[test]
+    fn a_served_view_takes_away_each_note_in_the_bytes_it_fills() {
+        const AT: u64 = 0x10_0000;
+        const NEXT: u64 = AT + DESCRIPTOR_BYTES as u64;
+        let unserved = |targets: &WriteTargets, at| {
+            let zeros = [0; DESCRIPTOR_BYTES];
+            TableRead::of(0, at, Some(&zeros), targets, false).slot_unserved(0)
+        };
+        for serve in [WriteTargets::view_created, WriteTargets::read_view_created] {
+            for note in [WriteTargets::view_created, WriteTargets::read_view_created] {
+                let mut targets = WriteTargets::new();
+                for at in [AT - 1, AT, AT + 24, NEXT - 1, NEXT] {
+                    note(&mut targets, at, false);
+                }
+                assert!(unserved(&targets, AT));
+                serve(&mut targets, AT, true);
+                assert!(!unserved(&targets, AT), "its bytes are the view's");
+                assert!(targets.unserved(AT - 1) && targets.unserved(NEXT));
+            }
+        }
     }
 
     #[test]
