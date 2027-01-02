@@ -1645,6 +1645,22 @@ pub const FLOWS: &[&[u32]] = &[
         0x0402_0000,
         ENDPGM,
     ],
+    // And of 16 bits: at v_and_b32 v1, 0x1fe, v0, either half of a dword;
+    // then at v0, past the memory or odd in most worlds.
+    &[
+        0xbe82_03ff, // s_mov_b32 s2, 0xffffff00
+        0xffff_ff00,
+        0xbe83_0381, // s_mov_b32 s3, 1
+        0x3602_00ff, // v_and_b32 v1, 0x1fe, v0
+        0x0000_01fe,
+        0xdc28_8000, // global_load_ushort v4, v1, s[2:3]
+        0x0402_0001,
+        0xdc28_8202, // global_load_ushort v5, v1, s[2:3] offset:514
+        0x0502_0001,
+        0xdc28_8000, // global_load_ushort v6, v0, s[2:3]
+        0x0602_0000,
+        ENDPGM,
+    ],
     // A typed store refused by its descriptor: buffer_store_format_x v4,
     // v1 offen through 32_32_32_32_UINT (STORE_CHANNELS), through
     // 32_UINT with x selecting y (STORE_SELECT), and through 8_USCALED

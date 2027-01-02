@@ -10026,7 +10026,7 @@ sample, and for a log line worded anew.
      Left out, and refused by name as before: LDS accesses of 8, 16 and 64
      bits (`ds_read_u16` 14 shaders, `ds_write_b16` 9) and the other LDS
      atomics; global stores, atomics and loads of 8 or 16 bits
-     (`global_load_ushort` 2), every flat access, and `glc`, `slc` and `dlc`
+     (`global_load_ushort` 2, taken since step 142), every flat access, and `glc`, `slc` and `dlc`
      on a global load. No switch and no new hatch.
 
      **Proof:** unit tests without the game: each atomic with and without its
@@ -10949,7 +10949,7 @@ sample, and for a log line worded anew.
      `v_alignbyte_b32`, as the guide takes five bits of it and the two dwords
      hold eight bytes; `ds_read_i16`, `ds_read_u16_d16` and the accesses of a
      byte; and the opcodes of step 121 (6 shaders) and `global_load_ushort`
-     (2).
+     (2; step 142).
 
      **Proof:** unit tests without the game: each opcode's words against an
      assembler's, each form of DPP over the lanes with its rows, its bound and
@@ -11327,7 +11327,7 @@ sample, and for a log line worded anew.
      Left out, and refused by name as before: every other operation of
      doubles, an output modifier or a clamp of these, a packed shift with a
      clamp or of an inline float, the other packed integer opcodes, and
-     `global_load_ushort`.
+     `global_load_ushort` (step 142).
 
      **Proof:** unit tests without the game: each instruction's words against
      an assembler's; the interpreter's sum of 50,000 pairs of doubles against
@@ -12891,3 +12891,21 @@ sample, and for a log line worded anew.
 
      **To read from the next run:** `fetch refused`, which those four lines
      should no longer say, and any `memory:` refusal of a vertex buffer.
+
+142. Built, `global_load_ushort`, which two compute shaders of the survey of run
+     82 hold and stopped at. It is the global load of step 103 of 16 bits: at a
+     multiple of 2 it reads the half of the dword its address names and writes
+     it zero-extended. An odd address stops by name as an unaligned dword does
+     (`NOT_GIVEN`), before anything is written.
+
+     Left out, and refused by name as before: the global loads of 8 bits, of a
+     signed 16 and of 16 into a half of a register, and global stores and
+     atomics. No switch and no new hatch.
+
+     **Proof:** unit tests without the game: each half at both kinds of address,
+     its high bit set; an odd address in either half, one past the memory. On a
+     software adapter in a container the lowered text leaves the interpreter's
+     registers. Each rule was seen failing when taken out. Not run on WARP, in
+     the game or on a real card.
+
+     What to read from the next run is step 103's.

@@ -1185,8 +1185,8 @@ impl<'a> Emitter<'a> {
     }
 
     /// A GLOBAL load (`anaconda_wave::memory::GlobalLoad`): each active
-    /// lane's dwords at its 64-bit address, read before any is written. A
-    /// wave with no lane active reads nothing.
+    /// lane's dwords, or 16 bits, at its 64-bit address, read before any is
+    /// written. A wave with no lane active reads nothing.
     fn global_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let load = GlobalLoad::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
@@ -1197,8 +1197,25 @@ impl<'a> Emitter<'a> {
         };
         // The signed offset's two dwords, added as one 64-bit number.
         let (low, high) = (load.offset as u32, (load.offset >> u32::BITS) as u32);
+        // Of 16 bits: half of the dword that holds them, and an odd address
+        // stays one. The half is counted, 0 or 1: with a shift of
+        // `(offset.x & 2u) * 8u` the software adapter lavapipe always gave
+        // the low one.
+        let (dword, half) = match load.word {
+            true => (
+                format!(
+                    "uint high = offset.x / {WORD_BYTES}u % 2u;\noffset.x -= high * {WORD_BYTES}u;\n"
+                ),
+                format!(
+                    "lane_loaded[lane] = lane_loaded[lane] >> (high * {}u) & {:#x}u;\n",
+                    u16::BITS,
+                    u16::MAX
+                ),
+            ),
+            false => Default::default(),
+        };
         let lane = format!(
-            "uint2 offset = add_pair({start}, {low}u) + uint2(0u, {high}u);\n{}",
+            "uint2 offset = add_pair({start}, {low}u) + uint2(0u, {high}u);\n{dword}{}{half}",
             dwords_loaded(load.dwords, "mem_dword(at)", "1u")
         );
         Some(Body {

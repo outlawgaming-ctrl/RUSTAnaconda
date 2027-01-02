@@ -69,7 +69,7 @@
 //! double ones), the other 16- and 64-bit vector
 //! operations, memory other than a scalar buffer load, the lane loads
 //! `buffer_load_dword` to `x4` and the typed `buffer_load_format_*` and
-//! `tbuffer_load_format_*`, and the global loads `global_load_dword` to `x4`
+//! `tbuffer_load_format_*`, and the global loads `global_load_ushort` and `global_load_dword` to `x4`
 //! ([`memory`]), the stores `buffer_store_dword` to `x4` in a wave given
 //! writable memory or a vertex's or a pixel's that stores
 //! ([`Wave64::stores`]) and the typed stores and the 32-bit buffer atomics in

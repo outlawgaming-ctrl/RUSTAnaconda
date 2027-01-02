@@ -519,7 +519,7 @@ ROWS = [
     ("102", "1D, 3D and 2D array images", survey, SURVEY, SHAPES),
     ("102", "views made that are not plain 2D", by,
      "image at {_}, levels {_} to {_}{|}, {shape}", ()),
-    ("103", "opcodes reached that nothing runs", by,
+    ("103 142", "opcodes reached that nothing runs", by,
      "{word} stopped at {_}dword {_}: {word}{_}: {|}opcode not run by the reference interpreter",
      ()),
     ("103 118 119", "stops at a typed buffer access", stops, STOP,
