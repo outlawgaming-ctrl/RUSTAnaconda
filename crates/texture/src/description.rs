@@ -1,5 +1,7 @@
 //! A resource description's fields, as the title passes them.
 
+use std::ops::RangeInclusive;
+
 /// The bytes of a `D3D12_RESOURCE_DESC` up to and including its layout.
 /// Its flags follow; the texture computer's description ends here.
 pub const DESCRIPTION_BYTES: usize = 48;
@@ -7,6 +9,9 @@ pub const DESCRIPTION_BYTES: usize = 48;
 /// `D3D12_RESOURCE_DIMENSION_BUFFER` and `_TEXTURE3D`.
 const BUFFER: u32 = 1;
 const TEXTURE_3D: u32 = 4;
+/// The `DXGI_FORMAT`s of depth with stencil: R32G8X24's, R24G8's and the
+/// console's own of 16-bit depth.
+const WITH_STENCIL: [RangeInclusive<u32>; 3] = [19..=22, 44..=47, 118..=120];
 
 /// What the title asked for, read from a description's bytes. Counts the
 /// title left at 0 that mean 1 are 1 here.
@@ -73,6 +78,23 @@ impl Description {
             mips => u32::from(mips),
         }
     }
+
+    /// The slices each mip has: an array's, and 1 of a 3D texture, whose
+    /// mip is one whole.
+    pub fn slice_count(&self) -> u32 {
+        match self.is_3d() {
+            true => 1,
+            false => u32::from(self.depth_or_array),
+        }
+    }
+
+    /// The planes the format has: depth and stencil lie in two.
+    // shortcut: a video format counts as one plane, so a barrier on its
+    // second is refused; add their planes once a run binds such a texture.
+    pub fn plane_count(&self) -> u32 {
+        let stencil = WITH_STENCIL.iter().any(|f| f.contains(&self.format));
+        1 + u32::from(stencil)
+    }
 }
 
 #[cfg(test)]
@@ -128,5 +150,25 @@ mod tests {
         assert_eq!(Description::from_bytes(&bytes).mip_count(), 4);
         bytes[30] = 3;
         assert_eq!(Description::from_bytes(&bytes).mip_count(), 3);
+    }
+
+    #[test]
+    fn depth_with_stencil_has_two_planes_and_a_3d_texture_one_slice() {
+        let of = |dimension, format: u32| {
+            let mut bytes = [0u8; DESCRIPTION_BYTES];
+            bytes[0] = dimension;
+            bytes[28] = 6;
+            bytes[32] = format as u8;
+            Description::from_bytes(&bytes)
+        };
+        // R32G8X24, R24G8 and the console's D16 S8, each with its views.
+        for format in (19..=22).chain(44..=47).chain(118..=120) {
+            assert_eq!(of(3, format).plane_count(), 2, "{format}");
+        }
+        // The formats either side of them, D32_FLOAT and D16_UNORM.
+        for format in [18, 23, 43, 48, 117, 121, 40, 55] {
+            assert_eq!(of(3, format).plane_count(), 1, "{format}");
+        }
+        assert_eq!([2, 3, 4].map(|d| of(d, 28).slice_count()), [6, 6, 1]);
     }
 }
