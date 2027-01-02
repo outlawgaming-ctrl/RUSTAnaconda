@@ -1124,17 +1124,17 @@ pub fn heap_record_regions<R: Clone, E>(
 /// slots name (docs/shader-draw-form.md §12.4 steps 86 and 93), after
 /// `given`, its root view's, its tables' and the view heap's
 /// ([`table_regions`]), at most
-/// `most` in all, the earlier of `buffers` first, before them the region at
-/// `written`, where the buffer its vertices store to starts
-/// ([`written_base`]): that one is known to be reached, and the regions may
-/// run out;
+/// `most` in all, the earlier of `buffers` first;
 /// and how many of them answer a 32-bit address. First the buffers based
 /// below 4 GiB in a held commit, which the waves read by a low half: each
 /// whole in the regions, or refused, as a dispatch's ([`dispatch_regions`]).
 /// The regions so far are those that answer a 32-bit address. A buffer
 /// based below 4 GiB in no held commit, as leftover bytes in a slot may
 /// read, is refused only when one of them would answer it with bytes at
-/// addresses not its own ([`RegionsRefusal::BufferShadowed`]). Then every buffer's span
+/// addresses not its own ([`RegionsRefusal::BufferShadowed`]). Then the
+/// region at `written`, where the buffer its vertices store to starts
+/// ([`written_base`]): that one is known to be reached, and the regions may
+/// run out, as they may have before it. Then every buffer's span
 /// is walked as a heap record's is ([`heap_record_regions`]): real ones
 /// run on through adjacent commits. Nothing else is refused: which slots a
 /// wave reads through is not known, and a byte not given stops the wave
@@ -1173,6 +1173,14 @@ pub fn named_buffer_regions<R: Clone, E>(
     let walk = first.into_iter().chain(named);
     let mut walked = walked_regions(given, walk, most, held, open, span);
     walked.ends.drain(..usize::from(first.is_some()));
+    // Given whole above, each commit's piece tested apart. The walk tests
+    // the whole span against the regions before its first byte's, and a
+    // later piece may have been given before those.
+    for (end, buffer) in walked.ends.iter_mut().zip(buffers) {
+        if low.contains(buffer) {
+            *end = WalkEnd::Whole;
+        }
+    }
     Ok((answering, walked))
 }
 
@@ -6638,6 +6646,18 @@ mod tests {
         let (answering, walk) = wide_given(given, &[whole, straddling], &commits).unwrap();
         let regions: Vec<_> = walk.given[2..].iter().map(|g| g.region).collect();
         assert_eq!((answering, &regions[..]), (4, &commits[..]));
+    }
+
+    #[test]
+    fn a_wide_draws_low_buffer_whose_second_commit_was_given_first_ends_whole() {
+        let low = [(0x4000_0000, 0x1_0000), (0x4001_0000, 0x1_0000)];
+        let buffer = title_buffer(0, 0, low[0].0 + 0x8000, 0x1_0000);
+        // Answers the second commit's low halves, after that commit.
+        let other = (0x1_4001_0000, 0x1000);
+        let (answering, walk) = wide_given(first_two(low[1], other), &[buffer], &low).unwrap();
+        let regions: Vec<_> = walk.given.iter().map(|g| g.region).collect();
+        assert_eq!((answering, &regions[..]), (3, &[low[1], other, low[0]][..]));
+        assert_eq!(walk.ends, [WalkEnd::Whole]);
     }
 
     #[test]

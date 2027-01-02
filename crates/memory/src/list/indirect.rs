@@ -19,7 +19,8 @@
 //! dispatch with no stop leaves it fresh, and the host
 //! waits for it before the read. A buffer no record opened, or one marked
 //! by a list copy (which the queue makes on the CPU before replay, out of
-//! order), is not ordered at all.
+//! order) or by a query resolve (which it writes once the GPU has run), is
+//! not ordered at all.
 //!
 //! A refused dispatch stales only what it may write ([`Writes`],
 //! docs/shader-draw-form.md §12.4 step 18): the open buffers its root

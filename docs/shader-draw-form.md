@@ -1021,8 +1021,9 @@ and no list field set, so no command copies fields.
   execute took it. Work recorded after the list's last execute is counted
   at the reset too. A list executed twice before a reset would count its
   refused work twice; no logged run does that. Work in a list that is
-  neither executed nor reset before the run ends is not counted. Methods with no real effect
-  yet (queries, copies) stay unserved.
+  neither executed nor reset before the run ends is not counted. Methods
+  with no real effect yet stay unserved (queries other than an occlusion
+  heap's, §12.4 step 126, and copies between textures).
 - `Command::Barrier` holds slot 146's one texture group's records, 64
   bytes each, copied at the call. It binds nothing and is not work. The
   group and record shape is named once, in
@@ -1203,8 +1204,8 @@ method is proven.
   the frame's read-back first wait on the timeline fence with an event (no
   spin, no timeout) and then do what waited for the list: probes, stops,
   the resolver's rings, the kept pipelines. The lists' value writes,
-  timestamps and signals, and every queue signal the title makes, are made
-  by one thread once the GPU has run all the work before them, in the order
+  timestamps, query results and signals, and every queue signal the title
+  makes, are made by one thread once the GPU has run all the work before them, in the order
   they came; an execute and the frame-token wait first wait for those too
   (§12.4 step 23). Before that step execute blocked to its end.
 - A list call that was not recorded marks the recording, and every draw,
@@ -3464,8 +3465,8 @@ compute, and drawn from what the waves exported.
      exact and no two executes' lists merge on the submit thread. The
      `GPU waits` count is now taken at the settle: the time the title
      still waits for the GPU, not the list's whole run.
-   - The title's value writes, timestamps and signals of an execute, and
-     every queue `Signal`, go to one thread (`AfterWork`,
+   - The title's value writes, timestamps, query results (step 126) and
+     signals of an execute, and every queue `Signal`, go to one thread (`AfterWork`,
      `GpuMemory::after_work`), which waits on the timeline with its own
      event and makes them in the order they came, each only once the GPU
      reached the value last sent when it came (`Completions`). The plan
@@ -8213,8 +8214,9 @@ compute, and drawn from what the waves exported.
     marked its list. At the end of that run slot 61 was the mark of 220,403
     refused draws, 124,910 direct and 5,796 indirect mesh dispatches among
     them, and of 8,703 refused dispatches. Those are upper bounds on the
-    work this gives back: a list keeps its first mark only (slots 75, 85, 86
-    and 30 mark too), and the work may be refused for its own reason next.
+    work this gives back: a list keeps its first mark only (slots 75, 85 and
+    86 mark too, and slot 30 did until step 126), and the work may be refused
+    for its own reason next.
     The rule: one command, no count buffer, an argument buffer this module
     made, and a signature whose only argument is type 0 or 1 is recorded as
     `Command::DrawIndirect`, with the buffer, the offset and which of the
@@ -8902,8 +8904,9 @@ compute, and drawn from what the waves exported.
     - the EXEC operations are the twelve 32-bit ones, `s_and_saveexec_b32`
       and the others, and EXEC's upper half stays 0;
     - `v_readlane_b32` and `v_writelane_b32` take their lane modulo 32;
-    - a group has one wave for each 32 threads, so up to eight, and the last
-      one starts with the lanes of the threads left;
+    - a group has one wave for each 32 threads, so up to eight, and up to 32
+      since step 133, and the last one starts with the lanes of the threads
+      left;
     - an image sample in a pixel keeps its footprint when EXEC is narrowed
       by `s_and_b32` of its one dword, and loses it when a 32-bit EXEC
       operation may widen it.
@@ -11465,7 +11468,11 @@ compute, and drawn from what the waves exported.
      counts as it is (`Hatch::PlaceholderTexture`, which every made draw counts
      today); and a draw whose shader stops counts only
      what it drew (`Hatch::ShaderStopped`), so a query over a vertex program
-     that stops can still read 0.
+     that stops can still read 0. Nor is an indirect count doubted that a
+     refused draw, or a vertex that stopped, was to store: nothing marks what
+     such a store would have written (step 130, "Not followed"), so an old
+     count is read as good, and a query over the mesh dispatch of an old 0 that
+     a barrier ordered is a known 0.
 
      **Proof:** unit tested without the game: which heaps, queries and ranges
      are taken; the sum over cut lists; overlapping queries; each way a count
@@ -11486,8 +11493,9 @@ compute, and drawn from what the waves exported.
      which say how many results were counted, how many of those are 0 and the
      most samples; and `QueryResultUnknown`, which falls as more of the
      queries' draws are made. If nearly every counted result is 0 while the
-     scene's draws are made, the queries' own draws are wrong: look at their
-     shaders' stops first.
+     scene's draws are made, the queries' own draws are wrong: look first at
+     their shaders' stops, and at the lines `what its vertices store to is not
+     given` (step 130).
 
 127. Built, a dispatch is given a region for each held commit that a buffer its
      table slots name runs through, as a draw is since steps 86 and 93.
@@ -11563,10 +11571,12 @@ compute, and drawn from what the waves exported.
      with the three commits among its regions, or a `PastMost` line that names
      a later slot of theirs: that all their buffers fit in eight regions is
      read from a program with the same kind of table, not seen; any `runs on
-     past the regions given for it` line, with its reason; `Memory` refusals of
-     dispatches, which should fall by about 497 a frame; the count of list
-     splits, 4 in run 334; the pool chunks kept as `GPU-written`, 65 in run
-     334; and `ShaderStopped`.
+     past the regions given for it` line, with its reason; the `Memory`
+     refusals of those programs, about 497 a frame in run 334 (the total may
+     hide the fall: a program that steps 131 to 133 no longer refuse may be
+     refused `Memory` next); the count of list splits, 4 in run 334, which step
+     123 may raise too; the pool chunks kept as `GPU-written`, 65 in run 334,
+     and `ShaderStopped`, which the storing draws of step 130 may raise too.
 
 130. Built, the buffer stores of vertex programs. Run 334 made no host
      pipeline for 449 descriptions whose pixel reads an attribute the vertex
@@ -11591,7 +11601,9 @@ compute, and drawn from what the waves exported.
      works it out for each draw (`resolve::written_base`), also through a buffer
      the draw's rows name, opens the commit that holds it to write, and gives
      the draw that region before those of the buffers its rows name, as the
-     regions may run out. It is opened as a
+     regions may run out. The buffers based below 4 GiB alone come first, each
+     of which may take several regions (step 127): if they fill the eight, the
+     vertices are given none to store to. It is opened as a
      second buffer over the same heap (`TitleMemory::writer`), because the draw
      may read the region too, in its other stages or as its index buffer, and
      one Direct3D resource cannot be in both states. Each storing draw waits

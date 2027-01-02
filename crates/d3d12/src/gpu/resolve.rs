@@ -57,12 +57,14 @@
 //!   held commit is refused as a dispatch's, any other is given the held
 //!   commits its span runs through, and one not given to its end is counted
 //!   and not refused, unless it is based below 4 GiB and a region given for
-//!   another address would answer it. Before those comes the commit a vertex
-//!   entry stores to (`DrawFacts::written`, step 130), found by its V# as an
-//!   image by its T# ([`written_base`]): its entry reads and writes it
-//!   through a buffer of its own ([`WrittenRegion`]), and the draw counts
-//!   `Hatch::VertexStoreAssumed`. Not given, logged once a description with
-//!   why, it stops only the lanes that reach the store.
+//!   another address would answer it. After the buffers based below 4 GiB,
+//!   which may take several regions each, and before every other comes the
+//!   commit a vertex entry stores to (`DrawFacts::written`, step 130), found
+//!   by its V# as an image by its T# ([`written_base`]): its entry reads and
+//!   writes it through a buffer of its own ([`WrittenRegion`]), and the draw
+//!   counts `Hatch::VertexStoreAssumed`. Not given, as when the regions are
+//!   at their most before it, logged once a description with why, it stops
+//!   only the lanes that reach the store.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
 //!   F3), logged once a description with both input layouts. A draw whose
@@ -1656,9 +1658,9 @@ impl DrawResolver {
     /// its quad, stops and not a whole group. The heap's comes before any
     /// buffer's, as its SGPR holds a low half, which a large buffer commit
     /// could serve. The region the vertices store to, whose V# `written`
-    /// finds for waves launched with `sgprs`, comes before every other
-    /// buffer's. Refused as [`Unresolved::Memory`], said once a
-    /// description and reason.
+    /// finds for waves launched with `sgprs`, comes after those of the
+    /// buffers based below 4 GiB and before every other buffer's. Refused as
+    /// [`Unresolved::Memory`], said once a description and reason.
     /// Takes the held lock, then `inner`, never both.
     fn given_regions(
         &self,

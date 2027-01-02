@@ -245,8 +245,9 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
 
     /// Makes `action` once this GPU has run every list executed so far,
     /// after every action given before it (docs/shader-draw-form.md §12.4
-    /// step 23): the title's value writes, timestamps and fence signals,
-    /// which the title must not see before the work they follow has run.
+    /// step 23): the title's value writes, timestamps, query results and
+    /// fence signals, which the title must not see before the work they
+    /// follow has run.
     /// `writes` names the title bytes the action writes, as (address,
     /// bytes): a free of other pages need not wait for it
     /// ([`release`](GpuMemory::release), §12.4 step 62). A GPU that runs
