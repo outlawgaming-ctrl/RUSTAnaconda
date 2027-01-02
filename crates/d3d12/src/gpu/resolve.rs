@@ -25,8 +25,8 @@
 //!   SGPR and the row kind not known (6, as 0) are assumed
 //!   (`Hatch::ShaderApproximate`), logged once per description.
 //! - The memory is the title region the first root view's address lies
-//!   in, or with no root view the region of the vertex buffer the draw
-//!   fetches from, opened as `TitleHeaps::use_at` opens it; an address in
+//!   in, or with no root view the region of the first vertex buffer the
+//!   draw fetches from, opened as `TitleHeaps::use_at` opens it; an address in
 //!   none refuses the draw ([`Unresolved::Memory`]). A wave reads a
 //!   32-bit address (high half 0) as the first at or after the region's
 //!   base with that low half (`anaconda_wave::memory::widened`), so a
@@ -45,7 +45,8 @@
 //!   description): the wave would read the first region's dword instead.
 //! - A draw with a wide entry (`DrawFacts::wide_slots`: every mesh draw,
 //!   a draw with a vertex or pixel stage that names the table of a root
-//!   parameter other than 0 or the view heap, and one that stores)
+//!   parameter other than 0 or the view heap, one that stores, and one that
+//!   fetches from several vertex buffers)
 //!   is given one list of regions after those two, up to `COMPUTE_REGIONS`
 //!   in all, read only but for the one it stores to, which its wide
 //!   entries read and its others the first two of
@@ -60,7 +61,9 @@
 //!   commits its span runs through, and one not given to its end is counted
 //!   and not refused, unless it is based below 4 GiB and a region given for
 //!   another address would answer it. After the buffers based below 4 GiB,
-//!   which may take several regions each, and before every other comes the
+//!   which may take several regions each, and before every other come those
+//!   of the vertex buffers, where the draw fetches from several (step 141),
+//!   each whole or the draw refused `Memory`, and then the
 //!   commit a vertex or pixel entry stores to (`DrawFacts::written`, steps
 //!   130 and 138), found by its V# as an image by its T# ([`written_base`]): its entry reads and
 //!   writes it through a buffer of its own ([`WrittenRegion`]), and the draw
@@ -73,14 +76,14 @@
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
 //!   F3), logged once a description with both input layouts. A draw whose
-//!   vertex entry fetches has the buffer its plan reads written into the
-//!   launch block's buffer header (F7); it is dropped when that buffer is
+//!   vertex entry fetches has each buffer its plan reads written into the
+//!   launch block, a header each (F7); it is dropped when one is
 //!   not bound or cannot be read ([`Unresolved::VertexBuffer`], logged
 //!   once a description with why), or when a root view chose the region
-//!   and the buffer is not all inside it ([`Unresolved::FetchRegion`],
+//!   and a lone buffer is not all inside it ([`Unresolved::FetchRegion`],
 //!   logged once a description with both addresses). A made one counts
 //!   `Hatch::VertexFetchAssumed` (F8); at a description's first, vertex 0
-//!   of the buffer is logged decoded by the plan, read from title memory
+//!   of each buffer is logged decoded by the plan, read from title memory
 //!   without the title's ordering (F4,
 //!   [`anaconda_memory::list::resolve::vertex_line`]), and what is
 //!   assumed ([`anaconda_memory::list::resolve::fetch_assumed_line`]).
@@ -194,16 +197,16 @@ use anaconda_memory::list::replay::{
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
-    fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, image_address,
+    fetch_buffers, fetch_view, heap_indexes, heap_record_line, heap_record_regions, image_address,
     last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard, mesh_passes,
     mesh_work, named_buffer_regions, named_slots_line, named_tables, named_view_heap, placeholder,
     probe_line, region_refusal, regions_line, regions_wanted, regions_wanted_line,
     resource_description, stops_reached, straddling_line, table_address, table_buffers,
     table_regions, table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider,
     waves_bytes, with_non_buffer_slots, without_unheld, written_base, DescriptorRefusal, DrawFacts,
-    GivenRegion, HeapBuffer, NamedTable, OpenedFor, PieceWork, ProbedImage, RegionsRefusal,
-    SlotBuffer, StageSlots, StopsRead, WalkEnd, WalkedRegions, WantedFor, COMPUTE_GROUPS_PER_PASS,
-    MESH_GROUPS_PER_PASS,
+    FetchFacts, GivenRegion, HeapBuffer, NamedTable, OpenedFor, PieceWork, ProbedImage,
+    RegionsRefusal, SlotBuffer, SpanRefusal, StageSlots, StopsRead, WalkEnd, WalkedRegions,
+    WantedFor, COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{
     image_base, null_shape, sampled, stored, HostView, Shape, Texels, Viewed, R8G8B8A8_UNORM,
@@ -214,7 +217,7 @@ use anaconda_memory::list::target::{
 };
 use anaconda_memory::list::view::{descriptor_bytes, BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::ViewHeap;
-use anaconda_memory::list::{IndexBuffer, PlanChanged};
+use anaconda_memory::list::{IndexBuffer, PlanChanged, VertexBuffer};
 use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::{if_free, Descriptions, StageTime};
 use anaconda_pipeline::launch::{Launch, SourceKind};
@@ -242,9 +245,9 @@ const _: () = {
 
 /// Bytes of the launch ring: the launch blocks of one execute's draws.
 // Proposed, not measured: a block is 40 bytes an image and 548 more, or
-// 612 for a draw with a wide entry and each pass of a mesh draw, rounded
-// up to 512, so this holds 2048 draws of 37 images an execute, or 1638
-// with a wide entry. The list of draws' learned commits takes 12 KB at most,
+// 616 for a draw with a wide entry and each pass of a mesh draw, with 16 a
+// vertex buffer after its first, rounded up to 512, so this holds 2048 draws
+// of 37 images an execute, or 1638 with a wide entry. The list of draws' learned commits takes 12 KB at most,
 // once an execute and again after a twin was let go of. Measure it in the
 // next scene run (rule 19).
 const LAUNCH_RING_BYTES: u64 = 4 << 20;
@@ -1467,9 +1470,9 @@ impl DrawResolver {
 
 impl DrawResolver {
     /// Logs, once a description, why its draw made with a pipeline of
-    /// `facts` is dropped for its fetch ([`fetch_buffer`]): both input
+    /// `facts` is dropped for its fetch ([`fetch_buffers`]): both input
     /// layouts when its pipeline's plan is not its entries', else the
-    /// vertex-0 line, which says why the buffer was not read.
+    /// vertex-0 lines, which say why a buffer was not read.
     fn log_fetch_refused(&self, facts: &DrawFacts, draw: &Draw) {
         let description = draw.description;
         // Keyed on the description alone, so a second pipeline layout of
@@ -1481,20 +1484,18 @@ impl DrawResolver {
         if !self.inner.lock().unwrap().logged.insert(first) {
             return;
         }
-        let line = match draw.plan_changed {
-            Some(PlanChanged { entries, pipeline }) => format!(
+        let lines = match draw.plan_changed {
+            Some(PlanChanged { entries, pipeline }) => vec![format!(
                 "description {description}: layout changed: entries planned with input layout {}, the pipeline's {}",
                 layout_number(entries),
                 layout_number(pipeline)
-            ),
-            None => {
-                let Some(line) = self.vertex_said(facts, draw) else {
-                    return;
-                };
-                format!("{line} (read unordered, evidence only)")
-            }
+            )],
+            None => self.vertices_said(facts, draw),
         };
-        self.inner.lock().unwrap().log_once(line);
+        let mut inner = self.inner.lock().unwrap();
+        for line in lines {
+            inner.log_once(line);
+        }
     }
 
     /// Logs, once a description, that a draw of `description` was refused
@@ -1848,8 +1849,9 @@ impl DrawResolver {
     /// stage's before the pixel's own: past the most regions a pixel, or
     /// its quad, stops and not a whole group. The heap's comes before any
     /// buffer's, as its SGPR holds a low half, which a large buffer commit
-    /// could serve. The region the draw stores to, which `written` finds,
-    /// comes after those of the
+    /// could serve. Those of `fetched`, the vertex buffers by slot of a draw
+    /// that fetches from several, and then the region the draw stores to,
+    /// which `written` finds, come after those of the
     /// buffers based below 4 GiB and before every other buffer's. Refused as
     /// [`Unresolved::Memory`], said once a description and reason.
     /// Takes the held lock, then `inner`, never both.
@@ -1858,6 +1860,7 @@ impl DrawResolver {
         draw: &Bindings,
         launch: &Launch,
         slots: &StageSlots,
+        fetched: &[(u32, VertexBuffer)],
         written: Option<Stores<'_>>,
         [root, table]: [ReadRegion; 2],
     ) -> Result<WideGiven, Unresolved> {
@@ -1892,14 +1895,18 @@ impl DrawResolver {
         // stages read there what it held before: one of the two
         // `Hatch::DrawStoreAssumed` counts.
         let written = written.and_then(|stores| {
-            let region = self.written_region(stores, &given, &buffers);
+            let region = self.written_region(stores, &given, fetched, &buffers);
             let region = region
                 .inspect_err(|why| self.written_not_given(draw.description, stores.stage, why));
             Some((stores.stage, region.ok()?))
         });
         let (low, walked) = named_buffer_regions(
             given,
-            (written.as_ref().map(|(_, region)| region.base), &buffers),
+            (
+                fetched,
+                written.as_ref().map(|(_, region)| region.base),
+                &buffers,
+            ),
             COMPUTE_REGIONS,
             |at| self.held.lock().unwrap().region_of(at).is_some(),
             |at| {
@@ -1929,8 +1936,9 @@ impl DrawResolver {
     /// The region of title memory a draw stores to
     /// (docs/shader-draw-form.md §12.4 steps 130 and 138): the held commit in
     /// which the buffer starts whose V# `site` finds, for waves launched with
-    /// `sgprs` and given the regions `given`, then those of `buffers` and,
-    /// where their entry `learns`, the commits draws learned, opened to write.
+    /// `sgprs` and given the regions `given`, then those of `fetched` and
+    /// `buffers` and, where their entry `learns`, the commits draws learned,
+    /// opened to write.
     /// Or why there is none, among them a V# in a descriptor whose last view
     /// the host did not serve, which names another buffer than the title's.
     /// Lanes that reach the store then stop, counted.
@@ -1943,11 +1951,13 @@ impl DrawResolver {
             ..
         }: Stores<'_>,
         given: &[GivenRegion<ReadRegion>],
+        fetched: &[(u32, VertexBuffer)],
         buffers: &[SlotBuffer],
     ) -> Result<WrittenRegion, String> {
         let named: Vec<_> = {
             let held = self.held.lock().unwrap();
-            let at = buffers.iter().map(|buffer| buffer.view.address);
+            let fetched = fetched.iter().map(|(_, buffer)| buffer.address);
+            let at = fetched.chain(buffers.iter().map(|buffer| buffer.view.address));
             at.filter_map(|at| held.region_of(at)).collect()
         };
         let learned = learns.then(|| self.draws_spans());
@@ -2003,23 +2013,32 @@ impl DrawResolver {
         }
     }
 
-    /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when
-    /// its description fetches: vertex 0 of the buffer its plan reads,
-    /// decoded by the plan, or why it was not read. Read without the
-    /// title's ordering: evidence only, never a draw's input.
-    fn vertex_said(&self, facts: &DrawFacts, draw: &Draw) -> Option<String> {
-        let fetch = facts.fetch.as_ref()?;
+    /// The vertex-0 lines of `draw`, made with a pipeline of `facts`, one
+    /// ([`DrawResolver::vertex_said`]) for each buffer its description's plan
+    /// reads. Read without the title's ordering: evidence only, never a
+    /// draw's input.
+    fn vertices_said(&self, facts: &DrawFacts, draw: &Draw) -> Vec<String> {
+        let said = facts.fetch.iter().map(|fetch| {
+            let line = self.vertex_said(fetch, draw);
+            format!("{line} (read unordered, evidence only)")
+        });
+        said.collect()
+    }
+
+    /// Vertex 0 of `draw` in the buffer `fetch` reads, decoded by it, or why
+    /// it was not read.
+    fn vertex_said(&self, fetch: &FetchFacts, draw: &Draw) -> String {
         let buffer = match fetch_view(fetch, draw) {
             Ok((buffer, _)) => buffer,
             Err(why) => {
                 // Which check refused: an unbound slot or the view's own.
                 let why = why.map_or("not bound".to_string(), |why| format!("{why:?}"));
-                return Some(format!(
+                return format!(
                     "description {}: vertex 0: not read: {why} at slot {}, bound slots {:?}",
                     draw.description,
                     fetch.slot,
                     draw.vertex_buffers.keys().collect::<Vec<_>>()
-                ));
+                );
             }
         };
         let reads = u64::from(fetch.reads);
@@ -2046,12 +2065,7 @@ impl DrawResolver {
         if let (true, Some(home)) = (readable, home) {
             home.read(reads);
         }
-        Some(vertex_line(
-            draw.description,
-            fetch,
-            &buffer,
-            vertex.as_deref(),
-        ))
+        vertex_line(draw.description, fetch, &buffer, vertex.as_deref())
     }
 }
 
@@ -2169,6 +2183,20 @@ fn regions_refusal<R>(
                 region: span(&region),
             }
         }
+        RegionsRefusal::VertexBuffer { slot, buffer, why } => RegionRefusal::VertexBuffer {
+            buffer: Span {
+                base: buffer.address,
+                bytes: buffer.size.into(),
+            },
+            slot,
+            why: match why {
+                SpanRefusal::PastMost(regions) => {
+                    TableRefusal::PastMost(regions.iter().map(span).collect())
+                }
+                SpanRefusal::NotOpened(_, why) => TableRefusal::NotOpened(Box::new(why)),
+                SpanRefusal::Shadowed(region) => TableRefusal::Shadowed(span(&region)),
+            },
+        },
     }
 }
 
@@ -4082,10 +4110,10 @@ impl DrawResolver {
             Work::Mesh(_) => Some(facts.wave_dwords.ok_or(Unresolved::MeshDispatch)?),
         };
         let fetched = match work {
-            Work::Draw(drawn) => fetch_buffer(&facts, drawn).inspect_err(|_| {
+            Work::Draw(drawn) => fetch_buffers(&facts, drawn).inspect_err(|_| {
                 self.log_fetch_refused(&facts, drawn);
             })?,
-            Work::Mesh(_) => None,
+            Work::Mesh(_) => Vec::new(),
         };
         let launch = match &facts.launch {
             Ok(launch) => launch,
@@ -4106,7 +4134,7 @@ impl DrawResolver {
             );
             self.inner.lock().unwrap().log_once(line);
         })?;
-        let address = memory_address(view, fetched.as_ref().map(|(buffer, _)| buffer));
+        let address = memory_address(view, fetched.first().map(|(buffer, _)| buffer));
         let assumed = launch
             .sources
             .iter()
@@ -4151,7 +4179,9 @@ impl DrawResolver {
                     }
                 };
                 let (base, len) = (opened.base, opened.len);
-                if let Some((buffer, _)) = &fetched {
+                // Several are given regions of their own, with the rest of a
+                // wide draw's.
+                if let [(buffer, _)] = &fetched[..] {
                     if let Some(why) = region_refusal(view, buffer, base, len) {
                         let line = format!(
                             "description {}: fetch region: the buffer at {:#x} size {} is not all inside the region {base:#x}+{len:#x} the root view at {:#x} chose",
@@ -4221,7 +4251,14 @@ impl DrawResolver {
                         learns: facts.learns[stage].is_some(),
                     })
                 });
-                let given = self.given_regions(draw, launch, slots, stores, first_two);
+                let slots_fetched = facts.fetch.iter().map(|fetch| fetch.slot);
+                let several: Vec<_> = match &fetched[..] {
+                    [] | [_] => Vec::new(),
+                    several => slots_fetched
+                        .zip(several.iter().map(|&(buffer, _)| buffer))
+                        .collect(),
+                };
+                let given = self.given_regions(draw, launch, slots, &several, stores, first_two);
                 let took = started.elapsed();
                 self.inner.lock().unwrap().draw_regions.add(took);
                 given
@@ -4229,19 +4266,19 @@ impl DrawResolver {
             .transpose()?;
         let made = format!("made {}", draw.description);
         let first = !self.inner.lock().unwrap().logged.contains(&made);
-        let fetch_lines = match (&facts.fetch, &fetched, work) {
-            (Some(fetch), Some((buffer, _)), Work::Draw(drawn)) if first => {
-                let vertex_0 = self.vertex_said(&facts, drawn);
-                let assumed = fetch_assumed_line(draw.description, fetch, buffer);
-                vertex_0
-                    .map(|line| format!("{line} (read unordered, evidence only)"))
-                    .into_iter()
-                    .chain([assumed])
-                    .collect()
+        let fetch_lines = match work {
+            Work::Draw(drawn) if first => {
+                let assumed = facts.fetch.iter().zip(&fetched);
+                let assumed = assumed.map(|(fetch, (buffer, _))| {
+                    fetch_assumed_line(draw.description, fetch, buffer)
+                });
+                let mut lines = self.vertices_said(&facts, drawn);
+                lines.extend(assumed);
+                lines
             }
             _ => Vec::new(),
         };
-        let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
+        let buffers: Vec<_> = fetched.iter().map(|&(_, buffer)| buffer).collect();
         let regions = [region, region1];
         // What its wide entries read, or with none every entry; the other
         // entry of a draw with one reads the first two, which are `regions`.
@@ -4276,15 +4313,15 @@ impl DrawResolver {
         let mask = launch.prim_mask_sgpr;
         let written = given.as_ref().and_then(|given| given.written.as_ref());
         let wide = |first| {
-            let mut block = wide_draw_launch(&sgprs, mask, &read, low, buffer, first);
-            if facts.written.iter().any(Option::is_some) {
-                give_written(&mut block, written.map(|&(n, _)| n));
+            let mut block = wide_draw_launch(&sgprs, mask, &read, low, &buffers, first);
+            if let Some(&(n, _)) = written {
+                give_written(&mut block, n);
             }
             block
         };
         let mut blocks: Vec<(Vec<u32>, u32)> = match work {
             Work::Draw(_) if given.is_some() => vec![(wide(0), 0)],
-            Work::Draw(_) => vec![(draw_launch(&sgprs, mask, regions, buffer), 0)],
+            Work::Draw(_) => vec![(draw_launch(&sgprs, mask, regions, buffers.first()), 0)],
             Work::Mesh(mesh) => mesh_passes(mesh.groups)
                 .map(|(first, groups)| (wide(first), groups))
                 .collect(),
@@ -4448,7 +4485,7 @@ impl DrawResolver {
             pixel_stops,
             geometry_stops,
             approximate: true,
-            fetch_assumed: fetched.is_some(),
+            fetch_assumed: !fetched.is_empty(),
             interpolation_assumed: facts.interpolates,
             placeholder: placeholder || unwritten,
             loaded: any_loaded(images.iter().flatten().flatten()),

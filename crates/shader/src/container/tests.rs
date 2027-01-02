@@ -1444,7 +1444,7 @@ fn the_draw_line_says_whether_the_vertex_entry_fetches() {
     assert_eq!(fetch_said(&refused), "; fetch refused: NoCall");
     let plan = Fetch {
         inputs: Vec::new(),
-        reads: 0,
+        slots: Vec::new(),
     };
     assert_eq!(fetch_said(&Some(Ok(plan))), "; fetches");
 }
@@ -1703,23 +1703,6 @@ fn compute_container_with_rows(
     put(&mut record, LAUNCH_WORD_AT, launch_word(user_sgprs, 1, 1));
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
     container_with_psv0(&shader, &psv0(PSV0_INFO_SIZE, [64, 1, 1]))
-}
-
-/// As [`filled_record`], its user-SGPR table holding `rows`.
-fn record_with_rows(
-    len: usize,
-    code: &[u8],
-    rows: &[[u32; TABLE_ROW_DWORDS]],
-) -> (Vec<u8>, Vec<u8>) {
-    let (mut record, _) = filled_record(len, code);
-    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
-    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
-    let second_at = after_code(len, code) + rows.len() as u64 * row_bytes;
-    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
-    (
-        record,
-        bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat()),
-    )
 }
 
 /// What this proves (§12.4 steps 93 and 104): a vertex or pixel entry is

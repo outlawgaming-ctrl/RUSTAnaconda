@@ -315,7 +315,7 @@ fn writes_as_interpreted(form: Form, side: f32, ends: &[End]) {
                 let region = COMPUTE_REGIONS - 1 - BUFFER_PIECE;
                 assert_eq!(regions[region].dwords, before);
                 let mut block = block(&vs, (&head, &regions), regions.len());
-                give_written(&mut block, Some(region));
+                give_written(&mut block, region);
                 give_images(&mut block, 1, &[], &words_of.map(Some));
                 draw.launch = uploaded(gpu.device(), &block);
                 draw.memory[region] = uploaded(gpu.device(), &[STALE; PIECE]);

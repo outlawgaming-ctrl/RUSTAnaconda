@@ -304,8 +304,8 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   refusals). `input::plan` joins the record to the pipeline's input
   layout by semantic name, without case, and index (vertex fetch 2b),
   for formats 6, 16, 28 and 30 (6c, from run 116), and 2, 10 and 41
-  (§12.4 step 96), on one slot at offsets that are multiples of 4, and
-  refuses by name otherwise. Compiled and unit tested, not run in
+  (§12.4 step 96), on any slots (step 141) at offsets that are multiples of
+  4, and refuses by name otherwise. Compiled and unit tested, not run in
   the game.
 - **Vertex fetch (vertex fetch 6b, lowering built; the api passes the
   layout from vertex fetch 7a).** Given the pipeline's input layout, `container::draw_entries`
@@ -314,7 +314,7 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   fetch in place of the call at dword 0 (`lower_lane_fetching`), as
   `anaconda_wave::fetch` runs it: for each active lane, the vertex whose
   index v0 holds at launch is read from the buffer in the launch block's
-  header (§9.6), each used component written to its VGPR (v4 on, as the
+  header (§9.6), or from each of several (§12.4 step 141), each used component written to its VGPR (v4 on, as the
   record says; the others keep their launch value), a float as it is and
   a normalised byte through a table of the interpreter's 256 bit patterns,
   so no float arithmetic runs in HLSL, an unsigned byte zero-extended, and
@@ -338,12 +338,12 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   layouts, are compared, so an element the shader does not read changes
   nothing). The resolver drops a draw of a pipeline of another plan as
   `Unresolved::LayoutChanged`, logged once a description with both
-  layout numbers (`list::resolve::fetch_buffer`). Since vertex fetch 7b
-  the resolver writes the buffer a fetching entry's plan reads into the
-  launch block's buffer header (§9.6), and drops the draw as
-  `Unresolved::VertexBuffer` when its slot is not bound or the view
+  layout numbers (`list::resolve::fetch_buffers`). Since vertex fetch 7b
+  the resolver writes each buffer a fetching entry's plan reads into the
+  launch block (§9.6), and drops the draw as
+  `Unresolved::VertexBuffer` when a slot is not bound or its view
   cannot be read, or as `Unresolved::FetchRegion` when a root view chose
-  the region and the buffer is not all in it. A made fetching draw counts
+  the region and a lone buffer is not all in it. A made fetching draw counts
   `Hatch::VertexFetchAssumed`, and its description's first logs vertex 0
   and what is assumed (the plan, the buffer, "host-written fetch").
   Compiled and unit tested on Linux; the lowered fetch against the
@@ -1176,10 +1176,11 @@ method is proven.
   and refusing it and kind 5, while neither was known, refused 88 % of
   shaders. The memory buffer is the title region the first root view lies in
   (`Unresolved::Memory` when it lies in none), or, with no root view, the
-  region of the vertex buffer the draw fetches from (vertex fetch 7b,
-  `list::resolve::memory_address`); a buffer not all inside the region a root
-  view chose drops the draw as `Unresolved::FetchRegion`
-  (`list::resolve::region_refusal`: the buffer must lie in the first region).
+  region of the first vertex buffer the draw fetches from (vertex fetch 7b,
+  `list::resolve::memory_address`); a lone buffer not all inside the region a
+  root view chose drops the draw as `Unresolved::FetchRegion`
+  (`list::resolve::region_refusal`: it must lie in the first region), while
+  several are given regions of their own (§12.4 step 141).
   A draw is given a second region at `memory1` (t3): the title region of the
   bound descriptor table of the least root parameter its launch map names
   (`list::resolve::table_address`), when that is not the first region; a
@@ -1249,7 +1250,9 @@ method is proven.
   `LAUNCH_BUFFER_VERTICES`, emitted from the Rust constants; vertex
   fetch 6b), and `Layout::launch` fills it when given a buffer, which the
   resolver gives `draw_launch` for each draw whose entry fetches, from
-  the view at its plan's slot (vertex fetch 7b), then where each
+  the view at its plan's slot (vertex fetch 7b); those of the buffers after
+  the first end a wide draw's block, `launch_buffer`, §12.4 step 141), then
+  where each
   entry's list of images starts at `LAUNCH_IMAGES` (0 for none; the lists
   come after all else, §11.10), then the second memory region's header at
   `LAUNCH_REGION1`, shaped as the first's (all zero with none), then at
@@ -1261,9 +1264,9 @@ method is proven.
   groups in x and in y, and the count and the headers of its table of
   learned commits (§12.4 steps 46, 82 and 123, `Layout::compute_launch`),
   a mesh pass's, and that of a plain draw with an entry given eight
-  regions, with the headers of its fourth to eighth regions and the
+  regions, with the headers of its fourth to eighth regions, the
   count of its regions that answer a 32-bit address (§12.4 steps 86 and
-  93, `Layout::wide_launch`). Which root argument feeds which SGPR is data on
+  93, `Layout::wide_launch`) and the one it may write (step 130). Which root argument feeds which SGPR is data on
   `Launch`, read from the stage record's user-SGPR table (step 8). A draw
   whose launch is filled in part by assumption (today the primitive mask's
   SGPR) counts `Hatch::ShaderApproximate`. A draw whose vertex entry
@@ -9391,10 +9394,11 @@ sample, and for a log line worded anew.
     root parameter other than 0 or, since step 104, the view heap
     (`Evidence::lane_launch`), and two when they
     do not. A mesh stage reads eight always, as since step 86, and so does a
-    vertex entry that stores, since step 130, and a pixel entry that stores,
-    since step 138. So whoever
+    vertex entry that stores, since step 130, a pixel entry that stores,
+    since step 138, and a vertex entry that fetches from several buffers,
+    since step 141. So whoever
     keeps an entry by its container and targets needs no more to tell the two
-    forms apart. An entry of eight regions has step 86's read-only form
+    forms apart: a fetch is planned once a container (§4). An entry of eight regions has step 86's read-only form
     (`regions_read.hlsl`, `regions.hlsl` since step 137; t0, t3 and t71 to
     t76); nothing in the HLSL files changed.
 
@@ -9689,8 +9693,8 @@ sample, and for a log line worded anew.
     was, byte for byte. No switch and no new hatch.
 
     Left out, and refused by name as before: every other format, an input on
-    a second vertex buffer (`Slots`, four lines of run 334), and an offset
-    that is not a multiple of 4.
+    a second vertex buffer (`Slots`, four lines of run 334; taken since step
+    141), and an offset that is not a multiple of 4.
 
     **Proof:** unit tests without the game: each word of the two dwords, a
     denormal and a NaN among them, used and unused; the components and bytes
@@ -12120,7 +12124,7 @@ sample, and for a log line worded anew.
      (`container::vertex_entry`, `LaneLaunch::stores`), so the text of every
      other entry is the same as before. That form reads eight regions whatever
      its rows name (step 93), and may write one of them, which its launch block
-     names after all else but the images (`give_written`). It writes that one
+     names after its regions (`give_written`). It writes that one
      through a buffer of its own (u8; u1 before step 138), and reads it through the same buffer, so
      a vertex loads back what it stored (`regions_stored.hlsl`, a part of
      `region_load` since step 137). An address is
@@ -12133,9 +12137,10 @@ sample, and for a log line worded anew.
      works it out for each draw (`resolve::written_base`), also through a buffer
      the draw's rows name, opens the commit that holds it to write, and gives
      the draw that region before those of the buffers its rows name, as the
-     regions may run out. The buffers based below 4 GiB alone come first, each
-     of which may take several regions (step 127): if they fill the eight, the
-     vertices are given none to store to. It is opened as a
+     regions may run out. The buffers based below 4 GiB alone come first, and
+     since step 141 the vertex buffers of a draw that fetches from several,
+     each of which may take several regions (step 127): if they fill the eight,
+     the vertices are given none to store to. It is opened as a
      second buffer over the same heap (`TitleMemory::writer`), because the draw
      may read the region too, in its other stages or as its index buffer, and
      one Direct3D resource cannot be in both states. Each storing draw waits
@@ -12837,3 +12842,52 @@ sample, and for a log line worded anew.
      container: each level of a chain of 256 by 128 texels loaded, from the
      first and from the second on. Not run on WARP, in the game or on a real
      card. What to read from the next run is step 139's.
+
+141. Built, vertex programs whose inputs lie in several vertex buffers. The
+     fetch the host writes read one (§4), and a layout that puts an input on a
+     second slot refused it whole (`Slots`), so that the program stopped at its
+     first dword. In run 334 that is four draw entry lines.
+
+     **The fetch.** The plan keeps each slot its inputs name, in the order they
+     first name them, and how much of a vertex they read there. The
+     interpreter's and the lowered fetch read every input from its own buffer,
+     at that one's stride; a vertex past the last of any of them stops the wave
+     by the same name as before, and so does a dword not given. The text of a
+     fetch from one buffer is as it was, byte for byte.
+
+     **The draw.** Such an entry reads eight regions whatever its rows name
+     (step 93), as nothing says that two buffers lie in one. Each buffer, and
+     here the first too, is given the regions that hold it whole, after the
+     tables and the buffers based below 4 GiB and before the one the draw
+     stores to (`named_buffer_regions`); when one cannot be, the draw is
+     refused `Memory`, by the slot and why, as every vertex reads it (the first
+     buffer of a draw with no root view by its address alone, as before). The
+     V# a draw stores through may lie in one of them. A slot that is not bound,
+     or whose view the fetch cannot read, refuses the draw `VertexBuffer` as
+     before. The launch block says the first buffer where it always did and the
+     others at its end (`launch_buffer`), after the word for the region an
+     entry may write (step 130), which every wide draw's now holds, 0 for none.
+     The log has a line of vertex 0 and one of what is assumed for each buffer.
+
+     No switch and no new hatch: every made draw that fetches counts
+     `Hatch::VertexFetchAssumed`, as before.
+
+     **Left out:** a draw that fetches from one buffer outside its root view's
+     region is still refused `FetchRegion`; and, by name as before, inputs that
+     step an instance.
+
+     **Proof:** unit tests without the game: the plan of inputs on two slots;
+     each read at its own buffer's stride; a vertex past the end of either; a
+     fetch given another number of buffers; the block's headers; where the
+     regions come in the list, and each way a buffer is not given; the log's
+     lines. On a software adapter in a container: the lowered fetch of two
+     buffers, the second of bytes, leaves the interpreter's registers, in range,
+     past either buffer and past the memory; a draw through the resolver whose vertices have each half in a commit of its own draws its
+     triangle, from its second vertex on, with a root view and without one, and
+     is refused when the second buffer is in no commit, runs past its own or is
+     not bound; and one that stores through a V# in its second vertex buffer's
+     commit stores. Each rule was seen failing when taken out. Not run on WARP,
+     in the game or on a real card.
+
+     **To read from the next run:** `fetch refused`, which those four lines
+     should no longer say, and any `memory:` refusal of a vertex buffer.

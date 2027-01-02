@@ -441,8 +441,9 @@ pub struct LaneLaunch {
     /// read at [`READ_MEMORY_REGISTERS`], as a mesh shader's waves
     /// ([`lower_mesh`]), and not the first two alone: a lane, or a quad,
     /// whose launch names the table of a root parameter other than 0 or the
-    /// view heap, or a vertex or pixel that stores (docs/shader-draw-form.md
-    /// §12.4 steps 93, 104, 130 and 138).
+    /// view heap, a vertex or pixel that stores, or a vertex that fetches from
+    /// several buffers (docs/shader-draw-form.md §12.4 steps 93, 104, 130, 138
+    /// and 141).
     pub wide: bool,
     /// Whether a wide wave reads, where none of those regions gives a dword,
     /// the commits that draws' stops named, and reports the address of its own
@@ -450,8 +451,8 @@ pub struct LaneLaunch {
     pub learns: bool,
     /// Whether a wide wave, a vertex's or a pixel's, may write one of those
     /// regions (`Wave64::stores`), at [`WRITTEN_REGISTER`] too: the one its
-    /// launch block names after all else of the wave's ([`give_written`],
-    /// §12.4 steps 130 and 138).
+    /// launch block names after its regions ([`give_written`], §12.4 steps 130
+    /// and 138).
     pub stores: bool,
     /// The VGPRs the program is given (`Wave64::vgpr_count`).
     pub vgprs: usize,
@@ -513,8 +514,9 @@ fn lower_launched(program: &[u32], lanes: usize, step_limit: u32, launch: LaneLa
 /// As [`lower`], for a vertex program that runs `fetch` in place of its
 /// call at dword 0 (design vertex-fetch.md F5), as
 /// `anaconda_wave::jump::Code` does when given it: the inputs are read
-/// from the vertex buffer of the launch block's header
-/// ([`Layout::launch`]), for each lane the vertex v0 holds at launch. A
+/// from the vertex buffers of the launch block's headers
+/// ([`Layout::launch`], and [`Layout::wide_launch`] for more than one), for
+/// each lane the vertex v0 holds at launch. A
 /// program whose dword 0 is not `s_swappc_b64` is lowered as [`lower`]
 /// lowers it.
 pub fn lower_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowered {
@@ -522,7 +524,8 @@ pub fn lower_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowere
 }
 
 /// [`lower_fetching`] for a wave launched with lane 0 alone, as
-/// [`lower_lane`], given the regions [`LaneLaunch::wide`] says by `wide`.
+/// [`lower_lane`], given the regions [`LaneLaunch::wide`] says by `wide`, or
+/// by a `fetch` from several buffers.
 pub fn lower_lane_fetching(program: &[u32], step_limit: u32, fetch: &Fetch, wide: bool) -> Lowered {
     lowered(Emitter::fetching(program, 1, fetch).wide(wide), step_limit)
 }

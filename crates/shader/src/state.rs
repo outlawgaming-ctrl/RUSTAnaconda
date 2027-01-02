@@ -179,16 +179,17 @@ pub(crate) const LAUNCH_REGION: usize = SLOTS;
 pub(crate) const REGION_DWORDS: usize = 3;
 /// Then the header of the vertex buffer a draw fetches from,
 /// [`BUFFER_DWORDS`] long: its address as a pair, its stride in bytes
-/// ([`LAUNCH_BUFFER_STRIDE`]), then its vertices' count
-/// ([`LAUNCH_BUFFER_VERTICES`]). All zero for a draw with no fetch; the
-/// lowered fetch reads it (`emit.rs`, vertex fetch 6b).
+/// ([`BUFFER_STRIDE`]), then its vertices' count
+/// ([`BUFFER_VERTICES`]). All zero for a draw with no fetch; the
+/// lowered fetch reads it (`emit.rs`, vertex fetch 6b). Those of a draw that
+/// fetches from more end its block ([`launch_buffer`]).
 pub(crate) const LAUNCH_BUFFER: usize = LAUNCH_REGION + REGION_DWORDS;
-/// The buffer header's stride.
-pub(crate) const LAUNCH_BUFFER_STRIDE: usize = LAUNCH_BUFFER + PAIR_DWORDS;
-/// The buffer header's vertices' count.
-pub(crate) const LAUNCH_BUFFER_VERTICES: usize = LAUNCH_BUFFER_STRIDE + 1;
-/// Dwords of the buffer header.
-const BUFFER_DWORDS: usize = LAUNCH_BUFFER_VERTICES + 1 - LAUNCH_BUFFER;
+/// The stride in a buffer header.
+pub(crate) const BUFFER_STRIDE: usize = PAIR_DWORDS;
+/// The vertices' count in a buffer header.
+pub(crate) const BUFFER_VERTICES: usize = BUFFER_STRIDE + 1;
+/// Dwords of a buffer header.
+const BUFFER_DWORDS: usize = BUFFER_VERTICES + 1;
 /// Then where the block's two lists of images start, 0 for none: that of
 /// the vertex entry, the mesh pass's compute entry or the compute entry,
 /// then that of the pixel entry of the same draw ([`give_images`]).
@@ -236,15 +237,15 @@ pub(crate) const LAUNCH_GROUP_SGPR: usize = LAUNCH_FIRST_GROUP + 1;
 /// ([`launch_region`]). A compute pass's block ends with its dispatch's
 /// groups in x and in y, after its entry's last region, and a wide one's
 /// then with its learned commits ([`LAUNCH_LEARNED`]); a wide draw's with
-/// how many of its regions answer a 32-bit address (§12.4 step 86), and,
-/// for a draw with an entry that stores, which of them it may write
-/// ([`give_written`]).
+/// how many of its regions answer a 32-bit address (§12.4 step 86), which
+/// of them an entry that stores may write ([`give_written`]), and the
+/// headers of the vertex buffers after its first ([`launch_buffer`]).
 pub(crate) const LAUNCH_REGION2: usize = LAUNCH_GROUP_SGPR + 1;
 /// Where the rest of the tail starts: a compute entry's holds its
 /// dispatch's groups, then a wide one's its learned commits, and a wide
-/// draw's its low regions' count and the region it may write,
-/// after its last region's header. The lists of images come after all else
-/// ([`give_images`]).
+/// draw's its low regions' count, the region it may write and its later
+/// vertex buffers, after its last region's header. The lists of images come
+/// after all else ([`give_images`]).
 pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
 
 /// The memory regions a compute program's waves are given at most:
@@ -254,8 +255,9 @@ pub(crate) const LAUNCH_END: usize = LAUNCH_REGION2 + REGION_DWORDS;
 /// those every mesh shader's waves are given
 /// ([`lower_mesh`](crate::lower_mesh)) and a vertex or pixel entry whose
 /// launch names the table of a root parameter other than 0 or the view
-/// heap, or which stores ([`LaneLaunch::wide`](crate::LaneLaunch::wide)). A
-/// draw's other entries read the first two.
+/// heap, or which stores, or a vertex's that fetches from several buffers
+/// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)). A draw's other entries
+/// read the first two.
 pub const COMPUTE_REGIONS: usize = 8;
 /// The memory regions a compute program's entry is given until a
 /// dispatch of it wants more ([`Layout::compute_launch`]): `memory`,
@@ -288,6 +290,32 @@ pub(crate) const fn launch_region(n: usize) -> usize {
         1 => LAUNCH_REGION1,
         n => LAUNCH_REGION2 + (n - 2) * REGION_DWORDS,
     }
+}
+
+/// Where a wide draw's launch block says which of its regions an entry that
+/// stores may write, one more than its place, or 0 for none
+/// ([`give_written`]): after its low regions' count.
+pub(crate) const LAUNCH_WRITTEN: usize = launch_region(COMPUTE_REGIONS) + 1;
+
+/// Where the header of vertex buffer `n` of a draw starts in its launch
+/// block: [`LAUNCH_BUFFER`], then, for a wide draw, each after it in order
+/// from [`LAUNCH_WRITTEN`] on (docs/shader-draw-form.md §12.4 step 141).
+pub(crate) const fn launch_buffer(n: usize) -> usize {
+    match n {
+        0 => LAUNCH_BUFFER,
+        n => LAUNCH_WRITTEN + 1 + (n - 1) * BUFFER_DWORDS,
+    }
+}
+
+/// The header a launch block holds for `buffer`.
+fn buffer_header(buffer: &Buffer) -> [u32; BUFFER_DWORDS] {
+    let address = buffer.address();
+    [
+        address as u32,
+        (address >> DWORD_BITS) as u32,
+        buffer.stride(),
+        buffer.vertices(),
+    ]
 }
 
 /// The memory region a draw or dispatch reads as `memory` (t0): what the
@@ -385,15 +413,12 @@ pub fn give_images(
     }
 }
 
-/// Ends `block`, [`wide_draw_launch`]'s for a draw with an entry that stores
-/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)), with the place among
-/// its regions of the one the entry may write, or that there is none. Before
-/// [`give_images`], whose lists follow it.
-///
-/// Panics when the block is not that one.
-pub fn give_written(block: &mut Vec<u32>, region: Option<usize>) {
-    assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
-    block.push(region.map_or(0, |n| n as u32 + 1));
+/// Tells an entry that stores
+/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)) the place among the
+/// regions of `block`, [`wide_draw_launch`]'s, of the one it may write. A
+/// block says there is none until then.
+pub fn give_written(block: &mut [u32], region: usize) {
+    block[LAUNCH_WRITTEN] = region as u32 + 1;
 }
 
 /// The list of `learned` commits an entry searches, sorted by base: how many,
@@ -420,7 +445,7 @@ pub fn learned_list(learned: &[Region], most: usize) -> Vec<u32> {
 
 /// The launch block of one pass of a replayed mesh draw
 /// (docs/shader-draw-form.md §12.4 step 4) whose first group is
-/// `first_group`, which has no vertex `buffer`, or of a plain draw with a
+/// `first_group`, which has no vertex `buffers`, or of a plain draw with a
 /// wide entry (step 93), whose first group is 0: [`draw_launch`]'s, as
 /// [`Layout::wide_launch`] makes it. The compute entry's waves and the
 /// assembly and pixel entries of the pass's draw all read it.
@@ -431,11 +456,11 @@ pub fn wide_draw_launch(
     prim_mask_sgpr: Option<u8>,
     regions: &[Region],
     low: usize,
-    buffer: Option<&Buffer>,
+    buffers: &[Buffer],
     first_group: u32,
 ) -> Vec<u32> {
     let wave = launched(sgprs, prim_mask_sgpr);
-    Layout::default().wide_launch(&wave, regions, low, buffer, first_group)
+    Layout::default().wide_launch(&wave, regions, low, buffers, first_group)
 }
 
 /// The dwords each launch block of [`compute_pass_launches`] starts at a
@@ -722,14 +747,7 @@ impl Layout {
         let mut block = self.store(wave);
         block.truncate(LAUNCH_REGION);
         block.extend(region.header());
-        block.extend(buffer.map_or([0; BUFFER_DWORDS], |buffer| {
-            [
-                buffer.address() as u32,
-                (buffer.address() >> DWORD_BITS) as u32,
-                buffer.stride(),
-                buffer.vertices(),
-            ]
-        }));
+        block.extend(buffer.map_or([0; BUFFER_DWORDS], buffer_header));
         block.extend([0; IMAGE_LISTS]);
         block.extend(region1.header());
         // No pass's first group, nor a compute group's SGPR.
@@ -741,7 +759,7 @@ impl Layout {
     }
 
     /// The launch block of a mesh pass whose first group is `first_group`
-    /// (docs/shader-draw-form.md §12.3), which has no vertex `buffer`, or of
+    /// (docs/shader-draw-form.md §12.3), which has no vertex `buffers`, or of
     /// a plain draw with a wide entry (§12.4 step 93), whose first group is
     /// 0: [`launch`](Layout::launch)'s with `first_group` at
     /// [`LAUNCH_FIRST_GROUP`]. A mesh pass's
@@ -751,7 +769,9 @@ impl Layout {
     /// the draw's others the first two: the headers go on from
     /// [`LAUNCH_REGION2`] ([`launch_region`]), [`Region::NONE`] for each
     /// not given, then `low`, how many of the first of them answer a
-    /// 32-bit address (docs/shader-draw-form.md §12.4 step 86).
+    /// 32-bit address (docs/shader-draw-form.md §12.4 step 86), then that
+    /// none may be written ([`give_written`]), then the header of each of
+    /// `buffers` after the first ([`launch_buffer`]).
     ///
     /// Panics when `regions` are more, or `low` is more than they are.
     pub fn wide_launch(
@@ -759,7 +779,7 @@ impl Layout {
         wave: &Wave64,
         regions: &[Region],
         low: usize,
-        buffer: Option<&Buffer>,
+        buffers: &[Buffer],
         first_group: u32,
     ) -> Vec<u32> {
         assert!(
@@ -768,11 +788,12 @@ impl Layout {
             regions.len()
         );
         let region = |n| regions.get(n).copied().unwrap_or(Region::NONE);
-        let mut block = self.launch(wave, [region(0), region(1)], buffer);
+        let mut block = self.launch(wave, [region(0), region(1)], buffers.first());
         block[LAUNCH_FIRST_GROUP] = first_group;
         block.truncate(LAUNCH_REGION2);
         block.extend((2..COMPUTE_REGIONS).flat_map(|n| region(n).header()));
-        block.push(low as u32);
+        block.extend([low as u32, 0]);
+        block.extend(buffers.iter().skip(1).flat_map(buffer_header));
         block
     }
 
@@ -1141,8 +1162,8 @@ mod tests {
             block[LAUNCH_BUFFER..LAUNCH_IMAGES],
             [0x3456_7900, 0x12, 24, 4]
         );
-        assert_eq!(block[LAUNCH_BUFFER_STRIDE], 24);
-        assert_eq!(block[LAUNCH_BUFFER_VERTICES], 4);
+        assert_eq!(block[LAUNCH_BUFFER + BUFFER_STRIDE], 24);
+        assert_eq!(block[LAUNCH_BUFFER + BUFFER_VERTICES], 4);
         // A second region's header, shaped as the first.
         let second = Region {
             base: 0x1_2f2f_0000,
@@ -1246,15 +1267,15 @@ mod tests {
         // later region's header, none for those not given, then how many
         // answer a 32-bit address. A narrow entry of it reads the first two.
         let given = [region, second, third, fourth];
-        let mesh = layout.wide_launch(&wave, &given, 3, None, 7);
-        assert_eq!(mesh.len(), launch_region(COMPUTE_REGIONS) + 1);
+        let mesh = layout.wide_launch(&wave, &given, 3, &[], 7);
+        assert_eq!(mesh.len(), LAUNCH_WRITTEN + 1);
         assert_eq!(mesh[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(mesh[LAUNCH_FIRST_GROUP..LAUNCH_REGION2], [7, 0]);
         for n in 0..COMPUTE_REGIONS {
             let header = given.get(n).copied().unwrap_or(Region::NONE).header();
             assert_eq!(mesh[launch_region(n)..][..REGION_DWORDS], header, "{n}");
         }
-        assert_eq!(mesh[launch_region(COMPUTE_REGIONS)], 3);
+        assert_eq!(mesh[launch_region(COMPUTE_REGIONS)..], [3, 0]);
         // The binding holds the dwords alone, at index 0.
         assert_eq!(memory_image(&wave.memory), [7, 8, 9]);
         let empty = Memory {
@@ -1320,13 +1341,13 @@ mod tests {
     #[test]
     #[should_panic(expected = "3 low regions of 2")]
     fn a_mesh_pass_says_no_more_low_regions_than_it_is_given() {
-        wide_draw_launch(&[], None, &[Region::NONE; 2], 3, None, 0);
+        wide_draw_launch(&[], None, &[Region::NONE; 2], 3, &[], 0);
     }
 
     #[test]
     #[should_panic(expected = "0 low regions of 9")]
     fn a_mesh_pass_is_given_no_more_regions_than_its_waves_have() {
-        wide_draw_launch(&[], None, &[Region::NONE; COMPUTE_REGIONS + 1], 0, None, 0);
+        wide_draw_launch(&[], None, &[Region::NONE; COMPUTE_REGIONS + 1], 0, &[], 0);
     }
 
     #[test]
@@ -1338,21 +1359,22 @@ mod tests {
         };
         let regions = [region, Region::NONE];
         let draw = draw_launch(&sgprs, Some(10), regions, None);
-        let pass = wide_draw_launch(&sgprs, Some(10), &regions, 2, None, 64);
+        let pass = wide_draw_launch(&sgprs, Some(10), &regions, 2, &[], 64);
         assert_eq!(pass[..LAUNCH_FIRST_GROUP], draw[..LAUNCH_FIRST_GROUP]);
         assert_eq!(pass[LAUNCH_FIRST_GROUP], 64);
-        // The images follow all eight regions and the count of low ones.
-        let pass = wide_draw_launch(&sgprs, Some(10), &[region; 8], 5, None, 64);
+        // The images follow all eight regions, the count of low ones and
+        // that none may be written.
+        let pass = wide_draw_launch(&sgprs, Some(10), &[region; 8], 5, &[], 64);
         let mut given = pass.clone();
         give_images(&mut given, 1, &[None], &[]);
-        assert_eq!(pass.last(), Some(&5));
+        assert_eq!(pass[launch_region(COMPUTE_REGIONS)..], [5, 0]);
         assert_eq!(given[LAUNCH_IMAGES] as usize, pass.len());
         given[LAUNCH_IMAGES] = 0;
         assert_eq!(given[..pass.len()], pass);
     }
 
     #[test]
-    fn a_wide_plain_draws_block_holds_its_vertex_buffer_and_every_region() {
+    fn a_wide_plain_draws_block_holds_its_vertex_buffers_and_every_region() {
         let sgprs = [(8, 0x3456_7890), (9, 0x12)];
         let region = |n: u32| Region {
             base: 0x12_0000_0000 + u64::from(n) * 0x1000,
@@ -1361,7 +1383,7 @@ mod tests {
         let regions: [Region; COMPUTE_REGIONS] = std::array::from_fn(|n| region(n as u32));
         let buffer = Buffer::checked(0x12_3456_7900, 100, 24, 24).unwrap();
         let narrow = draw_launch(&sgprs, Some(10), [regions[0], regions[1]], Some(&buffer));
-        let wide = wide_draw_launch(&sgprs, Some(10), &regions, 6, Some(&buffer), 0);
+        let wide = wide_draw_launch(&sgprs, Some(10), &regions, 6, &[buffer], 0);
         // A narrow entry beside a wide one reads what it always read.
         assert_eq!(wide[..LAUNCH_REGION2], narrow[..LAUNCH_REGION2]);
         assert_eq!(
@@ -1372,7 +1394,16 @@ mod tests {
             let at = launch_region(n);
             assert_eq!(wide[at..at + REGION_DWORDS], region.header(), "{n}");
         }
-        assert_eq!(wide[launch_region(COMPUTE_REGIONS)..], [6]);
+        assert_eq!(wide[launch_region(COMPUTE_REGIONS)..], [6, 0]);
+        // A second and a third buffer end the block, each where its part of
+        // the lowered fetch reads it, and change nothing before.
+        let later = [(0x13_0000_0040, 8), (0x14_0000_0080, 12)]
+            .map(|(address, stride)| Buffer::checked(address, 100, stride, stride).unwrap());
+        let buffers = [buffer, later[0], later[1]];
+        let several = wide_draw_launch(&sgprs, Some(10), &regions, 6, &buffers, 0);
+        assert_eq!(several[..wide.len()], wide);
+        assert_eq!(several[launch_buffer(1)..][..4], [0x40, 0x13, 8, 12]);
+        assert_eq!(several[launch_buffer(2)..], [0x80, 0x14, 12, 8]);
         // Each entry's images after the count, the vertex's first.
         let mut given = wide.clone();
         give_images(&mut given, 1, &[None], &[None]);
@@ -1381,25 +1412,16 @@ mod tests {
     }
 
     #[test]
-    fn a_storing_draws_block_ends_with_the_region_it_writes_before_its_images() {
-        let wide = wide_draw_launch(&[], None, &[Region::NONE; 3], 2, None, 0);
-        for (region, held) in [(None, 0), (Some(0), 1), (Some(7), 8)] {
+    fn a_storing_draws_block_says_which_region_it_writes() {
+        let wide = wide_draw_launch(&[], None, &[Region::NONE; 3], 2, &[], 0);
+        assert_eq!(wide[LAUNCH_WRITTEN], 0, "none until it is given");
+        for region in [0, COMPUTE_REGIONS - 1] {
             let mut given = wide.clone();
             give_written(&mut given, region);
-            assert_eq!(given[..wide.len()], wide);
-            assert_eq!(given[wide.len()..], [held]);
-            give_images(&mut given, 1, &[None], &[]);
-            assert_eq!(given[wide.len()], held);
-            assert_eq!(given[LAUNCH_IMAGES] as usize, wide.len() + 1);
+            assert_eq!(given[LAUNCH_WRITTEN], region as u32 + 1);
+            given[LAUNCH_WRITTEN] = 0;
+            assert_eq!(given, wide);
         }
-    }
-
-    #[test]
-    #[should_panic]
-    fn the_region_written_is_given_before_the_images() {
-        let mut block = wide_draw_launch(&[], None, &[Region::NONE; 3], 2, None, 0);
-        give_images(&mut block, 1, &[None], &[]);
-        give_written(&mut block, None);
     }
 
     #[test]

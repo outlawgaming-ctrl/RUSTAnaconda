@@ -7,11 +7,12 @@
 //! ([`Code::new`](crate::jump::Code::new) takes the fetch and refuses a
 //! program with no such call): for each active lane with vertex index `n`
 //! it reads each input's used components from the vertex at
-//! `address + n * stride` and writes them to the input's VGPRs, writes
+//! `address + n * stride` of the buffer the input names and writes them to
+//! the input's VGPRs, writes
 //! the call's link ([`jump::link`](crate::jump::link)) to its destination
 //! pair as a call would, but not as an entry a jump can reach, since the
 //! fetch has returned, and goes on at dword 1. A vertex index at or past
-//! the buffer's last vertex stops the wave ([`FETCH_RANGE`]), and a dword
+//! the last vertex of one of its buffers stops the wave ([`FETCH_RANGE`]), and a dword
 //! memory does not give is [`NOT_GIVEN`]. A wave not launched whole with
 //! a lane active it was not launched with stops first, with
 //! [`LANE_NOT_LAUNCHED`], as a lane instruction does. The shader crate's lowering does
@@ -133,6 +134,8 @@ pub struct Input {
     pub format: Format,
     /// Where the value starts in a vertex, in bytes.
     pub offset: u32,
+    /// Which of the wave's buffers holds it ([`Fetching::buffers`]).
+    pub buffer: u8,
 }
 
 impl Input {
@@ -172,14 +175,26 @@ pub struct Fetch {
     pub instance_id: bool,
 }
 
-/// What a fetching vertex wave is launched with: its fetch, the buffer,
+impl Fetch {
+    /// How many buffers its inputs name: one at least.
+    pub fn buffers(&self) -> usize {
+        let named = self
+            .inputs
+            .iter()
+            .map(|input| usize::from(input.buffer) + 1);
+        named.max().unwrap_or(1)
+    }
+}
+
+/// What a fetching vertex wave is launched with: its fetch, the buffers,
 /// and each lane's vertex index.
 #[derive(Clone, Copy, Debug)]
 pub struct Fetching<'a> {
     /// What the program takes.
     pub fetch: &'a Fetch,
-    /// Where the vertices are.
-    pub buffer: Buffer,
+    /// Where the vertices are: as many as the fetch names
+    /// ([`Fetch::buffers`]).
+    pub buffers: &'a [Buffer],
     /// The vertex index of each lane.
     pub vertex_indices: [u32; LANES],
 }
@@ -289,22 +304,23 @@ impl Wave64 {
         }
         let Fetching {
             fetch,
-            buffer,
+            buffers,
             vertex_indices,
         } = fetching;
         let exec = self.exec;
         let mut fetched = Vec::new();
         for lane in (0..LANES).filter(|lane| exec >> lane & 1 == 1) {
             let n = vertex_indices[lane];
-            if n >= buffer.vertices {
+            if buffers.iter().any(|buffer| n >= buffer.vertices) {
                 return Err(FETCH_RANGE);
             }
-            // A view that wraps past the top of the address space is
-            // memory that is not given, where a dword is read there.
-            let vertex = buffer
-                .address
-                .checked_add(u64::from(n) * u64::from(buffer.stride));
             for input in &fetch.inputs {
+                let buffer = buffers[usize::from(input.buffer)];
+                // A view that wraps past the top of the address space is
+                // memory that is not given, where a dword is read there.
+                let vertex = buffer
+                    .address
+                    .checked_add(u64::from(n) * u64::from(buffer.stride));
                 let at = vertex.and_then(|vertex| vertex.checked_add(u64::from(input.offset)));
                 let dword = |i: u8| {
                     at.and_then(|at| at.checked_add(u64::from(i) * DWORD_BYTES))
@@ -344,6 +360,7 @@ mod tests {
     use crate::memory::Memory;
     use crate::tests::{pair, program, refusal, ENDPGM, STEP_LIMIT, UNTOUCHED};
     use crate::Error;
+    use std::sync::LazyLock;
 
     /// A dword-aligned address above 4 GiB.
     const ADDRESS: u64 = 0x1_2f2f_0000;
@@ -398,9 +415,9 @@ mod tests {
         }
     }
 
-    fn buffer() -> Buffer {
-        Buffer::checked(ADDRESS, VERTICES * STRIDE, STRIDE, STRIDE).unwrap()
-    }
+    /// The one buffer of the test vertices.
+    static BUFFER: LazyLock<[Buffer; 1]> =
+        LazyLock::new(|| [Buffer::checked(ADDRESS, VERTICES * STRIDE, STRIDE, STRIDE).unwrap()]);
 
     /// The position (x, y, z as `used` says) and the colour.
     fn fetch(used: u8) -> Fetch {
@@ -413,12 +430,14 @@ mod tests {
                         components: POSITION_COMPONENTS,
                     },
                     offset: POSITION,
+                    buffer: 0,
                 },
                 Input {
                     first_vgpr: COLOUR_VGPR,
                     used: XYZW,
                     format: Format::Unorm8x4,
                     offset: COLOUR,
+                    buffer: 0,
                 },
             ],
             vertex_id: true,
@@ -432,7 +451,7 @@ mod tests {
         vertex_indices[..VERTEX_OF_LANE.len()].copy_from_slice(&VERTEX_OF_LANE);
         Fetching {
             fetch,
-            buffer: buffer(),
+            buffers: &*BUFFER,
             vertex_indices,
         }
     }
@@ -519,6 +538,7 @@ mod tests {
             used,
             format,
             offset,
+            buffer: 0,
         };
         let floats = Format::Float32 { components: 4 };
         let of = |used| Fetch {
@@ -538,7 +558,7 @@ mod tests {
             wave.memory.dwords = [&FLOATS[..], &HALVES].concat();
             let fetching = Fetching {
                 fetch: &fetch,
-                buffer: Buffer::checked(ADDRESS, stride, stride, stride).unwrap(),
+                buffers: &[Buffer::checked(ADDRESS, stride, stride, stride).unwrap()],
                 vertex_indices: [0; LANES],
             };
             assert_eq!(run(&mut wave, &main, fetching), Ok(2));
@@ -573,6 +593,7 @@ mod tests {
                 used: 0b1,
                 format: Format::Float32 { components: 1 },
                 offset: EXTRA,
+                buffer: 0,
             }],
             ..fetch
         };
@@ -596,6 +617,89 @@ mod tests {
         // The last vertex is in range.
         past.vertex_indices[1] = VERTICES - 1;
         assert_eq!(run(&mut wave, &main, past), Ok(2));
+    }
+
+    /// The colour from the test vertices, a float of each from a second
+    /// buffer behind them, of another stride. Memory holds every vertex in
+    /// both, and each buffer's view the first of them `vertices` says.
+    fn of_two(vertices: [u32; 2]) -> (Fetch, [Buffer; 2], Memory) {
+        const STRIDE1: u32 = 3 * FLOAT_BYTES;
+        let mut fetch = fetch(0b1);
+        fetch.inputs[0] = Input {
+            format: Format::Float32 { components: 1 },
+            offset: FLOAT_BYTES,
+            buffer: 1,
+            ..fetch.inputs[0]
+        };
+        let mut memory = memory(VERTICES);
+        let behind = ADDRESS + u64::from(VERTICES * STRIDE);
+        let of_vertex = |n| [UNTOUCHED, float(n, 7), UNTOUCHED];
+        memory.dwords.extend((0..VERTICES).flat_map(of_vertex));
+        let view = |address, n: usize, stride| {
+            Buffer::checked(address, vertices[n] * stride, stride, stride).unwrap()
+        };
+        let buffers = [view(ADDRESS, 0, STRIDE), view(behind, 1, STRIDE1)];
+        (fetch, buffers, memory)
+    }
+
+    #[test]
+    fn each_input_is_read_from_its_own_buffer() {
+        let (fetch, buffers, memory) = of_two([VERTICES; 2]);
+        assert_eq!(fetch.buffers(), 2);
+        let given = Fetching {
+            buffers: &buffers,
+            ..fetching(&fetch)
+        };
+        let mut wave = Wave64 { memory, ..wave() };
+        let main = program(&[CALL, ENDPGM]);
+        assert_eq!(run(&mut wave, &main, given), Ok(2));
+        for (lane, &n) in VERTEX_OF_LANE.iter().enumerate() {
+            assert_eq!(wave.vgpr(POSITION_VGPR, lane), float(n, 7));
+            let want = f32::from(byte(n, 1)) / f32::from(u8::MAX);
+            assert_eq!(wave.vgpr(COLOUR_VGPR + 1, lane), want.to_bits());
+        }
+    }
+
+    #[test]
+    fn a_vertex_past_either_buffer_stops() {
+        let main = program(&[CALL, ENDPGM]);
+        for vertices in [[VERTICES - 1, VERTICES], [VERTICES, VERTICES - 1]] {
+            let (fetch, buffers, memory) = of_two(vertices);
+            let given = Fetching {
+                buffers: &buffers,
+                ..fetching(&fetch)
+            };
+            let mut wave = Wave64 { memory, ..wave() };
+            let stopped = refusal(run(&mut wave, &main, given));
+            assert_eq!(stopped, FETCH_RANGE, "{vertices:?}");
+            assert!(untouched(&wave, 0..=u8::MAX, 0));
+        }
+    }
+
+    #[test]
+    fn a_fetch_is_given_the_buffers_it_names_and_held_to_each_ones_stride() {
+        let (fetch, buffers, _) = of_two([VERTICES; 2]);
+        let main = program(&[CALL, ENDPGM]);
+        let refused = |fetch: &Fetch, buffers: &[Buffer]| {
+            let given = Fetching {
+                buffers,
+                ..fetching(fetch)
+            };
+            Code::new(&main, Vec::new(), Some(given)).err()
+        };
+        assert_eq!(refused(&fetch, &buffers), None);
+        let other = Some(Error::Code("a fetch given another number of buffers"));
+        assert_eq!(refused(&fetch, &buffers[..1]), other);
+        assert_eq!(
+            refused(&fetch, &[buffers[0], buffers[1], buffers[1]]),
+            other
+        );
+        assert_eq!(refused(&fetch, &[]), other);
+        // The colour's offset is in the first buffer's stride alone.
+        let mut swapped = fetch.clone();
+        swapped.inputs[1].buffer = 1;
+        let past = Some(Error::Code("a fetch input that ends past the stride"));
+        assert_eq!(refused(&swapped, &buffers), past);
     }
 
     #[test]
@@ -653,6 +757,7 @@ mod tests {
                     components: POSITION_COMPONENTS,
                 },
                 offset: POSITION,
+                buffer: 0,
             }],
             ..fetch.clone()
         };
@@ -665,6 +770,7 @@ mod tests {
                 used: 0b1,
                 format,
                 offset,
+                buffer: 0,
             }],
             ..fetch.clone()
         };
@@ -688,10 +794,10 @@ mod tests {
     fn a_view_that_wraps_the_address_space_is_not_given() {
         // Vertex 1 starts past the top of the address space.
         let address = u64::MAX - u64::from(FETCH_ALIGNMENT - 1);
-        let buffer = Buffer::checked(address, 2 * STRIDE, STRIDE, STRIDE).unwrap();
+        let buffers = [Buffer::checked(address, 2 * STRIDE, STRIDE, STRIDE).unwrap()];
         let (mut wave, fetch) = (wave(), fetch(0b111));
         let mut wrapping = fetching(&fetch);
-        wrapping.buffer = buffer;
+        wrapping.buffers = &buffers;
         wrapping.vertex_indices[0] = 1;
         let main = program(&[CALL, ENDPGM]);
         assert_eq!(refusal(run(&mut wave, &main, wrapping)), NOT_GIVEN);
@@ -709,7 +815,7 @@ mod tests {
                 ..fetch.clone()
             };
             let mut wrapping = fetching(&unread);
-            wrapping.buffer = buffer;
+            wrapping.buffers = &buffers;
             wrapping.vertex_indices[0] = 1;
             let mut lane_0 = self::wave();
             lane_0.exec = 1;

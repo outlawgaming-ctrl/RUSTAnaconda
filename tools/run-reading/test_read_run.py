@@ -455,7 +455,7 @@ SAMPLES = [
      {"dispatches first made with a region for a root table": "1: 7",
       "first made dispatches, and their passes": "1 lines: passes 2, most 2"}),
     (("{subject}: memory: {why}", DRAWN,
-      [("root table {parameter} at {table}", 2, "0x5+0x6"), (": {why}", "not opened")]),
+      ("root table {parameter} at {table}{why}", 2, "0x5+0x6", (": {why}", "not opened"))),
      {"`root table` refusals": "1: 1 x # at #+#: not opened",
       "descriptions' `memory:` refusals": "1: 1 x root table # at #+#: not opened"}),
     (stop_line(PROGRAM, "compute", refused_at("s_load_x s1, s2 (0x1 0x2)", WHY)),
@@ -674,6 +674,9 @@ SAMPLES = [
       "cs_6_0 compiles of 10 s or more": "1 lines: ms 10000, most 10000"}),
     (unserved_view(70, "form not taken"),
      {"views by method 70 not served (run 339: 30)": "1: 1 x form not taken"}),
+    (("{subject}: memory: {why}", DRAWN,
+      ("the vertex buffer {buffer} at slot {slot}{why}", "0x5+0x6", 1, (": {why}", "not opened"))),
+     {"descriptions' `memory:` refusals": "1: 1 x the vertex buffer #+# at slot #: not opened"}),
     *[(("{h:?} {}\\n", re.findall(r"\w+", template)[0], 3),
        {what: "3 LEFT" if how is read_run.hatch_gone else "3"})
       for _, what, how, template, _ in read_run.ROWS

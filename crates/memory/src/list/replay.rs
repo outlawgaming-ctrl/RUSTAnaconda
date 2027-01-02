@@ -145,7 +145,7 @@
 //! The vertex buffer views bound pass to the host in
 //! [`Draw::vertex_buffers`] (design vertex-fetch.md F7), for an indexed draw
 //! too, as the title gave them: the resolver checks them against the
-//! description's fetch (`list::resolve::fetch_buffer`). A view whose bytes
+//! description's fetch (`list::resolve::fetch_buffers`). A view whose bytes
 //! are not in the arena refuses the draw ([`Unresolved::Payload`]).
 
 use super::barrier::TEXTURE_BARRIER_BYTES;
@@ -351,17 +351,18 @@ pub enum Unresolved {
     Memory,
     /// The description's vertex entry fetches from a slot the draw binds
     /// no vertex buffer at, or from a buffer the fetch cannot read
-    /// (`anaconda_wave::fetch::Buffer::checked`; `list::resolve::fetch_buffer`,
+    /// (`anaconda_wave::fetch::Buffer::checked`; `list::resolve::fetch_buffers`,
     /// design vertex-fetch.md F7).
     VertexBuffer,
     /// The bound pipeline's input layout gives its vertex shader another
     /// fetch plan than its description's entries were made with
     /// ([`Draw::plan_changed`], design vertex-fetch.md F3).
     LayoutChanged,
-    /// A root view chose the draw's memory region and the bytes of the
-    /// vertex buffer its entry fetches from are not all inside it: one
-    /// region a draw is all that is bound (`list::resolve::region_refusal`,
-    /// design vertex-fetch.md F7).
+    /// A root view chose the draw's memory region and the bytes of the one
+    /// vertex buffer its entry fetches from are not all inside it
+    /// (`list::resolve::region_refusal`, design vertex-fetch.md F7). Several
+    /// are given regions of their own (docs/shader-draw-form.md §12.4 step
+    /// 141).
     FetchRegion,
     /// A direct mesh dispatch under a described mesh pipeline that the
     /// host does not make (docs/shader-draw-form.md §12.4): its pipeline's

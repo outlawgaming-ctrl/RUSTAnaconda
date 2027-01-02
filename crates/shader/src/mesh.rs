@@ -8,7 +8,7 @@ use crate::compute::memory_store;
 use crate::draw::{exports, stage_fields, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
 use crate::emit::{region_buffer, written_regions, Emitter};
 use crate::state::{
-    launch_region, ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP,
+    ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP, LAUNCH_WRITTEN,
     SLOTS, STATUS,
 };
 use crate::{
@@ -203,7 +203,7 @@ static const uint LAUNCH_WRITTEN_REGION = {}u;
 RWByteAddressBuffer stores_to : register(u{WRITTEN_REGISTER});
 
 {}",
-        launch_region(regions) + 1,
+        LAUNCH_WRITTEN,
         memory_store(&written_regions(regions, true))
     )
 }

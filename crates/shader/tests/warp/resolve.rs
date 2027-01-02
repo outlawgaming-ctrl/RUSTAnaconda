@@ -20,6 +20,7 @@
 
 mod learned;
 mod pixel_store;
+mod vertex_buffers;
 mod vertex_store;
 
 use super::draw::{
@@ -197,6 +198,7 @@ fn position_fetch() -> Fetch {
                 components: FETCHED_FLOATS as u8,
             },
             offset: 0,
+            buffer: 0,
         }],
         vertex_id: true,
         instance_id: false,
@@ -293,7 +295,7 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
         stop_names: [&[], &[]],
         learns: [vs, ps].map(learns),
-        fetch: None,
+        fetch: &[],
         interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
         table_slots: [&[], &[]],
@@ -402,7 +404,7 @@ fn mesh_pipeline_lowered(
         ],
         stop_names: [&[], &[]],
         learns: [lowered, ps].map(learns),
-        fetch: None,
+        fetch: &[],
         interpolates: false,
         images: [images_of(lowered), images_of(ps)],
         table_slots,
@@ -433,7 +435,7 @@ fn described() -> Listed<'static> {
     })));
     let fetching = lower_lane_fetching(FETCH_POSITION, STEP_LIMIT, &position_fetch(), false);
     let fetches_in_view = DrawPipeline {
-        fetch: Some(Box::leak(Box::new(position_facts()))),
+        fetch: Box::leak(Box::new([position_facts()])),
         ..pipeline_of(&fetching)
     };
     Listed {
@@ -520,6 +522,20 @@ fn push_draw(r: &mut Recording, vertices: u32) {
     });
 }
 
+/// The title's bind of `buffer` at `slot`, its view kept by `r`.
+fn bound_vertices(r: &mut Recording, slot: u32, buffer: VertexBuffer) -> Command {
+    let view = [
+        &buffer.address.to_le_bytes()[..],
+        &buffer.size.to_le_bytes(),
+        &buffer.stride.to_le_bytes(),
+    ];
+    Command::VertexBuffers {
+        start: slot,
+        count: 1,
+        views: Some(r.copy(&view.concat()).unwrap()),
+    }
+}
+
 /// [`list_into`] before its draw.
 fn bound_list(
     format: u32,
@@ -567,17 +583,7 @@ fn bound_list(
         bound_render_target(&mut r, HANDLE, format, resource),
     ]);
     if let Some(buffer) = vertex_buffer {
-        let view = [
-            &buffer.address.to_le_bytes()[..],
-            &buffer.size.to_le_bytes(),
-            &buffer.stride.to_le_bytes(),
-        ]
-        .concat();
-        commands.push(Command::VertexBuffers {
-            start: 0,
-            count: 1,
-            views: Some(r.copy(&view).unwrap()),
-        });
+        commands.push(bound_vertices(&mut r, 0, buffer));
     }
     for command in commands {
         r.push(command);
@@ -4645,6 +4651,13 @@ fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
     unsafe { std::slice::from_raw_parts(address as *const u32, bytes / 4).to_vec() }
 }
 
+/// Writes `dwords` at `address`, in a test's allocation the replayer has
+/// finished with.
+fn write_dwords(address: u64, dwords: &[u32]) {
+    // SAFETY: the allocation holds them there.
+    unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), address as *mut u32, dwords.len()) };
+}
+
 /// [`TABLE_STORES`]' entry as program 0, its launch map a table at s4 and
 /// one root constant at s5, its rows naming table 0's `slots`.
 fn stores(slots: Vec<(u8, u16)>) -> Counts {
@@ -6079,7 +6092,7 @@ fn table_draw() -> DrawPipeline<'static> {
     };
     DrawPipeline {
         launch: Ok(Box::leak(Box::new(launch))),
-        fetch: Some(Box::leak(Box::new(position_facts()))),
+        fetch: Box::leak(Box::new([position_facts()])),
         table_slots: [&[(1, 0)], &[(COLOUR_TABLE, 0), (COLOUR_TABLE, 1)]],
         ..pipeline_with(
             &lower_lane_fetching(FETCH_AND_LOAD, STEP_LIMIT, &position_fetch(), true),
@@ -6135,7 +6148,12 @@ fn a_draw_reads_through_every_table_its_stages_name() {
     write_table_of(colours, colour, &IMAGE_COLOUR, [0; DESCRIPTOR_BYTES]);
     let wide = |colours, clear| {
         let root = (0, title.address);
-        let buffer = Some(title.fetched());
+        // Past its commit's end: one buffer, unlike several (step 141), need
+        // not be given whole.
+        let buffer = Some(VertexBuffer {
+            size: HOST_BYTES as u32 + FETCHED_STRIDE,
+            ..title.fetched()
+        });
         let mut list = list_into(FLOAT4, RESOURCE, WIDE, root, buffer, 0, clear);
         for (index, handle) in [(1, scales.address()), (COLOUR_TABLE.into(), colours)] {
             list.push(Command::GraphicsRootTable { index, handle });
@@ -6275,7 +6293,7 @@ fn each_stage_of_a_draw_loads_off_the_view_heap_in_a_commit_of_its_own() {
             ),
             DrawPipeline {
                 launch: Ok(Box::leak(Box::new(plain))),
-                fetch: Some(Box::leak(Box::new(position_facts()))),
+                fetch: Box::leak(Box::new([position_facts()])),
                 table_slots: [&[(1, 0)], &[]],
                 ..pipeline_with(
                     &lower_lane_fetching(&vertex, STEP_LIMIT, &position_fetch(), true),
