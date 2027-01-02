@@ -120,11 +120,11 @@
 //! subresources stay as they were, in step or out (§12.4 step 83). A
 //! refused record leaves its subresources out of step, which [`Stale`] keeps
 //! across lists and executes, until a later record on them has the host
-//! move them from wherever they were left, or one moves the title's back to
-//! the layout the host's were left in, which needs no barrier and is
-//! counted refused ([`Unresolved::Barrier`]), as a record to a layout with no
-//! host state is there. Every draw and clear that decodes whole with a
-//! target on an out-of-step subresource is refused
+//! move them from wherever it holds them. One back to where the title had
+//! them before is no exception: the host's may have been elsewhere, if no
+//! record named them before. One to a layout with no host state is refused
+//! there as [`Unresolved::Barrier`], the host unasked. Every draw and clear
+//! that decodes whole with a target on an out-of-step subresource is refused
 //! ([`Unresolved::Barrier`]). The state of a texture a draw's or dispatch's
 //! shaders read or store to is the host's to check. A
 //! barrier call that was not recorded ([`Command::LostBarrier`]) puts
@@ -308,8 +308,7 @@ pub enum Unresolved {
     Range,
     /// A draw or clear while a subresource of its target is out of step
     /// ([`Stale`]): it may be in an unknown state. Or a barrier record on
-    /// out-of-step subresources that needs no barrier, as the host left them
-    /// where it takes them, or whose layout after has no host state.
+    /// out-of-step subresources whose layout after has no host state.
     Barrier,
     /// The pipeline's render target formats, their count or its sample
     /// count differ from the bound views' or their resources', or its
@@ -1208,12 +1207,11 @@ pub struct DepthStencilClear {
 /// outlasts the list that set it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Stale {
-    /// Each out-of-step subresource, with the layout the host's was left in
-    /// and why.
+    /// Each out-of-step subresource, with the layout it was left in and why.
     left: BTreeMap<Part, Left>,
     /// Each subresource the title took to undefined and not back, with the
-    /// layout it had before: where the host's still is if it was in
-    /// step, and so what `left` holds once the next record is refused.
+    /// layout it had before, which `left` holds once the next record is
+    /// refused.
     undefined: BTreeMap<Part, u32>,
     /// A barrier on resources replay cannot name was not applied, so no
     /// resource is known to be in step for the rest of the run.
@@ -1240,10 +1238,11 @@ fn forget<T>(kept: &mut BTreeMap<Part, T>, resource: u64) {
 /// Where a refused barrier record left an out-of-step subresource, and why.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Left {
-    /// The layout the host's was left in: the before-layout of its
-    /// first refused record, or of the one to undefined before that. After a
-    /// record whose range says nothing it is not known, which
-    /// [`LAYOUT_UNDEFINED`] stands for: no record brings one back to that.
+    /// The layout the title had it in before its first refused record, or
+    /// before the one to undefined ahead of that. Only the log tells it: the
+    /// host's is there too where a record moved it there, and may be
+    /// elsewhere where none did. After a record whose range says nothing it
+    /// is not known, which [`LAYOUT_UNDEFINED`] stands for.
     layout: u32,
     /// Why that record was refused.
     why: Unresolved,
@@ -1289,9 +1288,9 @@ impl Stale {
         }
     }
 
-    /// Notes that the host left those of `parts` of `resource` that were in
-    /// step where `left` says, or in the layout held before undefined. One
-    /// out of step already is still where it was first left.
+    /// Notes that those of `parts` of `resource` that were in step were left
+    /// as `left` says, or in the layout held before undefined. One out of
+    /// step already is still where it was first left.
     fn leave(&mut self, resource: u64, parts: Parts, left: Left) {
         for number in parts.numbers() {
             let part = (resource, number);
@@ -1316,20 +1315,20 @@ impl Stale {
     }
 
     /// Each out-of-step subresource, by the title's resource object, with
-    /// the layout the host's was left in.
+    /// the layout it was left in.
     pub fn left(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
         self.left.iter().map(|(part, left)| (part.0, left.layout))
     }
 
-    /// A line for the out-of-step subresources one record left alike: the
-    /// layout the host's were left in, why and to which layout that record
-    /// was refused, and its range (docs/shader-draw-form.md §12.4 steps 58
-    /// and 125).
+    /// A line for each run of subresources left alike: their layout, why and
+    /// to which layout the record that left the first was refused, and its
+    /// range (docs/shader-draw-form.md §12.4 steps 58 and 125).
     pub fn left_lines(&self) -> impl Iterator<Item = String> + '_ {
         let mut last = None;
-        // Asked at each execute, and a texture may have hundreds alike.
+        // Asked at each execute, and a texture may have hundreds alike, each
+        // left by a record of its own.
         let differ = self.left.iter().filter(move |((resource, _), left)| {
-            let this = Some((*resource, **left));
+            let this = Some((*resource, left.layout, left.why, left.after));
             std::mem::replace(&mut last, this) != this
         });
         differ.map(|((resource, _), left)| {
@@ -2840,16 +2839,12 @@ fn apply_barrier(
     // A record from undefined keeps no contents, so it can move the host's
     // from wherever they were left (`HostBarrier::Discard`).
     let discard = before == LAYOUT_UNDEFINED;
-    let held = |number| stale.left.get(&(resource, number)).map(|left| left.layout);
-    // The host's stay where they were left: back in step once the title's
-    // come back to it.
-    if !discard && parts.numbers().all(|number| held(number) == Some(after)) {
-        stale.back_in_step(resource, parts);
-        return Err(Unresolved::Barrier);
-    }
+    let left_out = |number| stale.left.contains_key(&(resource, number));
     // A record says where its subresources are after it: the host moves each
-    // there from the state it holds, which the title's before may not be.
-    let from_host_state = !discard && parts.numbers().any(|number| held(number).is_some());
+    // there from the state it holds, which the title's before may not be. So
+    // it is asked also when they come back to the layout they were left in:
+    // one no record had named is where its texture's first use had it start.
+    let from_host_state = !discard && parts.numbers().any(left_out);
     let kind = if from_host_state {
         let state = layout_state(after).ok_or(Unresolved::Barrier);
         state.map(|after| HostBarrier::Discard { after })
@@ -2867,7 +2862,7 @@ fn apply_barrier(
         Ok(()) => stale.back_in_step(resource, parts),
         // After a host failure nothing more reaches the GPU: nothing is out
         // of step on it.
-        // The first refused record's before is the layout the host holds,
+        // The first refused record's before is the layout they are left in,
         // or that of the one to undefined before it: a later one from
         // undefined does not move it.
         Err(why) if why != Unresolved::Host && before != after => {
@@ -3824,9 +3819,13 @@ mod tests {
         let records = [whole([5, UNDEFINED]), whole([UNDEFINED, 0x1f])];
         replay_records(&records, &mut host, &mut stale);
         assert_eq!(stale.left().collect::<Vec<_>>(), [(RESOURCE, 5)]);
-        // So the title's texture is back where the host's is at 5.
+        // Back to 5, the host moves it from wherever it holds it.
         replay_records(&[whole([0x1f, 5])], &mut host, &mut stale);
-        assert!(stale.in_step() && host.barriers.is_empty());
+        assert!(stale.in_step());
+        assert_eq!(
+            host.barriers,
+            [on_all(HostBarrier::Discard { after: 0x20 })]
+        );
         // An applied record, or a release, ends it: the layout left is then
         // the refused record's own.
         for released in [false, true] {
@@ -3961,8 +3960,8 @@ mod tests {
         assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
         assert!(!stale.in_step());
 
-        // One that moves the title's resource back to where the host's was
-        // left is not applied (counted), and the work after it is made.
+        // One that moves the title's resource back to where it was left is
+        // applied from the host's state, and the work after it is made.
         let mut r = bound();
         r.push(DRAW);
         let back = barrier(&mut r, &[[6, 2]]);
@@ -3973,11 +3972,13 @@ mod tests {
         let mut host = Fake::default();
         let executed = super::replay(&[&r], &mut host, &mut stale);
         assert!(stale.in_step());
-        assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+        assert_eq!(executed.barriers_refused.total(), 0);
+        assert_eq!(executed.barriers_from_host_state, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Barrier), 1);
         assert_eq!(executed.draws_made, 1);
-        assert_eq!(host.barriers, [transition(0x4, 0xc0)]);
-        assert_eq!(host.calls, ["draw", "barrier"]);
+        let from_held = on_all(HostBarrier::Discard { after: 0x4 });
+        assert_eq!(host.barriers, [from_held, transition(0x4, 0xc0)]);
+        assert_eq!(host.calls, ["barrier", "draw", "barrier"]);
 
         // A barrier the host refuses leaves its resource out of step too.
         let mut r = bound();
@@ -4205,11 +4206,29 @@ mod tests {
         assert_eq!(executed.barriers_from_host_state, 1);
         assert_eq!(left_parts(&stale), [(0, 2)]);
         assert_eq!(work_made(&mut stale), [false, true]);
-        // The other comes back to where the host's was left: nothing to ask.
+        // The other comes back to where the title had it: the host is asked
+        // as well, as no record said that its own was there.
         let mut host = Fake::default();
         let executed = replay_records(&[mip(0, [3, 2])], &mut host, &mut stale);
-        assert!(host.barriers.is_empty() && stale.in_step());
+        let from_held = HostBarrier::Discard { after: 0x4 };
+        assert_eq!(host.barriers, [on_mips(0, 1, from_held)]);
+        assert!(stale.in_step());
+        assert_eq!(executed.barriers_from_host_state, 1);
+    }
+
+    #[test]
+    fn a_resource_first_in_a_layout_with_no_host_state_is_moved_from_its_second_round_on() {
+        let (mut host, mut stale) = Default::default();
+        let whole = |layout| record(RESOURCE, layout);
+        let round = [whole([0x1f, 2]), whole([2, 0x1f])];
+        let executed = replay_records(&round, &mut host, &mut stale);
+        assert_eq!(executed.barriers_refused.of(Unresolved::Layout), 1);
         assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+        // Back in 0x1f it is still out of step, so the host is asked.
+        let executed = replay_records(&round[..1], &mut host, &mut stale);
+        assert_eq!(executed.barriers_from_host_state, 1);
+        assert_eq!(host.barriers, [on_all(HostBarrier::Discard { after: 0x4 })]);
+        assert!(stale.in_step());
     }
 
     #[test]
@@ -4378,6 +4397,36 @@ mod tests {
             ],
             "one for all a record left"
         );
+    }
+
+    #[test]
+    fn parts_left_alike_by_records_of_their_own_share_one_line() {
+        // 1,024 slices, a record each. One left for another reason, by a
+        // record to another layout or in another layout has its own line.
+        let (mut host, mut stale) = (refusing(Unresolved::Resource), Stale::default());
+        let of = |range, layout| record_of(RESOURCE, [1, 1028, 1], range, layout);
+        let slice = |n, layout| of([n, 0, 0, 0, 0, 0], layout);
+        let mut records = vec![slice(0, [0x1f, 3]), slice(2, [0x1f, 3])];
+        records.extend((3..1027).map(|n| slice(n, [0x1f, 1])));
+        records.extend([slice(1027, [6, 1]), of([0, 1, 0, 2, 0, 1], [0x1f, 3])]);
+        replay_records(&records, &mut host, &mut stale);
+        assert_eq!(left_parts(&stale).len(), 1028);
+        // So has another texture's, left as the last of these was.
+        let other = record_of(RESOURCE + 1, [1; 3], ALL_SUBRESOURCES, [6, 1]);
+        replay_records(&[other], &mut host, &mut stale);
+        let lines: Vec<_> = stale.left_lines().collect();
+        let first = [
+            "[0, 0,",
+            "[0, 1, 0, 2,",
+            "[2, 0,",
+            "[3, 0,",
+            "[403, 0,",
+            "[ffffffff,",
+        ];
+        assert_eq!(lines.len(), first.len(), "{lines:#?}");
+        for (line, first) in lines.iter().zip(first) {
+            assert!(line.contains(first), "{line}");
+        }
     }
 
     #[test]

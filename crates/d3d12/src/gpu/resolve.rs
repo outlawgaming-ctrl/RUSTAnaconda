@@ -1104,8 +1104,9 @@ impl DrawResolver {
         if stores {
             let viewed = self.viewed.lock().unwrap().resources.get(&key.0).copied();
             let unordered = viewed.is_some_and(|viewed| viewed.allows_unordered_access());
-            let parts: Vec<_> = image.levels(1).filter_map(subresource).collect();
-            inner.texture_for(&self.device, key, unordered, (used, &parts));
+            // The levels stored to are not named: only where a target starts
+            // turns on them, and a move owed is recorded before the store.
+            inner.texture_for(&self.device, key, unordered, (used, &[]));
         }
         let texture = match inner.textures.get(&key) {
             None if !stores => None,
@@ -2032,8 +2033,8 @@ impl NotTaken {
 impl Inner {
     /// `key`'s host texture, or `None` when making it failed; made at first
     /// use, for one in the legacy state `used` of its subresources numbered
-    /// `parts`, with unordered access where `unordered` says the title allows
-    /// it.
+    /// `parts`, which only a target's need name, with unordered access where
+    /// `unordered` says the title allows it.
     fn texture_for(
         &mut self,
         device: &ID3D12Device,
@@ -4099,7 +4100,8 @@ pub(super) mod tests {
     use anaconda_harness::require_gpu;
     use anaconda_memory::list::barrier::{
         HostBarrier, TextureBarrier, LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_RENDER_TARGET,
-        LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS, STATE_TEXTURE_READ,
+        LAYOUT_SHADER_RESOURCE, LAYOUT_UNDEFINED, LAYOUT_UNORDERED_ACCESS,
+        STATE_ALL_SHADER_RESOURCE, STATE_TEXTURE_READ,
     };
     use anaconda_memory::list::shader_view::fixture::{
         shaped_desc, shaped_unordered_desc, shaped_view_desc, texture_view_desc,
@@ -5228,6 +5230,25 @@ pub(super) mod tests {
         assert_eq!(kept.states, [Some(STATE_RENDER_TARGET); 2]);
     }
 
+    /// What this proves: of a resource with two host textures no state is
+    /// told, and no record on it is taken, as the states kept are those of
+    /// the one made last.
+    #[test]
+    fn a_resource_of_two_textures_has_no_state_and_takes_no_record() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        for (format, one) in [(fixture::COLOR_FORMAT, true), (RGBA8, false)] {
+            let view = fixture::render_target_desc(format, 0);
+            let target = target(1, TargetKind::RenderTarget, format, &view);
+            assert!(resolver.render_target(&target).is_some());
+            let to_read = move_to(1, whole(&resolver, 1), STATE_TEXTURE_READ);
+            let told = resolver.states(&to_read);
+            assert_eq!(told, [one.then_some(STATE_RENDER_TARGET); 2]);
+            let taken = resolver.resource(&to_read);
+            assert_eq!(taken.is_some(), one);
+        }
+    }
+
     /// The resource `n`, a texture of `slices` and `mips` in `format` with the
     /// resource flags `flags`.
     fn textured(n: u64, format: u32, [slices, mips]: [u16; 2], flags: u32) -> Viewed {
@@ -5515,6 +5536,37 @@ pub(super) mod tests {
         let adapter = Adapter::enumerate(AdapterKind::Warp, true);
         let gpu = adapter.and_then(|adapter| GpuContext::new(&adapter));
         assert_eq!(records_on_parts(require_gpu!(gpu)), Some(Vec::new()));
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 125): a slice no
+    /// record had named starts in the state of its texture's first use, so
+    /// one whose first record was refused is moved from there by the next,
+    /// though that only takes it back to the layout the title had it in.
+    #[test]
+    fn a_slice_no_record_had_named_is_moved_from_where_its_texture_started() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = Arc::new(resolver(&gpu));
+        let mut replayer = Replayer::new(gpu.clone(), Box::new(resolver.clone()), false).unwrap();
+        let (read, depth) = (LAYOUT_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE);
+        let array = textured(1, R32_TYPELESS, [2, 1], DEPTH | UNORDERED);
+        let slice = |n| [n, 0, 0, 0, 0, 0];
+        let view = fixture::depth_desc(fixture::DEPTH_FORMAT, DSV_TEXTURE2DARRAY, 0, 0, 1);
+        let mut r = Recording::new();
+        push_record(&mut r, &array, slice(0), [read, depth]);
+        push_clear(
+            &mut r,
+            &bound(&array, TargetKind::Depth, &view),
+            CLEAR_DEPTH,
+        );
+        push_record(&mut r, &array, slice(0), [depth, read]);
+        // Direct3D has no unordered access to a depth texture.
+        push_record(&mut r, &array, slice(1), [read, LAYOUT_UNORDERED_ACCESS]);
+        push_record(&mut r, &array, slice(1), [LAYOUT_UNORDERED_ACCESS, read]);
+        let executed = replayer.execute(&[&r]);
+        assert_eq!((executed.barriers_made, executed.clears_made), (3, 1));
+        assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
+        assert_eq!(executed.barriers_refused.total(), 1, "{executed:?}");
+        assert_eq!(held_in(&resolver, 1), Some(STATE_ALL_SHADER_RESOURCE));
     }
 
     #[test]
