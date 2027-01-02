@@ -13,9 +13,9 @@
 //! of a description lies in the console's memory, and its copy out as rows.
 //!
 //! Of the console's own modes [`Order`] knows mode 10 (64 KiB blocks), for
-//! elements of 1, 2, 8 and 16 bytes, and mode 0 (rows), which it takes as the
-//! packed rows the host's texture computer tells the title to write, not as
-//! the console would pad them. It refuses the rest by name.
+//! elements of 1, 2, 4, 8 and 16 bytes, and mode 0 (rows), which it takes as
+//! the packed rows the host's texture computer tells the title to write, not
+//! as the console would pad them. It refuses the rest by name.
 
 mod description;
 pub mod format;

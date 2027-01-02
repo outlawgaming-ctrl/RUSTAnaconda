@@ -396,11 +396,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   (`order.rs`, docs/shader-draw-form.md §12.4 step 89), and the block's
   shape, the tail's largest level and the order of a chain's blocks
   (`tiles.rs`); what `order.rs` refuses for: that a level's side is rounded
-  up, and that the chip's variants order 4-byte elements in two ways; and
-  what it says the console would do with rows: pad each to 256 bytes and put
-  the smallest level first (step 139). The tables and rules are
-  written anew from what those files say; no Mesa or AMD code or file is
-  copied into this repository.
+  up; that the chip's variants order 4-byte elements in two ways, and which
+  chips have which (step 140); and what it says the console would do with
+  rows: pad each to 256 bytes and put the smallest level first (step 139).
+  The tables and rules are written anew from what those files say; no Mesa or
+  AMD code or file is copied into this repository.
 
 ## AMD rectangle facing sources (reference only)
 

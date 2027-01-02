@@ -660,6 +660,10 @@ mod tests {
             layout: TILED,
             ..rows_of(BC7, 256, 128)
         };
+        let tiled_rgba8 = Description {
+            format: RGBA8,
+            ..tiled
+        };
         let array = |desc| Description {
             depth_or_array: 3,
             ..desc
@@ -670,6 +674,8 @@ mod tests {
             (rows_of(BC1, 24, 8), [0, 1], ONE_SLICE),
             // Level 0 has a tile of its own, the rest the tail.
             (tiled, [0, 4], ONE_SLICE),
+            // Levels 0 and 1 have tiles of their own.
+            (tiled_rgba8, [0, 1], ONE_SLICE),
             (array(rows_of(RGBA8, WIDTH, 5)), [0, 2], [0, 3]),
             (array(tiled), [0, 4], [1, 2]),
         ] {

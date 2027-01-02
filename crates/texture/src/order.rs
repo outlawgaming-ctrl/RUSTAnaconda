@@ -58,6 +58,14 @@ const ELEMENTS_OF_2: BlockBits = [
     x(0), x(1), x(2), x(3), y(0), y(1), y(2), x(4),
     y(3), x(5), y(4), x(6), y(5), x(7), y(6), x(8),
 ];
+/// The bits of a block of 4-byte elements, lowest first. The one size the
+/// chip's variants order in two ways; this is the later's, whose
+/// instructions the title's shaders use (`v_fma_legacy_f32`).
+#[rustfmt::skip]
+const ELEMENTS_OF_4: BlockBits = [
+    x(0), x(1), x(2), x(3), y(0), y(1), x(4), y(2),
+    y(3), x(5), y(4), x(6), y(5), x(7), y(6), x(8),
+];
 /// The bits of a block of 8-byte elements, lowest first.
 #[rustfmt::skip]
 const ELEMENTS_OF_8: BlockBits = [
@@ -102,8 +110,7 @@ pub enum OrderRefusal {
     Slice { slice: u32, slices: u16 },
     /// A layout field whose element order is not known.
     Layout(u32),
-    /// Tiled elements of a size whose order is not known. The chip's
-    /// variants order 4-byte elements in two ways.
+    /// Tiled elements of a size the order has no table for.
     ElementBytes(u32),
     /// Several tiled levels of sides that are not powers of two: a side that
     /// does not halve evenly the console rounds up, D3D12 and [`Tiles`] down.
@@ -234,6 +241,7 @@ impl Order {
         let block = match self.element_bytes {
             1 => ELEMENTS_OF_1,
             2 => ELEMENTS_OF_2,
+            4 => ELEMENTS_OF_4,
             8 => ELEMENTS_OF_8,
             16 => ELEMENTS_OF_16,
             bytes => return Err(OrderRefusal::ElementBytes(bytes)),
@@ -370,6 +378,11 @@ mod tests {
         block: (256, 128),
         bits: "x0 x1 x2 x3 y0 y1 y2 x4 y3 x5 y4 x6 y5 x7 y6 x8",
     };
+    const RGBA8: Elements = Elements {
+        format: 28,
+        block: (128, 128),
+        bits: "x0 x1 x2 x3 y0 y1 x4 y2 y3 x5 y4 x6 y5 x7 y6 x8",
+    };
     const BC1: Elements = Elements {
         format: 71,
         block: (128, 64),
@@ -500,6 +513,8 @@ mod tests {
         for (elements, expected) in [
             (R8, [0x1, 0x10, 0x8, 0x1d]),
             (RG8, [0x2, 0x10, 0x20, 0x3a]),
+            // The chip's earlier variant has the last at 0xb4.
+            (RGBA8, [0x4, 0x10, 0x20, 0x74]),
             (BC1, [0x8, 0x10, 0x80, 0xd8]),
             (BC7, [0x10, 0x20, 0x80, 0x2b0]),
         ] {
@@ -516,7 +531,7 @@ mod tests {
 
     #[test]
     fn a_block_s_elements_fill_it_each_in_a_place_of_its_own() {
-        for elements in [R8, RG8, BC1, BC7] {
+        for elements in [R8, RG8, RGBA8, BC1, BC7] {
             let (across, down) = elements.block;
             let one_block = elements.desc(elements.texels(across), elements.texels(down), 1);
             let order = Order::of(&one_block, 0, 0).unwrap();
@@ -595,6 +610,13 @@ mod tests {
         // 3 x 3 of 8-byte blocks.
         round_trip(&R8, (1000, 300), 8, &[(0, 4)]);
         round_trip(&BC1, (1030, 515), 9, &[(0, 3)]);
+        // 4-byte texels: 2 x 2 tiles of 128 x 128, one, then the tail.
+        round_trip(
+            &RGBA8,
+            (256, 256),
+            6,
+            &[(2 * TILE, 2), (TILE, 1), (0x8000, 1), (0x4000, 1)],
+        );
         // 1-byte texels with a tail from 128 x 128.
         round_trip(&R8, (256, 256), 2, &[(TILE, 1), (0x8000, 1), (0x4000, 1)]);
     }
@@ -623,7 +645,7 @@ mod tests {
 
     #[test]
     fn the_tail_s_levels_keep_apart_and_inside_their_tile() {
-        for elements in [R8, RG8, BC1, BC7] {
+        for elements in [R8, RG8, RGBA8, BC1, BC7] {
             let (across, down) = elements.block;
             // Every size a tail can start with: half a block by a block.
             for (width, height) in (0..=(across / 2).ilog2())
@@ -818,15 +840,13 @@ mod tests {
                 &format!("texture layout {layout:#x}'s element order is not known"),
             );
         }
-        // RGBA8 (28), and the 12 bytes of R32G32B32 (6).
-        for (format, bytes) in [(28, 4), (6, 12)] {
-            check(
-                Description { format, ..good },
-                0,
-                OrderRefusal::ElementBytes(bytes),
-                &format!("the tiled order of {bytes}-byte elements is not known"),
-            );
-        }
+        // R32G32B32.
+        check(
+            Description { format: 6, ..good },
+            0,
+            OrderRefusal::ElementBytes(12),
+            "the tiled order of 12-byte elements is not known",
+        );
         // One side is enough, and a multiple of a block is not.
         for (width, height) in [(96, 64), (64, 96)] {
             check(

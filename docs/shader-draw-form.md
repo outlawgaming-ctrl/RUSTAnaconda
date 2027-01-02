@@ -9115,7 +9115,8 @@ sample, and for a log line worded anew.
       KiB `D` order with no pipe XOR: a table of 16 offset bits for each
       element size, the tail of small levels first, then the whole-tile
       levels from the smallest to the largest (CREDITS.md). Refused by name:
-      4-byte elements, which two variants of the chip order in two ways;
+      4-byte elements, which two variants of the chip order in two ways
+      (taken since step 140);
       formats of depth and stencil, which lie apart; several levels of sides
       that are not powers of two; arrays; each other mode; and the title's
       own rows (0x100) where the console pads them (arrays and these taken
@@ -12720,7 +12721,8 @@ sample, and for a log line worded anew.
 
      **Left out:** 1D and 3D textures at an address, as no run showed one; a
      store to R8G8B8A8_UINT; elements of 4 bytes in the 64 KiB tiles, as since
-     step 89, which all of these formats but R8_UNORM have; and a run of slices
+     step 89, which all of these formats but R8_UNORM have (taken since step
+     140); and a run of slices
      whose rows pass the staging ring's 32 MiB, as those of a BC7 cube of 2048
      by 2048 do. The last two are refused by name at the load.
 
@@ -12745,3 +12747,34 @@ sample, and for a log line worded anew.
      image not given because no store runs through its format, as a refused
      view of either new format no longer shows that; and the `textures loaded
      so far` line, whose levels now count each slice's.
+
+140. Built, the textures in 64 KiB tiles (layout 0x10a) whose elements have 4
+     bytes: R8G8B8A8, R10G10B10A2, R11G11B10, R16G16, R32 and the others of
+     that size. Step 89 refused each by name, as the vendor's library gives two
+     orders for them, one for each variant of the chip, which swap two bits of
+     an element's offset in its tile (bits 6 and 7). Each lane that read such a
+     texture stopped. For elements of 1, 2, 8 and 16 bytes the library's two
+     tables are the same, and no size's depends on the number of pipes.
+
+     **Which variant the console is.** The title's shaders say it: in run 82's
+     survey 573 of them use `v_fma_legacy_f32`. LLVM's assembler takes that
+     opcode for the chips from gfx1030 on and for none before (gfx1010 and
+     gfx1013 tried), and the library gives every chip from there on the second
+     order (`supportRbPlus`). So `anaconda_texture::Order` has one more table,
+     the second's.
+
+     No switch. As with each other size, a made draw or dispatch that reads one
+     counts `Hatch::TextureLoadAssumed`: that the console follows the library
+     here is not checked against a picture. The other order would show in each
+     square of 8 by 8 texels: two of its four squares of 4 by 4 change places.
+
+     **Left out:** elements of 12 bytes, which the library's tables do not
+     have; layouts 0x102 and 0x105.
+
+     **Proof:** unit tested without the game: offsets worked out by hand, one
+     of them where the two orders part; that a tile's elements fill it; each
+     level of a chain of 256 by 256 texels, with whole tiles and a tail; and
+     that no level of a tail lies on another. On a software adapter in a
+     container: each level of a chain of 256 by 128 texels loaded, from the
+     first and from the second on. Not run on WARP, in the game or on a real
+     card. What to read from the next run is step 139's.
