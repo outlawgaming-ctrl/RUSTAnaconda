@@ -716,6 +716,9 @@ pub const FLOWS: &[&[u32]] = &[
     &[0xd778_0801, 0x0004_0100, ENDPGM],
     &[0xd778_1001, 0x0004_0100, ENDPGM],
     &[0xd777_1801, 0x0004_0100, ENDPGM],
+    // v_permlanex16_b32 with [1,0] and [1,1], and op_sel bit 3 beside each.
+    &[0xd778_4801, 0x0004_0100, ENDPGM],
+    &[0xd778_5801, 0x0004_0100, ENDPGM],
     // Cross-lane moves onto their own source, v0: ds_swizzle_b32,
     // ds_bpermute_b32, ds_permute_b32, DPP8 and v_permlane16_b32.
     &[0xd8d4_401f, 0x0000_0000, ENDPGM],

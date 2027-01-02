@@ -11539,3 +11539,38 @@ compute, and drawn from what the waves exported.
      Stops at "an image descriptor other than an image of the
      instruction's shape" in a program that declares a cube; and a seam where a
      lit surface goes from one face to the next.
+
+132. Built, `v_permlane16_b32` and `v_permlanex16_b32` with op_sel bit 3 set
+     beside bit 0. 7 of the 971 compute programs run 334's scene asked for stop
+     at op_sel bits past the two this project knew (469, 532, 563, 1275, 1305,
+     2112 and 2396). 1275 matters most: with 1274 it writes the arguments of 85
+     to 124 indirect programs.
+
+     AMD's guides give op_sel a meaning of its own here: bit 0 fetches from
+     inactive lanes, bit 1 is the bound control, and the others are reserved.
+     LLVM 9 to 16 set bit 3 with every bit 0, by a mistake that LLVM 17 mended
+     ([D144519](https://reviews.llvm.org/D144519)), and the drivers of those
+     years made every subgroup scan with it, whose 32-bit results came out
+     whole. So bit 3 is taken to do nothing beside bit 0 (`PERMLANE_WITH_FI`).
+
+     **One assumption**, as no document says so: a shader that holds such an
+     instruction counts `Hatch::ShaderApproximate`. Its text is the one it has
+     without the bit. Still refused, by name: bit 2, bit 3 without bit 0, and
+     abs and neg, which LLVM 15 and 16 set by the same mistake.
+
+     That the 7 programs hold this bit is not read yet: the line of a stop
+     names the field and not its bits.
+
+     **Proof:** unit tests without the game: both opcodes with the bit leave
+     what they leave without it, with the bound control and without, in waves of
+     both sizes; each other use of the two bits is refused; the text and the
+     count. The corpus has a program of
+     each pair of bits, which the lowered form and the interpreter agree on, and
+     on a software adapter in a container its text leaves the interpreter's
+     bits. Each rule was seen failing when taken out. Not run on WARP, in the
+     game or on a real card.
+
+     **To read from the next run:** whether one of the 7 still stops with
+     `modifier not applied: op_sel`, `abs` or `neg`. If so, dump it
+     (`ANACONDA_DUMP_COMPUTE`) and read bits 8 to 14 of each dword 0xd777....
+     and 0xd778...., and bits 29 to 31 of the dword after it.

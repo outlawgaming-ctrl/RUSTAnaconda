@@ -165,6 +165,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   on 2027-01-02: that `v_add_f64` rounds by the half- and double-float round
   mode, and that the same one is set for `v_cvt_f32_f64`, of which Mesa
   (below) says otherwise.
+- Use, for op_sel bit 3 of `v_permlane16_b32` and `v_permlanex16_b32`
+  (`crates/wave/src/lanes.rs`; §12.4 step 132): `VOP3Instructions.td` and
+  `SIInstrInfo.td` of the release branches 9 to 20 and the change that mended
+  them (https://reviews.llvm.org/D144519, commit `80a8e6805ab8`), read on
+  2027-01-02: that LLVM 9 to 16 set the bit with every bit 0, by mistake.
 - Use, for `v_fma_legacy_f32` (§12.4 step 95): that a zero times anything,
   a NaN or an infinity included, gives +0, which is then added to the third
   source, so a -0 there gives +0 (`AMDGPUInstCombineIntrinsic.cpp`, as

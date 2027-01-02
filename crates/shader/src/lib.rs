@@ -1831,6 +1831,19 @@ pub(crate) mod tests {
         assert_eq!(tally.get(Hatch::ShaderStopped), 1);
     }
 
+    /// What this proves (§12.4 step 132): a row permute whose op_sel has the
+    /// reserved bit 3 is the same text as without, and counts as approximate.
+    #[test]
+    fn a_row_permute_with_the_reserved_op_sel_bit_is_counted_approximate() {
+        /// `v_permlanex16_b32 v1, v0, s0, s1 op_sel:[1,0]`.
+        const WITH_FI: u32 = 0xd778_0801;
+        let permuted = |bits: u32| lower(&[WITH_FI | bits, 0x0004_0100, ENDPGM], STEP_LIMIT);
+        let (known, reserved) = (permuted(0), permuted(1 << 14));
+        assert!(known.approximations().is_empty());
+        assert_eq!(reserved.approximations(), ["v_permlanex16_b32"]);
+        assert_eq!(reserved.hlsl(), known.hlsl());
+    }
+
     #[test]
     fn half_float_opcodes_share_one_call_and_each_is_counted_approximate_once() {
         /// `v_add_f16_e32 v1, v0, v2`, `v_min_f16_e32 v1, v0, v2` and

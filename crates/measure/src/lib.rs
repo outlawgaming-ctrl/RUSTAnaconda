@@ -115,6 +115,11 @@ pub enum Hatch {
     /// face's and not the next one's (§12.4 step 131); that goes once the
     /// filter crosses the edge.
     ///
+    /// A `v_permlane16_b32` or `v_permlanex16_b32` whose op_sel bit 3 is set
+    /// beside bit 0 counts it too: the guides call the bit reserved, and it is
+    /// taken to do nothing (docs/shader-draw-form.md §12.4 step 132); that
+    /// goes when a captured run shows the results.
+    ///
     /// A program that reads its own address (`s_getpc_b64`) counts it too, as
     /// the address is a made one; that goes when the console's is known, or
     /// the program is shown to read only its own data by it. No switch turns

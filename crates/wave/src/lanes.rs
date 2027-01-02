@@ -28,6 +28,12 @@ pub const PERMLANE_SELECT_BITS: usize = 4;
 pub const PERMLANE_FI: u8 = 1 << 0;
 /// `v_permlane16_b32` op_sel bit 1: read zero from an inactive lane.
 pub const PERMLANE_BOUND_CTRL: u8 = 1 << 1;
+/// `v_permlane16_b32` op_sel bit 3, which the guides call reserved. It is
+/// taken to do nothing beside [`PERMLANE_FI`]: LLVM 9 to 16 set it with every
+/// fetch of inactive lanes, by mistake, in shaders this hardware runs right
+/// (<https://reviews.llvm.org/D144519>). A lowered shader that holds one
+/// counts as approximate. Alone it is refused, as is bit 2.
+pub const PERMLANE_WITH_FI: u8 = 1 << 3;
 /// Bytes per lane in a `ds_permute_b32`/`ds_bpermute_b32` address.
 pub const PERMUTE_LANE_BYTES: u32 = 4;
 
@@ -198,12 +204,16 @@ impl Wave64 {
     /// lane reads the lane its select names, in its own row or the half's
     /// other row. op_sel bit 0 (`fi`) reads inactive lanes; otherwise an
     /// inactive source reads 0 with op_sel bit 1 (`bound_ctrl`) and leaves
-    /// the destination as it was without.
+    /// the destination as it was without. Bit 3 is [`PERMLANE_WITH_FI`].
     pub(crate) fn permute_rows(&mut self, inst: &Instruction, across: bool) -> Result<(), Refusal> {
-        plain(inst, PERMLANE_FI | PERMLANE_BOUND_CTRL)?;
         let Modifiers::Vop3 { op_sel, .. } = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
+        let with_fi = match op_sel & PERMLANE_FI {
+            0 => 0,
+            _ => PERMLANE_WITH_FI,
+        };
+        plain(inst, PERMLANE_FI | PERMLANE_BOUND_CTRL | with_fi)?;
         let (fi, bound_ctrl) = (op_sel & PERMLANE_FI != 0, op_sel & PERMLANE_BOUND_CTRL != 0);
         let (dst, [src, low, high]) = one_destination(inst)?;
         let (dst, src) = (vgpr(dst)?, vgpr(src)?);

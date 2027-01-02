@@ -66,7 +66,7 @@ use anaconda_wave::jump::{
 };
 use anaconda_wave::lanes::{
     dpp16_source, one_destination, permute_refusal, swizzle_pattern, swizzle_source,
-    DPP8_INACTIVE_SOURCE, PERMLANE_BOUND_CTRL, PERMLANE_FI, ROW_LANES,
+    DPP8_INACTIVE_SOURCE, PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMLANE_WITH_FI, ROW_LANES,
 };
 use anaconda_wave::launch::{
     refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, HELPER_STORE,
@@ -2772,13 +2772,17 @@ have = {bound_ctrl};
     /// lane reads the lane its select names, in its own row or the half's
     /// other row. op_sel bit 0 (`fi`) reads inactive lanes; otherwise an
     /// inactive source reads 0 with op_sel bit 1 (`bound_ctrl`) and leaves
-    /// the destination as it was without.
+    /// the destination as it was without. That bit 3 does nothing is assumed
+    /// ([`PERMLANE_WITH_FI`]), so counted approximate.
     fn permute_rows(&mut self, inst: &Instruction, across: bool) -> Option<Body> {
         self.cost.lane_loops += 1;
         self.cost.cross_lane += 1;
         let Modifiers::Vop3 { op_sel, .. } = inst.modifiers else {
             return None;
         };
+        if op_sel & PERMLANE_WITH_FI != 0 {
+            self.approximate.push(inst.info.name);
+        }
         let (dst, [src, low, high]) = one_destination(inst).ok()?;
         let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
         let (low, high) = (read(inst, low)?, read(inst, high)?);
