@@ -659,7 +659,7 @@ ROWS = [
     ("137", "cs_6_0 compiles", sums, "{=cs_6_0} compiled by DXC in {n} ms", ("ms",)),
     ("137", "cs_6_0 compiles of 10 s or more", sums, "{=cs_6_0} compiled by DXC in {long} ms",
      ("ms",)),
-    ("139", "views by method 70 not served (run 339: 30)", forms,
+    ("139 140", "views by method 70 not served (run 339: 30)", forms,
      "view creation by method {=70} not served: {_}refused: {why}", ()),
 ]
 
