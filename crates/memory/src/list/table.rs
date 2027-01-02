@@ -626,15 +626,16 @@ impl TableRead {
         Some(writes)
     }
 
-    /// Whether one of `slots` holds a view the host made read only: a store
-    /// through it would land, as a wave reads no tag, and be named by
+    /// The first of `slots` that holds a view the host made read only: a
+    /// store through it would land, as a wave reads no tag, and be named by
     /// nothing above (docs/shader-draw-form.md §12.4 step 118).
-    pub fn read_only_in(&self, slots: SlotMask) -> bool {
+    pub fn read_only_in(&self, slots: SlotMask) -> Option<u16> {
         let descriptors = self.descriptors.as_deref().unwrap_or_default();
         let read_only = |d: &ReadDescriptor| d.recorded().is_some_and(|view| !view.writable);
         (0..SlotMask::SLOTS)
             .zip(descriptors)
-            .any(|(slot, descriptor)| slots.contains(slot) && read_only(descriptor))
+            .find(|&(slot, descriptor)| slots.contains(slot) && read_only(descriptor))
+            .map(|(slot, _)| slot)
     }
 
     /// Every writable view in its slots, each in every buffer marked

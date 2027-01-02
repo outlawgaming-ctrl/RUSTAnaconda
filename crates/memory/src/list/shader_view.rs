@@ -167,9 +167,12 @@ impl Format {
     }
 }
 
-/// The T# format of a view in DXGI format `view`, if one is served, for the
-/// buffer views' test of their own table.
-#[cfg(test)]
+/// Whether a view of `dimension` in DXGI `format` is taken of some texture.
+pub(super) fn form_taken(dimension: u32, format: u32) -> bool {
+    shape_of(dimension).is_some() && image_format(format).is_some()
+}
+
+/// The T# format of a view in DXGI format `view`, if one is served.
 pub(super) fn image_format(view: u32) -> Option<u32> {
     let format = FORMATS.iter().find(|format| format.view == view)?;
     Some(format.image)

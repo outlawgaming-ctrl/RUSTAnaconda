@@ -3859,7 +3859,9 @@ fn a_dispatch_reads_a_typed_and_a_structured_shader_view() {
     let refused = execute(1);
     assert_eq!(refused.dispatches_made, 0, "{refused:?}");
     assert_eq!(
-        refused.dispatches_refused.of(Unresolved::ComputeDescriptor),
+        refused
+            .dispatches_refused
+            .of(Unresolved::ComputeStoreReadOnly),
         1,
         "{refused:?}"
     );

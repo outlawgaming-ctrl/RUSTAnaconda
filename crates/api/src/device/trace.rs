@@ -3,6 +3,7 @@
 //! worded, which calls are worded at all, and the counts behind both.
 //! Nothing here serves a method.
 
+use super::view::RefusedView;
 use super::{
     CLOSES_WITH_FIELDS, DEVICE_KIND, KINDS, LIST_KIND, QUEUE_KIND, SLOTS, UNMET_WAITS, VTABLES,
 };
@@ -52,8 +53,8 @@ pub(super) const VIEW_CREATIONS: [usize; 8] = [17, 18, 19, 20, 21, 24, 61, 70];
 /// Calls of each view creation logged from the start of a run: the title
 /// makes its targets' views at start-up, before any frame logged in order,
 /// and the first [`LOGGED`] calls cannot say which handles they fill. A
-/// refused view past them is logged when it is the first of its form
-/// ([`unserved_logged`]).
+/// refused view past them is logged when it is the run's first refused for
+/// its check and form ([`unserved_logged`]).
 const VIEW_CREATIONS_LOGGED: u32 = 256;
 
 /// Bytes printed from behind a group's records pointer: two texture
@@ -221,22 +222,24 @@ pub(super) fn view_creation_logged(kind: usize, n: usize, before: u32) -> bool {
 
 /// Whether an unserved call of `kind` method `n` with `args`, counted as
 /// `seen`, is logged: one of the first calls, one of a frame logged in
-/// order, one a cap above still takes, or a refused view creation that is
-/// the first of its form (`first_form`).
+/// order, one a cap above still takes, or a view creation that is the run's
+/// first `refused` for its check and form.
 pub(super) fn unserved_logged(
     kind: usize,
     n: usize,
     args: &[usize],
     seen: &Seen,
-    first_form: bool,
+    refused: Option<RefusedView>,
 ) -> bool {
+    // Noted whatever else logs the call, so each is logged once.
+    let first_refused = refused.is_some_and(RefusedView::first);
     // Counted first: the index buffer's cap counts its non-null views.
     let evidence = evidence_logged(kind, n, seen.before, args);
     // Last, so a call logged for another reason takes no late turn.
     seen.logged()
         || view_creation_logged(kind, n, seen.before)
         || evidence
-        || first_form
+        || first_refused
         || late_unserved_logged(kind, n)
 }
 

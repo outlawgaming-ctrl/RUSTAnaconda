@@ -447,37 +447,27 @@ fn not_served(
             list::mark(this as *const list::List, n);
         }
     }
-    // Noted whatever else logs the call, so its form is logged once.
-    let form = (kind == DEVICE_KIND)
-        .then(|| view::RefusedForm::of(n, &args, crate::shaders::title_bytes))
+    // Asked again only here: a refused call, never a served one.
+    let refused = (kind == DEVICE_KIND)
+        .then(|| {
+            let replays = with_run(view::replays) == Some(true);
+            let refuse_unchecked = view::early_views_refused();
+            view::RefusedView::of(n, replays, refuse_unchecked, this as *const Object, args)
+        })
         .flatten();
-    let first_form = form.is_some_and(view::RefusedForm::first);
-    if trace::unserved_logged(kind, n, &args, &seen, first_form) {
+    if trace::unserved_logged(kind, n, &args, &seen, refused) {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
         if kind == DEVICE_KIND {
-            // Asked again only here: a logged call, never a served one.
-            let refused = (n == CREATE_VIEW_AT_ADDRESS).then(|| {
-                let replays = with_run(view::replays) == Some(true);
-                let refuse_unchecked = view::early_views_refused();
-                view::view_at_address_refusal(
-                    replays,
-                    refuse_unchecked,
-                    this as *const Object,
-                    args,
-                )
-            });
-            let said = [refused.map(|r| r.to_string()), form.map(|f| f.to_string())];
-            let said: Vec<String> = said.into_iter().flatten().collect();
             let line = view::unserved_view_line(
                 n,
                 &args,
                 |id| view::host_resource(id).map(|r| (r.address, r.width())),
                 heap_slot,
                 crate::shaders::title_bytes,
-                (!said.is_empty()).then(|| said.join(", ")).as_deref(),
+                refused.as_ref().map(|r| r as &dyn std::fmt::Display),
             );
             if let Some(line) = line {
                 eprintln!("[graphics] frame {frame}: {line}");

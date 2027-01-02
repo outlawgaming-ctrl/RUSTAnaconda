@@ -5068,10 +5068,11 @@ compute, and drawn from what the waves exported.
     of T 32-byte records with x not 0, first [index:x ...] (read in U us)`
     (`list::evidence::BufferSummary`, at most eight listed; a record is
     the view's stride when it is structured in whole dwords of at least
-    an argument's twelve bytes, else 32 bytes). It is read one dword at a
-    time in `Resolve::ran`, after the execute's fence wait, with the
-    replay lock held, and keeps no copy; the time it took is on the line,
-    as it has not been measured in a run.
+    an argument's twelve bytes, else 32 bytes; since step 118 also the
+    element of a typed read-only view, when it is 12 or 16 bytes). It is
+    read one dword at a time in `Resolve::ran`, after the execute's fence
+    wait, with the replay lock held, and keeps no copy; the time it took
+    is on the line, as it has not been measured in a run.
     The resolver does not know which buffers are indirect arguments, so
     every buffer gets the record part. Under the same switch, when that
     dispatch's launch names the view heap, each root constant below the
@@ -5143,10 +5144,13 @@ compute, and drawn from what the waves exported.
     of `lists not replayed`, `not the device`, `resource description not
     readable`, `view description not readable`, `form not taken`, `past
     the cap`, `bytes not readable`, `descriptor not writable (all other
-    checks pass now)`. The reason is the checks run again after the call
-    failed, not carried from it: the last one is what is left when all
-    the others pass now, not an observed write failure, and memory that
-    changed in between can make it name the wrong check.
+    checks pass now)` (since step 118 the checks run again for each
+    unserved call, the view's form follows the reason, and the lines of
+    methods 18 and 19 end so too, with reasons of their own). The reason
+    is the checks run again after the call failed, not carried from it:
+    the last one is what is left when all the others pass now, not an
+    observed write failure, and memory that changed in between can make
+    it name the wrong check.
     **The rule:** a slot 70 view whose descriptions pass
     `BufferView::checked` is served whether or not its bytes are past
     the cap or readable now. **Why it is safe:** no host code reads a
@@ -10558,7 +10562,8 @@ compute, and drawn from what the waves exported.
      list, and the title copies that into its tables. 608 of the 971 compute
      programs that run's scene asked for declare a read of a slot with such a
      link. A typed load through it stops its lanes. A raw or structured load
-     through it reads 0, and nothing says so.
+     through it reads 0 and no line says so; only a dispatch's scalar loads
+     have a count, a blanket one (`ScalarLoadPastBoundZero`, step 32).
 
      **The rule.** A view of dimension 1, over a resource the host made over
      title memory, makes the 32-byte record method 19 makes of the same
@@ -10583,20 +10588,37 @@ compute, and drawn from what the waves exported.
      **A store through a read-only view is refused.** A wave reads no tag, and
      a dispatch's regions are all writable, so such a store would land and no
      later pass would know. A dispatch whose program is known to store through
-     a table slot that holds a read-only record is refused as
-     `ComputeDescriptor` (`stores_read_only`). Run 334 logged no program with
-     one. A program whose stores are not known is not refused: it is taken to
-     write every open buffer, as before. The waves of a draw store nothing.
+     a table slot that holds a read-only record, or through such a record of
+     the view heap's first eight, is refused as `ComputeStoreReadOnly`. What it
+     would have written is then not known, as for a `ComputeDescriptor`
+     refusal. The refusal is by the program's code, not by a store that ran:
+     Direct3D takes any descriptor in a slot whose store no wave reaches, so a
+     refusal can be wrong. So each program's first one is logged, however many
+     of its dispatches were logged before, and its line ends with the table and
+     the slot. Run 334 logged no program with one. A program whose stores are
+     not known is not refused: it is taken to write every open buffer, as
+     before. The waves of a draw store nothing.
 
      **The log names each refused form once.** A method's first 256 calls are
      logged, and run 334 had used them up before its scene. A refused call of
-     method 18, 19 or 70 is now logged too when it is the first of its form
-     (`RefusedForm`): its method, whether it names a resource, the
-     description's dimension, format and mapping, and a buffer's stride and
-     flags. At most 256 forms are kept. Each refused call reads its description
-     once more and takes a lock; a served one does neither. The line of a
-     refused call ends with its form, as in "refused: a view of dimension 1,
-     format 24, typed".
+     method 18, 19 or 70 is now logged too when it is the run's first of its
+     method, of the check that refused it and of its form (`RefusedView`). The
+     form is the description's dimension, format and mapping, and a buffer's
+     stride and flags. At most 256 are kept. The line ends with the check and
+     the form, as in "refused: form not taken, a view of dimension 1, format
+     24, typed".
+
+     Only the check "form not taken" says that no view of the form is made.
+     The others of methods 18 and 19 are "lists not replayed", "not the
+     device", "a counter resource", "no resource", "not a resource over title
+     memory", "view description not readable", "form taken, but not its other
+     fields or its resource" and "descriptor not writable". The last but one is
+     one name for elements past the buffer and for a texture's levels, slices,
+     plane and format family, so past the first 256 calls only the first of
+     these is logged for a form; the dwords on its line tell which it was.
+     Method 70's "form not taken" is of both its descriptions, as in step 50:
+     it also stands for elements that do not fill the buffer. Each refused call
+     has its checks run again and takes a lock; a served one does neither.
 
      No switch and no new hatch: each view was refused before and none is
      approximated. No shader's text changes.
@@ -10606,24 +10628,32 @@ compute, and drawn from what the waves exported.
      format (step 119), an sRGB or a B8G8R8A8 one; a resource in host memory.
 
      **Proof:** unit tests without the game: each of the 18 logged forms makes
-     its record; each other form is refused; a wave reads an element of each of
-     the 39 formats through both kinds of view, against numbers written out a
-     second time; the 14 formats a texture's view takes too have the same
-     number there; a raw view at an address stays raw; the slot is given its
-     region, with no write, for a dispatch and for a draw; the store above is
-     refused; the call writes the record and tells the GPU of no texture; a
-     form is logged once, after 100,000 calls too. Each rule was seen failing
-     when taken out. Under Wine, over vkd3d-proton on a software Vulkan
-     adapter, a dispatch reads an 8-bit typed and a structured view through a
-     table and stores both, element by element, with 0 past the typed view's
-     end, and the same program said to store through the typed view's slot is
-     refused; the resolver's other 54 tests pass there too. The new one is
-     written for WARP and not yet run on it. No test reads the refused call's
-     line as it is printed. Not run in the game or on a real card.
+     its record; each other form is refused, also a first element whose bytes
+     pass 64 bits; the record of each of the 39 formats, in both kinds of view,
+     gives the format, the channel selects and the element addresses a wave's
+     typed load takes, against numbers written out a second time (no wave runs
+     there); the 14 formats a texture's view takes too have the same number
+     there; a raw view at an address stays raw; the slot is given its region,
+     with no write, for a dispatch and for a draw; the store above is refused,
+     each table and the view heap's records by their own store slots, and its
+     line names the slot; the call writes the record and tells the GPU of no
+     texture; each check has its name beside the form; a refused call through
+     the vtable is kept, and the first of each is logged once, after 100,000
+     calls too. Each rule was seen failing when taken out. Under Wine, over
+     vkd3d-proton on a software Vulkan adapter, a dispatch reads an 8-bit typed
+     and a structured view through a table and stores both, element by element,
+     with 0 past the typed view's end, and the same program said to store
+     through the typed view's slot is refused; the resolver's other 54 tests
+     and the 35 of the device's views pass there too. The new one is written
+     for WARP and not yet run on it. No test reads a refused call's line as it
+     is printed: what decides that it is, and its text, are tested. Not run in
+     the game or on a real card.
 
      **To read from the next run:** no "view creation by method 18 not served"
      line with a resource and dimension 1, but of the forms above; the forms
-     named, each a candidate for a step; stops with "a typed buffer format"
-     only where the instruction itself holds the format; and the wide entries
-     asked for and the refusals `PastMost` and `Straddles`, which may rise, as
-     a buffer passed over before now needs a region.
+     named "form not taken", each a candidate for a step; the other checks
+     named, each to be looked at by its line; any `ComputeStoreReadOnly`, with
+     its slot; stops with "a typed buffer format" only where the instruction
+     itself holds the format; and the wide entries asked for and the refusals
+     `PastMost` and `Straddles`, which may rise, as a buffer passed over before
+     now needs a region.

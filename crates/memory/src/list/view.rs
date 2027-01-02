@@ -562,6 +562,28 @@ impl Form {
         Form::read(description, in_unordered::STRIDE)
     }
 
+    /// Whether a view of this form is made of some resource, by
+    /// [`BufferView::shader_resource`], [`BufferView::unordered`] or the
+    /// texture views' checks: what else refuses one is in its other fields or
+    /// its resource.
+    pub fn taken(&self) -> bool {
+        let taken = match self.dimension {
+            DIMENSION_BUFFER => {
+                let one = Elements {
+                    format: self.format,
+                    first: 0,
+                    count: 1,
+                    stride: self.stride,
+                    flags: self.flags,
+                };
+                // Any address but 0, in a buffer that holds any element.
+                one.view(1, u64::MAX, false).is_some()
+            }
+            dimension => shader_view::form_taken(dimension, self.format),
+        };
+        taken && self.component_mapping == DEFAULT_COMPONENT_MAPPING
+    }
+
     /// The fields both descriptions have, a buffer's stride at `stride`.
     fn read(description: &[u8], stride: usize) -> Option<Form> {
         const _: () = assert!(
@@ -1107,6 +1129,8 @@ mod tests {
             // One element past the buffer, its high half too, and none.
             (in_view::FIRST_ELEMENT, 3),
             (in_view::FIRST_ELEMENT + 4, 1),
+            // A first element whose bytes wrap to those of element 2.
+            (in_view::FIRST_ELEMENT + 4, 1 << 30),
             (in_view::ELEMENTS, 5),
             (in_view::ELEMENTS, 0),
             // A stride and a flag a typed view has not.
@@ -1275,6 +1299,42 @@ mod tests {
     }
 
     #[test]
+    fn a_form_is_taken_when_some_view_of_it_is() {
+        let buffer = |format, stride, flags| {
+            // Elements past every buffer are no part of the form.
+            let desc = shader_resource_desc(format, u64::MAX, 0, stride, flags);
+            Form::shader_resource(&desc).unwrap().taken()
+        };
+        assert!(buffer(R32_UINT, 0, 0) && buffer(FORMAT_UNKNOWN, STRIDE_BITS, 0));
+        assert!(buffer(R32_TYPELESS, 0, FLAG_RAW));
+        // R10G10B10A2_UNORM, no format, a typeless one, raw of no flag, a
+        // flag more, and a stride past the descriptor's field.
+        assert!(!buffer(24, 0, 0) && !buffer(FORMAT_UNKNOWN, 0, 0));
+        assert!(!buffer(60, 0, 0) && !buffer(R32_TYPELESS, 0, 0));
+        assert!(!buffer(FORMAT_UNKNOWN, 16, 2));
+        assert!(!buffer(FORMAT_UNKNOWN, STRIDE_BITS + 1, 0));
+        // A texture's: each dimension and format that is served, and a cube,
+        // a multisampled one, R10G10B10A2_UNORM and a typeless format.
+        let texture = |dimension, format| {
+            let desc = with(vec![0; 0x28], in_unordered::DIMENSION, dimension);
+            let desc = with(desc, in_unordered::FORMAT, format);
+            Form::unordered(&desc).unwrap().taken()
+        };
+        assert!([2, 4, 5, 8].iter().all(|&dimension| texture(dimension, 98)));
+        assert!(!texture(9, 98) && !texture(6, 98) && !texture(4, 24) && !texture(4, 97));
+        // Green first, of a buffer and of a texture.
+        for dimension in [DIMENSION_BUFFER, 4] {
+            let desc = with(vec![0; 0x28], in_view::DIMENSION, dimension);
+            let desc = with(desc, in_view::FORMAT, R32_UINT);
+            let mapped = |mapping| {
+                let desc = with(desc.clone(), in_view::COMPONENT_MAPPING, mapping);
+                Form::shader_resource(&desc).unwrap().taken()
+            };
+            assert!(mapped(DEFAULT_COMPONENT_MAPPING) && !mapped(0x1689));
+        }
+    }
+
+    #[test]
     fn a_stride_past_the_descriptor_field_is_refused() {
         let wide = STRIDE_BITS + 1;
         let desc = unordered_desc(FORMAT_UNKNOWN, 0, 1, wide, 0);
@@ -1304,6 +1364,8 @@ mod tests {
             (in_unordered::DIMENSION, 4),
             (in_unordered::COUNTER_OFFSET, 16),
             (in_unordered::FLAGS, UNORDERED_RAW),
+            // A first element whose bytes wrap to 0.
+            (in_unordered::FIRST_ELEMENT + 4, 1 << 27),
             // Elements past the resource, and none.
             (in_unordered::ELEMENTS, 5),
             (in_unordered::ELEMENTS, 0),

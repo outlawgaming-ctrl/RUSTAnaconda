@@ -2269,7 +2269,8 @@ impl Host for Recorder<'_> {
 
     /// Logs each compute program's first refused dispatches: which programs
     /// run, with what groups and root arguments (docs/shader-draw-form.md
-    /// §12.4 step 7); and keeps the program of one refused for stale
+    /// §12.4 step 7), and its first refused for a store through a read-only
+    /// view, with the slot (step 118); and keeps the program of one refused for stale
     /// indirect arguments, whose pipeline replay never asks for (step 39).
     fn refused_dispatch(&mut self, dispatch: &Dispatch) {
         if let (Unresolved::ComputeIndirectStale, Some(program)) =
