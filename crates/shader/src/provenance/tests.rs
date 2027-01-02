@@ -83,6 +83,11 @@ const BUFFER_VECTOR: &[u32] = &[0xe030_1000, 0x8002_0100];
 /// `image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf` of a 2D
 /// image.
 const SAMPLE: &[u32] = &[0xf080_0f08, 0x0082_0004];
+/// `buffer_store_dword v4, v1, s[8:11], 0 offen`.
+const STORE: &[u32] = &[0xe070_1000, 0x8002_0401];
+/// `s_mov_b64 s[8:9], s[12:13]`, and `s_mov_b32 s8, 0`.
+const V_SHARP_MOVED: &[u32] = &[0xbe88_040c];
+const ZERO_S8: &[u32] = &[0xbe88_0380];
 /// `s_swappc_b64 s[30:31], s[2:3]`.
 const CALL_LOADED: &[u32] = &[0xbe9e_2102];
 /// `s_swappc_b64 s[30:31], s[8:9]`.
@@ -107,6 +112,21 @@ const TRAP_STATUS: &[u32] = &[0xba80_3803, 0x0000_0000];
 const MODE_FROM_SGPR: &[u32] = &[0xb980_3801];
 /// `s_round_mode 0x1`.
 const ROUND_MODE: &[u32] = &[0xbfa4_0001];
+/// `s_mov_b32 s2, vcc_lo`, `s_mov_b32 s2, m0` and `s_mov_b32 s2, exec_lo`.
+const VCC_TO_S2: &[u32] = &[0xbe82_036a];
+const M0_TO_S2: &[u32] = &[0xbe82_037c];
+const EXEC_TO_S2: &[u32] = &[0xbe82_037e];
+/// `s_bitset1_b32 s2, 4`.
+const SET_BIT_S2: &[u32] = &[0xbe82_1d84];
+/// `s_add_u32 s2, vcc_lo, s9` and `s_add_u32 s2, s9, vcc_lo`.
+const VCC_AND_S9: &[u32] = &[0x8002_096a];
+const S9_AND_VCC: &[u32] = &[0x8002_6a09];
+/// `s_add_u32 s2, s2, s2`.
+const DOUBLE: &[u32] = &[0x8002_0202];
+/// `s_add_u32 s2, s2, s0`.
+const ADD_S0: &[u32] = &[0x8002_0002];
+/// `v_cmp_eq_u32_e64 s[2:3], v0, v1`.
+const COMPARE_LANES: &[u32] = &[0xd4c2_0002, 0x0002_0300];
 
 #[test]
 fn each_word_is_the_instruction_meant() {
@@ -147,6 +167,9 @@ fn each_word_is_the_instruction_meant() {
             SAMPLE,
             "image_sample v[0:3], v[4:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
         ),
+        (STORE, "buffer_store_dword v4, v1, s[8:11], 0 offen"),
+        (V_SHARP_MOVED, "s_mov_b64 s[8:9], s[12:13]"),
+        (ZERO_S8, "s_mov_b32 s8, 0"),
         (CALL_LOADED, "s_swappc_b64 s[30:31], s[2:3]"),
         (CALL_LAUNCHED, "s_swappc_b64 s[30:31], s[8:9]"),
         (CALL_PLACE_1, "s_call_b64 s[30:31], 1"),
@@ -165,6 +188,20 @@ fn each_word_is_the_instruction_meant() {
         ),
         (MODE_FROM_SGPR, "s_setreg_b32 hwreg(HW_REG_MODE, 0, 8), s0"),
         (ROUND_MODE, "s_round_mode 0x1"),
+        (VCC_TO_S2, "s_mov_b32 s2, vcc_lo"),
+        (M0_TO_S2, "s_mov_b32 s2, m0"),
+        (EXEC_TO_S2, "s_mov_b32 s2, exec_lo"),
+        (SET_BIT_S2, "s_bitset1_b32 s2, 4"),
+        (VCC_AND_S9, "s_add_u32 s2, vcc_lo, s9"),
+        (S9_AND_VCC, "s_add_u32 s2, s9, vcc_lo"),
+        (DOUBLE, "s_add_u32 s2, s2, s2"),
+        (ADD_S0, "s_add_u32 s2, s2, s0"),
+        (COMPARE_LANES, "v_cmp_eq_u32_e64 s[2:3], v0, v1"),
+        (&FMA_MIX_LOW, "v_fma_mixlo_f16 v1, v0, v2, v4"),
+        (&FMA_MIX_HIGH, "v_fma_mixhi_f16 v1, v0, v2, v4"),
+        (&PACK_WORDS, "v_pack_b32_f16 v1, v0, v2"),
+        (&LARGER, "v_max_f32_e64 v1, v0, v2"),
+        (&LARGER_TIMES_4, "v_max_f32_e64 v1, v0, v2 mul:4"),
     ] {
         let (inst, dwords) = decode_wave(words, 0, Wave::Wave64).unwrap();
         assert_eq!(inst.to_string(), text);
@@ -193,6 +230,176 @@ fn base(parts: &[&[u32]]) -> String {
     let sites = traced(parts).sites;
     let last = sites.keys().find(|kind| kind.starts_with("s_load_dwordx2"));
     last.expect("a site").split(' ').nth(1).unwrap().to_string()
+}
+
+/// Where the image access that ends the program of `parts` loads its T#.
+fn image_site(parts: &[&[u32]]) -> Result<ImageSite, Leaf> {
+    let program = [parts, &[SAMPLE, ENDPGM]].concat().concat();
+    let cases = reach(&mut Emitter::surveying(&program, Wave::Wave64));
+    let access = program.len() - ENDPGM.len() - SAMPLE.len();
+    ImageSources::of(&cases).site(access, 8)
+}
+
+#[test]
+fn a_t_sharp_not_followed_says_what_it_rests_on() {
+    // Each but the first and the last loads its T# through s[2:3].
+    let cases: [(&str, &[&[u32]], Leaf); 19] = [
+        ("launch SGPRs", &[], Leaf::NotOneLoad),
+        ("a lane's", &[FIRST_LANE, LOAD_16], Leaf::Vector),
+        (
+            "a compare of lanes",
+            &[COMPARE_LANES, LOAD_16],
+            Leaf::Vector,
+        ),
+        (
+            "loaded at a lane's",
+            &[FIRST_LANE, POINTER, LOAD_16],
+            Leaf::Vector,
+        ),
+        (
+            "at a lane's offset",
+            &[FIRST_LANE_S9, POINTER_OFFSET_S9, LOAD_16],
+            Leaf::Vector,
+        ),
+        (
+            "a loop's count",
+            &[ADD, LOAD_16, COMPARE, BACK_FIVE],
+            Leaf::Paths,
+        ),
+        ("one path's", &[SKIP_ONE, ADD, LOAD_16], Leaf::Paths),
+        (
+            "a lane's on one path",
+            &[SKIP_ONE, FIRST_LANE, LOAD_16],
+            Leaf::Vector,
+        ),
+        ("VCC", &[VCC_TO_S2, LOAD_16], Leaf::Vcc),
+        ("M0", &[M0_TO_S2, LOAD_16], Leaf::ExecOrM0),
+        ("EXEC", &[EXEC_TO_S2, LOAD_16], Leaf::ExecOrM0),
+        ("the EXEC saved", &[SAVE_EXEC, LOAD_16], Leaf::ExecOrM0),
+        (
+            "a select by the SCC EXEC set",
+            &[SAVE_EXEC_4, SELECT, LOAD_16],
+            Leaf::ExecOrM0,
+        ),
+        ("M0's index", &[INDEXED, LOAD_16], Leaf::ExecOrM0),
+        ("the program's own place", &[GET_PC, LOAD_16], Leaf::Scalar),
+        // The pass knows it the same for the whole draw; the host does not
+        // run it.
+        ("a bit set", &[SET_BIT_S2, LOAD_16], Leaf::Scalar),
+        ("the launch's SCC", &[SELECT, LOAD_16], Leaf::Scalar),
+        ("a call before", &[CALL_LAUNCHED, LOAD_16], Leaf::Call),
+        (
+            "one dword of its own",
+            &[COPY_PAIR, LOAD_8, ZERO_S9],
+            Leaf::NotOneLoad,
+        ),
+    ];
+    for (name, parts, leaf) in cases {
+        assert_eq!(image_site(parts), Err(leaf), "{name}");
+    }
+    let named: BTreeSet<Leaf> = cases.iter().map(|(.., leaf)| *leaf).collect();
+    let all = Leaf::ALL.into_iter();
+    assert!(all
+        .filter(|leaf| *leaf != Leaf::TooLong)
+        .eq(named.into_iter()));
+    // Of two, the one that may be lane data, in either order.
+    for both in [VCC_AND_S9, S9_AND_VCC] {
+        let lane = image_site(&[FIRST_LANE_S9, both, LOAD_16]);
+        assert_eq!(lane, Err(Leaf::Vector));
+        assert_eq!(image_site(&[both, LOAD_16]), Err(Leaf::Vcc));
+    }
+}
+
+/// Where the buffer store that ends the program of `parts` has the base of its
+/// V#, in s[8:11], from.
+fn buffer_site(parts: &[&[u32]]) -> Result<BufferSite, Leaf> {
+    let program = [parts, &[STORE, ENDPGM]].concat().concat();
+    let cases = reach(&mut Emitter::surveying(&program, Wave::Wave64));
+    let access = program.len() - ENDPGM.len() - STORE.len();
+    ImageSources::of(&cases).buffer(access, 8)
+}
+
+/// What this proves (§12.4 step 130): the base of a V# is followed whether it
+/// is loaded, launched or made by the steps the host runs, each dword on its
+/// own, and what it rests on otherwise is said.
+#[test]
+fn the_base_of_a_v_sharp_is_followed_dword_by_dword() {
+    let launched = |low, high| [Word::Launch(low), Word::Launch(high)];
+    let root = buffer_site(&[]).unwrap();
+    assert_eq!((&root.steps[..], root.base), (&[][..], launched(8, 9)));
+    // The V# at dword 0 of the table at s2, and one four dwords on.
+    let loaded = |count, first| {
+        let load = Load {
+            base: LoadBase::Pointer([Word::Launch(2), Word::Launch(3)]),
+            offset: 0,
+            register: Word::Constant(0),
+            count,
+        };
+        let base = [Word::Of(0, first), Word::Of(0, first + 1)];
+        (vec![Step::Load(load)], base)
+    };
+    let site = |parts: &[&[u32]]| {
+        let site = buffer_site(parts).unwrap();
+        (site.steps.to_vec(), site.base)
+    };
+    assert_eq!(site(&[LOAD_16]), loaded(16, 0));
+    assert_eq!(site(&[LOAD_16, V_SHARP_MOVED]), loaded(16, 4));
+    // The low half of one thing and the high half of another.
+    let (steps, [_, high]) = loaded(16, 0);
+    assert_eq!(
+        site(&[LOAD_16, ZERO_S8]),
+        (steps, [Word::Constant(0), high])
+    );
+    for (name, parts, leaf) in [
+        (
+            "loaded at a lane's",
+            &[FIRST_LANE, LOAD_16][..],
+            Leaf::Vector,
+        ),
+        ("VCC", &[VCC_TO_S2, LOAD_16], Leaf::Vcc),
+        ("EXEC", &[EXEC_TO_S2, LOAD_16], Leaf::ExecOrM0),
+        ("one path's", &[SKIP_ONE, ADD, LOAD_16], Leaf::Paths),
+        ("a call before", &[CALL_LAUNCHED], Leaf::Call),
+        ("its own place", &[GET_PC, LOAD_16], Leaf::Scalar),
+        ("one dword on one path", &[SKIP_ONE, ZERO_S8], Leaf::Paths),
+    ] {
+        assert_eq!(buffer_site(parts), Err(leaf), "{name}");
+    }
+}
+
+#[test]
+fn a_t_sharp_is_followed_through_32_steps_each_named_once() {
+    // Each step takes the one before it twice: as a tree of values the
+    // longest would be read 2^31 times.
+    let doubled = |times: usize| {
+        let parts = [vec![DOUBLE; times], vec![LOAD_16]].concat();
+        image_site(&parts)
+    };
+    let site = doubled(STEPS_MOST - 1).unwrap();
+    assert_eq!(site.steps.len(), STEPS_MOST - 1);
+    let of = |step: u8| [Word::Of(step, 0), Word::Constant(0)];
+    for (step, before) in site.steps.iter().skip(1).zip(0..) {
+        let Step::Operation { name, sources, .. } = step else {
+            panic!("{step:?}");
+        };
+        assert_eq!((*name, *sources), ("s_add_u32", [of(before); 2]));
+    }
+    assert_eq!(doubled(STEPS_MOST), Err(Leaf::TooLong));
+    // A walk as deep as a program is long would be no better than a list
+    // as long.
+    assert_eq!(doubled(20_000), Err(Leaf::TooLong));
+    // Nor is the limit lower for steps side by side: 15 sums of a term that
+    // no other rests on.
+    let summed = |doubles: usize| {
+        let sums = [ADD_LINK, ADD_S0].repeat(15);
+        let parts = [vec![DOUBLE; doubles], sums, vec![LOAD_16]].concat();
+        image_site(&parts).map(|site| site.steps.len())
+    };
+    assert_eq!(summed(1), Ok(STEPS_MOST - 1));
+    assert_eq!(summed(2), Err(Leaf::TooLong));
+    // The refusal's text holds the number too.
+    let refusal = Leaf::TooLong.refusal().to_string();
+    assert!(refusal.contains(&format!(" {STEPS_MOST} ")), "{refusal}");
 }
 
 #[test]
@@ -354,7 +561,7 @@ fn a_loop_ends_and_what_it_changes_is_unknown_at_its_head() {
     // s0 counts to 8.
     let program = [COUNT_S0, COMPARE_S0, BACK_THREE, ENDPGM];
     let head = &states(&program)[&0];
-    assert_eq!(head.sgprs[0], Origin::Unknown);
+    assert_eq!(head.sgprs[0], Origin::Unknown(Leaf::Paths));
     assert_eq!(head.sgprs[1], Origin::Launch(1));
     // A load whose base the loop changes is no one value.
     let found = traced(&[ADD, LOAD_16, COMPARE, BACK_FIVE, SAMPLE, ENDPGM]);
@@ -398,6 +605,23 @@ fn a_choice_by_scc_is_uniform_only_when_scc_is() {
         base(&[COMPARE, CONDITIONAL_COPY, POINTER, ENDPGM]),
         "uniform"
     );
+    // So does a compare with a constant, of a uniform value only.
+    assert_eq!(
+        base(&[COMPARE_CONSTANT_S2, SELECT, POINTER, ENDPGM]),
+        "uniform"
+    );
+    assert_eq!(
+        base(&[
+            COMPARE,
+            FIRST_LANE,
+            COMPARE_CONSTANT_S2,
+            CONSTANT_S2,
+            SELECT,
+            POINTER,
+            ENDPGM
+        ]),
+        "unknown"
+    );
 }
 
 #[test]
@@ -421,7 +645,7 @@ fn the_scalar_operations_that_read_scc_are_the_tables() {
 
 /// The state on entry to each case of the program of `parts`.
 fn states(parts: &[&[u32]]) -> BTreeMap<usize, State> {
-    let cases = reach(&mut Emitter::surveying(&parts.concat()));
+    let cases = reach(&mut Emitter::surveying(&parts.concat(), Wave::Wave64));
     flow(&cases, &BTreeMap::new())
 }
 
@@ -459,12 +683,13 @@ fn a_program_that_only_jumps_forward_takes_each_case_up_once() {
         program.extend([SKIP_TWO, &one, JUMP_ONE, &two].concat());
     }
     program.extend(ENDPGM);
-    let cases = reach(&mut Emitter::surveying(&program));
+    let cases = reach(&mut Emitter::surveying(&program, Wave::Wave64));
     let (states, steps) = flow_steps(&cases, &BTreeMap::new());
     assert_eq!(steps, cases.len());
     let end = &states[&(program.len() - 1)];
     let (written, launched) = end.sgprs.split_at(IF_ELSES as usize);
-    assert!(written.iter().all(|origin| *origin == Origin::Unknown));
+    let paths = Origin::Unknown(Leaf::Paths);
+    assert!(written.iter().all(|origin| *origin == paths));
     assert_eq!(launched[0], Origin::Launch(written.len()));
 }
 
@@ -551,6 +776,23 @@ fn a_call_targets_class_is_named_and_nothing_is_known_behind_it() {
 
 /// `v_fma_mix_f32 v1, v0, v2, 0 op_sel:[0,1,0] op_sel_hi:[0,1,0]`.
 const FMA_MIX: [u32; 2] = [0xcc20_1001, 0x1202_0500];
+/// `v_interp_p1ll_f16 v8, v0, attr0.x`.
+const INTERPOLATE_HALF: [u32; 2] = [0xd742_0008, 0x0002_0000];
+/// `v_cvt_f16_f32_e32 v1, v4`.
+const TO_HALF: [u32; 1] = [0x7e02_1504];
+/// `v_add_f16_e32 v1, v0, v2` and `v_pk_add_f16 v1, v0, v2`.
+const HALF_SUM: [u32; 1] = [0x6402_0500];
+const PACKED_HALF_SUM: [u32; 2] = [0xcc0f_4001, 0x1802_0500];
+/// `v_fma_mixlo_f16 v1, v0, v2, v4`, `v_fma_mixhi_f16` of the same and
+/// `v_pack_b32_f16 v1, v0, v2`.
+const FMA_MIX_LOW: [u32; 2] = [0xcc21_0001, 0x0412_0500];
+const FMA_MIX_HIGH: [u32; 2] = [0xcc22_0001, 0x0412_0500];
+const PACK_WORDS: [u32; 2] = [0xd711_0001, 0x0002_0500];
+/// `v_add_f64 v[4:5], v[0:1], v[2:3]`.
+const DOUBLE_SUM: [u32; 2] = [0xd564_0004, 0x0002_0500];
+/// `v_max_f32_e64 v1, v0, v2`, and with `mul:4`.
+const LARGER: [u32; 2] = [0xd510_0001, 0x0002_0500];
+const LARGER_TIMES_4: [u32; 2] = [0xd510_0001, 0x1002_0500];
 
 #[test]
 fn the_mode_is_followed_through_its_accepted_writes() {
@@ -575,9 +817,27 @@ fn the_mode_is_followed_through_its_accepted_writes() {
     assert_eq!(mode(&[SKIP_TWO, MODE_F0]), "not static");
     // An exact float operation does not rest on the mode.
     assert_eq!(traced(&[VECTOR_COPY, ENDPGM]).modes, Tally::new());
-    // The mixed-precision fused multiply-add rounds its f32 result.
-    let mixed = traced(&[&FMA_MIX, ENDPGM]).modes;
-    assert_eq!(mixed.into_keys().collect::<Vec<_>>(), ["launch"]);
+    assert_eq!(traced(&[&LARGER, ENDPGM]).modes, Tally::new());
+    // The mixed-precision fused multiply-adds round their results, as the
+    // half-float interpolation, conversion and arithmetic and those of doubles
+    // do theirs; the pack
+    // rests on what the mode makes of a half denormal, and the output modifier
+    // on whether it keeps single ones.
+    for rounding in [
+        &FMA_MIX[..],
+        &FMA_MIX_LOW,
+        &FMA_MIX_HIGH,
+        &INTERPOLATE_HALF,
+        &TO_HALF,
+        &HALF_SUM,
+        &PACKED_HALF_SUM,
+        &DOUBLE_SUM,
+        &PACK_WORDS,
+        &LARGER_TIMES_4,
+    ] {
+        let modes = traced(&[rounding, ENDPGM]).modes;
+        assert_eq!(modes.into_keys().collect::<Vec<_>>(), ["launch"]);
+    }
 }
 
 #[test]
@@ -614,8 +874,8 @@ fn the_parts_are_in_the_survey_line() {
 }
 
 #[test]
-fn the_extracts_and_the_constant_add_write_scc() {
-    for name in ["s_bfe_u32", "s_bfe_i32", "s_addk_i32"] {
+fn the_extracts_and_the_constant_add_and_compares_write_scc() {
+    for name in ["s_bfe_u32", "s_bfe_i32", "s_addk_i32", "s_cmpk_lg_i32"] {
         assert!(writes_scc(name), "{name}");
     }
     assert!(!writes_scc("s_mulk_i32"));

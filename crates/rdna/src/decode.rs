@@ -482,6 +482,10 @@ fn sdwa(
     operands: &mut [Operand],
 ) -> Result<Modifiers, DecodeError> {
     let vopc = encoding == Encoding::Vopc;
+    // A constant src1 is a float as wide as src0 is; the table, whose src1
+    // is a VGPR, does not say.
+    let src0 = operands.iter().find(|op| op.field == Field::Src0);
+    let consts = src0.map(|op| op.consts);
     for op in operands.iter_mut() {
         let [sext_bit, neg_bit, abs_bit, scalar_bit] = match op.field {
             Field::Src0 => [
@@ -504,6 +508,7 @@ fn sdwa(
                 _ => continue,
             };
             op.value = c.code(op.field, code, 1)?;
+            op.consts = consts.unwrap_or(op.consts);
         }
         let [sext, neg, abs] = extension_flags(op.field).unwrap_or([Mods::NONE; 3]);
         op.input = InputMods {
@@ -534,6 +539,10 @@ fn sdwa(
         },
         src0_sel: byte(e, sdwa_bits::SRC0_SEL),
         src1_sel: byte(e, sdwa_bits::SRC1_SEL),
+        source_mods: e & sdwa_bits::SOURCE_MODS != 0,
+        stray_mods: sdwa_bits::MODS
+            .iter()
+            .any(|(at, flag)| bit(e, *at) && !info.mods.contains(*flag)),
         sdst,
     }))
 }

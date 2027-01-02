@@ -5,10 +5,16 @@
 //! buffer, by the rules of `anaconda_wave::mesh::assemble`.
 
 use crate::draw::{exports, stage_fields, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
+use crate::emit::{region_buffer, Emitter};
 use crate::state::{
-    ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP, SLOTS, STATUS,
+    launch_region, ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP,
+    SLOTS, STATUS,
 };
-use crate::{draw_stop_names, indented, DrawError, Lowered, Stop, PARAMETERS_OUT, VERTEX_STOPS};
+use crate::{
+    draw_stop_names, indented, lowered, region_header, DrawError, Lowered, Stop, COMPUTE_REGIONS,
+    COMPUTE_STOPS, IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
+    WRITABLE_MEMORY_REGISTER,
+};
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::export::{Kind, FIELDS, INACTIVE, SOURCES};
@@ -18,13 +24,37 @@ use anaconda_wave::mesh::{
     NULL_PRIMITIVE, PRIM_FIELDS, PRIM_NOT_EXPORTED, THREAD_VGPR, UNSEEN_PRIMITIVE_BITS,
     VERTEX_NOT_EXPORTED, WAVE_BITS, WAVE_SGPR, WAVE_SHIFT,
 };
-use anaconda_wave::{Refusal, LANES};
+use anaconda_wave::{Refusal, LANES, VGPRS};
 use std::fmt::Write;
 
 /// The SRV register of the assembly entry's `waves`: the compute entry's
 /// `waves` (u0), read as a resource. t0, t1 and t3 are the draw's
 /// (`memory`, `launch` and `memory1`).
 pub const WAVES_REGISTER: u8 = 4;
+/// The SRV register of each region's buffer of a mesh shader's waves
+/// ([`lower_mesh`]) and of a wide vertex or pixel entry
+/// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)), in region order:
+/// `memory` and `memory1` where every entry has them, then `memory2` and
+/// on after the last register an image may take ([`IMAGES_READ`] from
+/// [`IMAGE_REGISTER`]).
+pub const READ_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
+    let after = IMAGE_REGISTER + IMAGES_READ as u8;
+    [
+        0,
+        MEMORY1_REGISTER,
+        after,
+        after + 1,
+        after + 2,
+        after + 3,
+        after + 4,
+        after + 5,
+    ]
+};
+
+/// The UAV register of the region a wide vertex entry may write
+/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)): after its
+/// [`VERTEX_STOPS`], as a compute entry's first region.
+pub const WRITTEN_REGISTER: u8 = WRITABLE_MEMORY_REGISTER;
 
 /// Host vertices of a primitive: its corners.
 const CORNERS: usize = 3;
@@ -102,19 +132,140 @@ pub fn mesh_stop_names(stops: &[Stop]) -> Vec<String> {
     names
 }
 
+/// As [`lower`](crate::lower), for the waves of a mesh shader, which are
+/// given [`COMPUTE_REGIONS`] memory regions to read, each at its register
+/// ([`READ_MEMORY_REGISTERS`]), at once and not once a draw wants them as
+/// a compute program's are ([`lower_compute_wide`](crate::lower_compute_wide)):
+/// no mesh draw seen fits in fewer than three (docs/shader-draw-form.md
+/// §12.4 step 86). It agrees with [`lower`](crate::lower)'s on everything
+/// but how it reads memory: the stops, the layout and the assembly entry.
+///
+/// Its cases share functions however small the program
+/// (`Emitter::wide`): with a function for each instruction, one under
+/// [`COMPUTE_SHARE_LEAST_BYTES`](crate::COMPUTE_SHARE_LEAST_BYTES) passes
+/// the size a driver slows from.
+pub fn lower_mesh(program: &[u32], step_limit: u32) -> Lowered {
+    lower_mesh_given(program, VGPRS, false, step_limit)
+}
+
+/// As [`lower_mesh`], for a program given `vgprs` VGPRs
+/// (`Wave64::vgpr_count`), which reads the commits draws' stops named where
+/// it `learns` ([`LaneLaunch::learns`](crate::LaneLaunch::learns)).
+pub fn lower_mesh_given(program: &[u32], vgprs: usize, learns: bool, step_limit: u32) -> Lowered {
+    let mut emitter = Emitter::new(program, LANES).wide(true);
+    emitter.vgprs = vgprs;
+    emitter.learns = learns;
+    lowered(emitter, step_limit)
+}
+
+/// The declarations of the `regions` memory regions a wide read-only entry
+/// reads ([`READ_MEMORY_REGISTERS`]), before the program: their dword
+/// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, where the launch
+/// block says how many answer a 32-bit address
+/// ([`Layout::wide_launch`](crate::Layout::wide_launch)).
+pub(crate) fn read_memory(regions: usize) -> String {
+    let mut text = format!(
+        "
+// The memory regions a wave is given.
+static const uint MEMORY_REGIONS = {regions}u;
+// Where the launch block holds how many of them answer a 32-bit address.
+static const uint LAUNCH_LOW_REGIONS = {}u;
+",
+        launch_region(regions)
+    );
+    for (n, register) in READ_MEMORY_REGISTERS.iter().enumerate().take(regions) {
+        let buffer = region_buffer(n);
+        let _ = write!(
+            text,
+            "StructuredBuffer<uint> {buffer} : register(t{register});
+
+uint {buffer}_load(uint index)
+{{
+return {buffer}[index];
+}}
+"
+        );
+    }
+    text
+}
+
+/// The declaration of the region a storing vertex entry may write
+/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)), after
+/// [`read_memory`] of the `regions` it reads: the buffer `stores_to` over that
+/// region's memory, where the launch block says which region it is
+/// ([`give_written`](crate::give_written)), and `memory_store`, which writes
+/// a dword of it.
+pub(crate) fn stored_memory(regions: usize) -> String {
+    format!(
+        "
+// Where the launch block holds the region the program may write, as its
+// number and 1 more, or 0 for none.
+static const uint LAUNCH_WRITTEN_REGION = {}u;
+// That region's dwords, raw, written in place, and read in place of the
+// region's own buffer: a wave reads what it stored.
+RWByteAddressBuffer stores_to : register(u{WRITTEN_REGISTER});
+
+// Writes `value` to the dword at `place` (mem_place's form); nothing where
+// it names no region.
+void memory_store(uint2 place, uint value)
+{{
+if (place.y == PLACE_FIRST)
+{{
+stores_to.Store(place.x * DWORD_BYTES, value);
+}}
+}}
+",
+        launch_region(regions) + 1
+    )
+}
+
+/// The steps of a wide read-only entry's `mem_dword` (regions_read.hlsl)
+/// that try each of `regions` regions, the last first. With `stores`, a
+/// storing entry's `mem_found` (regions_stored.hlsl).
+pub(crate) fn try_regions(regions: usize, stores: bool) -> String {
+    let step = |n| {
+        let (header, buffer) = (region_header(n), region_buffer(n));
+        let took = match stores {
+            false => format!(
+                "value = at.y != 0u ? {buffer}_load(at.x) : value;
+given |= at.y;"
+            ),
+            true => format!(
+                "found = at.y != 0u ? uint3({buffer}_load(at.x), at.x, {}u) : found;",
+                n + 1
+            ),
+        };
+        format!(
+            "at = region_index({header}, address);
+at = {n}u < answering ? at : uint2(0u, 0u);
+{took}"
+        )
+    };
+    (0..regions).rev().map(step).collect::<Vec<_>>().join("\n")
+}
+
 impl Lowered {
     /// The compute entry of a mesh shader's waves (docs/shader-draw-form.md
-    /// §12.3), from a program lowered for whole waves ([`lower`](crate::lower)):
+    /// §12.3), from a program lowered for them ([`lower_mesh`]; one
+    /// lowered by [`lower`](crate::lower) reads two regions of the same
+    /// launch block):
     /// HLSL for [`PROFILE`](crate::PROFILE), entry point
     /// [`ENTRY`](crate::ENTRY), with the bindings of [`Lowered::hlsl`].
     /// Thread `x` of a pass runs wave `x % 2` of group `first + x / 2`,
     /// `first` the pass's first group at the launch block's
-    /// [`mesh_launch`](crate::Layout::mesh_launch) tail. It starts the
+    /// [`wide_launch`](crate::Layout::wide_launch) tail. It starts the
     /// wave's state from the block's scalar head, every other dword zero,
     /// launches it as `anaconda_wave::mesh::launch` does (EXEC every lane,
     /// its place in the group in `s3`, each lane's thread number in `v5`)
     /// and runs it; the state, exports and allocation request included,
     /// stays in `waves` for [`assembly`].
+    ///
+    /// For a program that learns ([`Lowered::learns`]) it also binds
+    /// [`assembly`]'s `stops` buffer, at UAV register
+    /// [`COMPUTE_STOPS`](crate::COMPUTE_STOPS): a wave that stops reports the
+    /// address it was not given in the
+    /// [`miss_dwords`](Lowered::miss_dwords) after its slots, where the
+    /// assembly entry counts the stop.
     pub fn mesh_waves(&self) -> Result<String, DrawError> {
         whole_waves(self)?;
         let wave_field = ((1u32 << WAVE_BITS) - 1) << WAVE_SHIFT;
@@ -132,9 +283,16 @@ impl Lowered {
         ] {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
+        if self.learns() {
+            let _ = writeln!(
+                text,
+                "RWStructuredBuffer<uint> stops : register(u{COMPUTE_STOPS});"
+            );
+        }
         text += crate::COMPUTE_STATE;
-        text += crate::READ_MEMORY;
+        text += &self.memory_state();
         text += &self.program;
+        text += &self.report_miss(stop_slots(self.stops().len()));
         text += "
 [numthreads(1, 1, 1)]
 void main(uint3 wave : SV_DispatchThreadID)
@@ -168,7 +326,10 @@ st({first}u + lane, thread + lane);
 "
             );
         }
-        text += "run();\n}\n";
+        text += match self.learns() {
+            false => "run();\n}\n",
+            true => "run();\nreport_miss();\n}\n",
+        };
         Ok(indented(&text))
     }
 }
@@ -289,7 +450,7 @@ struct Vertex
 {}}};
 ",
         shifts.join(", "),
-        stage_fields(&lowered.handed_on(), None)
+        stage_fields(&lowered.handed_on())
     );
     text += ASSEMBLY_HELPERS;
 

@@ -12,12 +12,13 @@
 
 use crate::compute::{launch_wave, GroupForm};
 use crate::lds::Lds;
-use crate::{jump, Error, Resume, Wave64, LANES};
+use crate::{jump, Error, Resume, Wave64};
 
 /// A compute group: its waves, and its LDS between their turns.
 #[derive(Clone)]
 pub struct Group {
-    /// The waves, wave `w` holding threads `64 * w` on.
+    /// The waves, in the order of the threads they hold
+    /// ([`launch_wave`]).
     pub waves: Vec<Wave64>,
     /// The LDS the waves share.
     pub lds: Lds,
@@ -38,11 +39,9 @@ impl Group {
         form: GroupForm,
         lds_dwords: usize,
     ) -> Group {
-        let threads = form.threads_in_all();
-        assert!(threads > 0, "a group of no threads");
-        let waves = threads.div_ceil(LANES);
+        assert!(form.threads_in_all() > 0, "a group of no threads");
         Group {
-            waves: (0..waves)
+            waves: (0..form.waves())
                 .map(|wave| launch_wave(head, group_sgpr, group, form, wave))
                 .collect(),
             lds: Lds::new(lds_dwords),
@@ -98,7 +97,8 @@ mod tests {
     use super::*;
     use crate::lds::UNWRITTEN;
     use crate::tests::{program, Line, ENDPGM, STEP_LIMIT};
-    use crate::Wave64;
+    use crate::{Wave64, LANES};
+    use anaconda_rdna::Wave;
 
     /// The SGPR the groups take their number in.
     const GROUP_SGPR: usize = 4;
@@ -203,6 +203,52 @@ mod tests {
     }
 
     #[test]
+    fn a_group_of_four_waves_of_32_lanes_shares_its_lds_across_a_barrier() {
+        let form = GroupForm {
+            wave: Wave::Wave32,
+            ..128.into()
+        };
+        let launched = || Group::launch(&Wave64::new(), GROUP_SGPR, [7, 0, 0], form, LDS_DWORDS);
+        let mut group = launched();
+        // A thread's partner is two waves on or back.
+        let ended = group.run(&exchange(true), STEP_LIMIT);
+        assert_eq!(ended, vec![Ok(6); 4]);
+        for (w, wave) in group.waves.iter().enumerate() {
+            for lane in 0..32 {
+                let thread = 32 * w + lane;
+                assert_eq!(wave.vgpr(3, lane), (thread ^ 64) as u32, "thread {thread}");
+            }
+        }
+        let ended = launched().run(&exchange(false), STEP_LIMIT);
+        for (w, ended) in ended.iter().enumerate() {
+            let unwritten =
+                matches!(ended, Err(Error::Refused { refusal, .. }) if refusal == &UNWRITTEN);
+            assert_eq!(unwritten, w < 2, "wave {w}: {ended:?}");
+        }
+    }
+
+    /// What this proves (§12.4 step 133): the most waves a group has all
+    /// wait for each other, and each reads what another wrote.
+    #[test]
+    fn a_group_of_1024_threads_shares_its_lds_across_a_barrier() {
+        for (size, waves) in [(Wave::Wave64, 16), (Wave::Wave32, 32)] {
+            let form = GroupForm {
+                wave: size,
+                ..1024.into()
+            };
+            let mut group = Group::launch(&Wave64::new(), GROUP_SGPR, [7, 0, 0], form, 1024);
+            let ended = group.run(&exchange(true), STEP_LIMIT);
+            assert_eq!(ended, vec![Ok(6); waves]);
+            for (w, wave) in group.waves.iter().enumerate() {
+                for lane in 0..size.lanes() {
+                    let thread = size.lanes() * w + lane;
+                    assert_eq!(wave.vgpr(3, lane), (thread ^ 64) as u32, "thread {thread}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_thread_ors_a_flag_and_after_the_barrier_reads_the_union() {
         // 72 threads: a partial last wave of 8, which alone sets bit 4.
         let mut group = launched(72);
@@ -241,11 +287,11 @@ mod tests {
         assert_eq!(ended, [Ok(7), Ok(5)]);
         assert_eq!(ending.waves[0].vgpr(1, 0), 1);
         assert_eq!(ending.waves[1].vgpr(1, 0), 0, "wave 1 branched past it");
-        // v_sin_f16 is refused whatever the wave holds: wave 1 stops there
+        // v_frexp_mant_f16 is refused whatever the wave holds: wave 1 stops there
         // while wave 0 waits, which then runs on past the barrier to it.
         let mut stopping = launched(128);
-        let sine: Line = ("v_sin_f16_e32 v0, v1", &[0x7e00c101]);
-        let ended = stopping.run(&first_wave_waits(sine), STEP_LIMIT);
+        let refused: Line = ("v_frexp_mant_f16_e32 v0, v1", &[0x7e00b301]);
+        let ended = stopping.run(&first_wave_waits(refused), STEP_LIMIT);
         for (w, ended) in ended.iter().enumerate() {
             assert!(
                 matches!(ended, Err(Error::Refused { offset: 5, .. })),
@@ -281,6 +327,8 @@ mod tests {
             format: FORMAT_8_8_8_8_UNORM,
             width: 2,
             height: 1,
+            depth: 1,
+            base_layer: 0,
             dst_sel: [0, 1, 2, 3].map(|c| SEL_X + c),
             base_level: 0,
             last_level: 0,
@@ -294,14 +342,19 @@ mod tests {
             t,
             width: 2,
             height: 1,
+            depth: 1,
             texels: vec![[0; 4]; 2].into(),
         }];
-        let mut group = Group::launch(&head, GROUP_SGPR, [0; 3], 128.into(), LDS_DWORDS);
-        assert_eq!(group.run(&program, STEP_LIMIT), [Ok(8), Ok(8)]);
-        for wave in &group.waves {
-            assert_eq!(wave.vgpr(3, 0), ONE);
-            let left = &wave.images[0].texels;
-            assert_eq!(left[..], [[ONE, 0, 0, 0]; 2], "both stores are kept");
+        // Or of waves 2w and 2w + 1, of 32 lanes.
+        for wave in [Wave::Wave64, Wave::Wave32] {
+            let form = GroupForm { wave, ..128.into() };
+            let mut group = Group::launch(&head, GROUP_SGPR, [0; 3], form, LDS_DWORDS);
+            assert_eq!(group.run(&program, STEP_LIMIT), vec![Ok(8); form.waves()]);
+            for wave in &group.waves {
+                assert_eq!(wave.vgpr(3, 0), ONE);
+                let left = &wave.images[0].texels;
+                assert_eq!(left[..], [[ONE, 0, 0, 0]; 2], "both stores are kept");
+            }
         }
     }
 

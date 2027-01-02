@@ -122,6 +122,14 @@ impl Wave {
             Wave::Wave64 => 2,
         }
     }
+
+    /// Lanes in a wave.
+    pub fn lanes(self) -> usize {
+        match self {
+            Wave::Wave32 => 32,
+            Wave::Wave64 => 64,
+        }
+    }
 }
 
 /// SDWA (sub-dword addressing) fields of a VOP1, VOP2 or VOPC instruction.
@@ -139,6 +147,11 @@ pub struct Sdwa {
     pub src0_sel: u8,
     /// Which part of src1 is read.
     pub src1_sel: u8,
+    /// Whether any source neg or abs bit is set, as [`Dpp16::source_mods`].
+    pub source_mods: bool,
+    /// Whether a source sext, neg or abs bit is set that the opcode does not
+    /// take: no operand reports it, llvm-mc refuses it, the decoder takes it.
+    pub stray_mods: bool,
     /// VOPC: the scalar destination code when not VCC.
     pub sdst: Option<u8>,
 }

@@ -155,26 +155,6 @@ bool select_fits(uint select, uint facts)
         || (select >= SELECT_X && select - SELECT_X < typed_channels(facts));
 }
 
-// `c` shifted left until it is at least `limit / 2` (a power of 2, `c` not
-// 0 and below it), and the shift, by constant shifts only.
-uint2 normalised(uint c, uint limit)
-{
-    uint shift = 0u;
-    bool by8 = c < (limit >> 8u);
-    c = by8 ? c << 8u : c;
-    shift += by8 ? 8u : 0u;
-    bool by4 = c < (limit >> 4u);
-    c = by4 ? c << 4u : c;
-    shift += by4 ? 4u : 0u;
-    bool by2 = c < (limit >> 2u);
-    c = by2 ? c << 2u : c;
-    shift += by2 ? 2u : 0u;
-    bool by1 = c < (limit >> 1u);
-    c = by1 ? c << 1u : c;
-    shift += by1 ? 1u : 0u;
-    return uint2(c, shift);
-}
-
 // The guard bit's place in a 32-bit window whose top bit is the leading
 // 1: below the 24 bits a single float keeps (the leading 1 and its
 // fraction).
@@ -198,35 +178,6 @@ uint norm_quotient(uint c, uint limit)
     uint significand = window >> (WINDOW_GUARD_BITS + 1u);
     uint guard = (window >> WINDOW_GUARD_BITS) & 1u;
     return (exponent << FLOAT_FRACTION_BITS) + significand - FLOAT_MIN_NORMAL + guard;
-}
-
-// A half float's fields.
-static const uint HALF_SIGN = 0x8000u;
-static const uint HALF_FRACTION_BITS = 10u;
-static const uint HALF_FRACTION = (1u << HALF_FRACTION_BITS) - 1u;
-static const uint HALF_EXPONENT = 0x1fu;
-// A single float's exponent field less a half float's, for one value.
-static const uint HALF_TO_FLOAT_BIAS = 112u;
-// What normalised shifts a subnormal half's fraction below.
-static const uint HALF_NORMAL_LIMIT = 1u << (HALF_FRACTION_BITS + 1u);
-
-// The single float of half float `raw`, exact: a subnormal one is
-// normalised (anaconda_wave::memory's `widened_half`). A NaN gives an
-// infinity here; typed_channel refuses it.
-uint widened_half(uint raw)
-{
-    uint exponent = (raw >> HALF_FRACTION_BITS) & HALF_EXPONENT;
-    uint fraction = raw & HALF_FRACTION;
-    uint sign = (raw & HALF_SIGN) << HALF_DWORD_BITS;
-    uint2 n = normalised(fraction, HALF_NORMAL_LIMIT);
-    bool subnormal = exponent == 0u;
-    // A subnormal is a normal of exponent field 1 less the shift.
-    uint field = subnormal ? 1u - n.y : exponent;
-    uint kept = subnormal ? n.x & HALF_FRACTION : fraction;
-    uint finite = sign | ((field + HALF_TO_FLOAT_BIAS) << FLOAT_FRACTION_BITS)
-        | (kept << (FLOAT_FRACTION_BITS - HALF_FRACTION_BITS));
-    return exponent == HALF_EXPONENT ? sign | FLOAT_INFINITY
-        : subnormal && fraction == 0u ? sign : finite;
 }
 
 // The dword typed format `facts` makes of channel bits `raw`, with y 1,
@@ -571,9 +522,18 @@ uint2 s_wqm_b32(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a
 uint2 s_wqm_b64(uint2 a, uint2 b, inout bool scc) { return flagged(whole_quads(a), scc); }
 uint2 s_quadmask_b32(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
 uint2 s_quadmask_b64(uint2 a, uint2 b, inout bool scc) { return flagged(quad_mask(a), scc); }
+
+uint2 s_abs_i32(uint2 a, uint2 b, inout bool scc)
+{
+    return flagged(uint2(sign_bit(a.x) ? 0u - a.x : a.x, 0u), scc);
+}
 uint2 s_brev_b32(uint2 a, uint2 b, inout bool scc) { return uint2(reversebits(a.x), 0u); }
 
 // --- SOP2 ------------------------------------------------------------------
+
+// As many ones as `a[4:0]` says, from bit `b[4:0]`.
+uint v_bfm_b32(uint a, uint b) { return ((1u << (a & 31u)) - 1u) << (b & 31u); }
+uint2 s_bfm_b32(uint2 a, uint2 b, inout bool scc) { return uint2(v_bfm_b32(a.x, b.x), 0u); }
 
 uint2 s_add_u32(uint2 a, uint2 b, inout bool scc)
 {
@@ -622,13 +582,14 @@ uint2 s_mul_hi_u32(uint2 a, uint2 b, inout bool scc) { return uint2(v_mul_hi_u32
 
 // The signed product's high dword is the unsigned one's less each source
 // that the other's sign bit made 2^32 too large.
-uint2 s_mul_hi_i32(uint2 a, uint2 b, inout bool scc)
+uint v_mul_hi_i32(uint a, uint b)
 {
-    uint high = v_mul_hi_u32(a.x, b.x);
-    high -= sign_bit(a.x) ? b.x : 0u;
-    high -= sign_bit(b.x) ? a.x : 0u;
-    return uint2(high, 0u);
+    uint high = v_mul_hi_u32(a, b);
+    high -= sign_bit(a) ? b : 0u;
+    return high - (sign_bit(b) ? a : 0u);
 }
+
+uint2 s_mul_hi_i32(uint2 a, uint2 b, inout bool scc) { return uint2(v_mul_hi_i32(a.x, b.x), 0u); }
 
 // A minimum or maximum: source 0 when `first`, else source 1, and SCC set
 // when source 0 is the one chosen; on equal sources a minimum chooses
@@ -807,6 +768,7 @@ uint v_add_lshl_u32(uint a, uint b, uint c) { return (a + b) << (c & 31u); }
 uint v_xad_u32(uint a, uint b, uint c) { return (a ^ b) + c; }
 uint v_or3_b32(uint a, uint b, uint c) { return a | b | c; }
 uint v_and_or_b32(uint a, uint b, uint c) { return (a & b) | c; }
+uint v_bfi_b32(uint a, uint b, uint c) { return (a & b) | (~a & c); }
 uint v_add3_u32(uint a, uint b, uint c) { return a + b + c; }
 uint v_min_u32(uint a, uint b) { return min(a, b); }
 uint v_max_u32(uint a, uint b) { return max(a, b); }
@@ -816,6 +778,11 @@ uint v_min3_u32(uint a, uint b, uint c) { return min(min(a, b), c); }
 uint v_max3_u32(uint a, uint b, uint c) { return max(max(a, b), c); }
 uint v_min3_i32(uint a, uint b, uint c) { return uint(min(min(int(a), int(b)), int(c))); }
 uint v_max3_i32(uint a, uint b, uint c) { return uint(max(max(int(a), int(b)), int(c))); }
+uint v_med3_u32(uint a, uint b, uint c) { return max(min(a, b), min(max(a, b), c)); }
+uint v_med3_i32(uint a, uint b, uint c)
+{
+    return uint(max(min(int(a), int(b)), min(max(int(a), int(b)), int(c))));
+}
 
 // The bits a 24-bit multiply reads of its first two sources: 23:0.
 static const uint MULTIPLY_24_BITS = 24u;
@@ -833,11 +800,47 @@ uint v_mul_u32_u24(uint a, uint b)
     return v_mad_u32_u24(a, b, 0u);
 }
 
-uint v_mad_i32_i24(uint a, uint b, uint c)
+int low_24_signed(uint a)
 {
     uint unused = 32u - MULTIPLY_24_BITS;
-    return uint((int(a << unused) >> unused) * (int(b << unused) >> unused)) + c;
+    return int(a << unused) >> unused;
 }
+
+uint v_mul_i32_i24(uint a, uint b) { return uint(low_24_signed(a) * low_24_signed(b)); }
+uint v_mad_i32_i24(uint a, uint b, uint c) { return v_mul_i32_i24(a, b) + c; }
+uint v_mul_hi_i32_i24(uint a, uint b)
+{
+    return v_mul_hi_i32(uint(low_24_signed(a)), uint(low_24_signed(b)));
+}
+
+// The low dword of `a` and `b`, `a` the high one, shifted right.
+uint v_alignbit_b32(uint a, uint b, uint c) { return shift_right_64(uint2(b, a), c & 31u).x; }
+// The same by `c` bytes, 0 to 3.
+uint v_alignbyte_b32(uint a, uint b, uint c) { return v_alignbit_b32(a, b, c * 8u); }
+
+// The sum and the 16-bit shifts of low words: the caller keeps the low word
+// of each.
+uint v_add_nc_u16(uint a, uint b) { return a + b; }
+static const uint WORD_SHIFT = 15u;
+uint v_lshlrev_b16(uint a, uint b) { return b << (a & WORD_SHIFT); }
+uint v_lshrrev_b16(uint a, uint b) { return b >> (a & WORD_SHIFT); }
+uint v_ashrrev_i16(uint a, uint b) { return uint(int(b << 16u) >> (16u + (a & WORD_SHIFT))); }
+
+// The same of each word, by a count in the other source's. A left shift of the
+// high word alone leaves its low bits clear.
+uint v_pk_lshlrev_b16(uint a, uint b)
+{
+    return (v_lshlrev_b16(a, b) & 0xffffu) | v_lshlrev_b16(a >> 16u, b & 0xffff0000u);
+}
+uint v_pk_lshrrev_b16(uint a, uint b)
+{
+    return v_lshrrev_b16(a, b & 0xffffu) | (v_lshrrev_b16(a >> 16u, b) & 0xffff0000u);
+}
+
+// The shifts of two dwords, by a count of bits 5:0.
+uint2 v_lshlrev_b64(uint a, uint2 b) { return shift_left_64(b, a); }
+uint2 v_lshrrev_b64(uint a, uint2 b) { return shift_right_64(b, a); }
+uint2 v_ashrrev_i64(uint a, uint2 b) { return arithmetic_shift_right_64(b, a); }
 
 // The `c[4:0]` bits of `a` from bit `b[4:0]`: a width of 0 gives 0, and
 // bits past bit 31 are 0, or copies of bit 31 for the signed field, whose
@@ -918,32 +921,17 @@ uint v_mbcnt_hi_u32_b32(uint lane, uint a, uint b)
     return countbits(a & below) + b;
 }
 
-// The half float nearest single float `bits` on the side of zero: a
-// finite value past the largest half float gives the largest, a value
-// below 2^-14 a half denormal, a NaN a quiet half NaN with its sign and
-// the top of its payload (anaconda_wave::vector::half_toward_zero, where
-// the two inferred cases are said).
-uint half_toward_zero(uint bits)
-{
-    uint sign = (bits >> 16u) & 0x8000u;
-    uint exponent = (bits >> 23u) & 0xffu;
-    uint fraction = bits & 0x7fffffu;
-    uint normal = ((exponent - 112u) << 10u) | (fraction >> 13u);
-    // In units of 2^-24; a shift of 32 or more leaves nothing.
-    uint shift = 126u - exponent;
-    uint denormal = shift < 32u ? (0x800000u | fraction) >> shift : 0u;
-    uint magnitude = exponent == 0xffu ? (fraction != 0u ? 0x7e00u | (fraction >> 13u) : 0x7c00u)
-        : exponent >= 143u ? 0x7bffu
-        : exponent > 112u ? normal
-        : exponent != 0u ? denormal
-        : 0u;
-    return sign | magnitude;
-}
-
 uint v_cvt_pkrtz_f16_f32(uint a, uint b)
 {
-    return half_toward_zero(a) | (half_toward_zero(b) << 16u);
+    return half_rounded(a, true) | (half_rounded(b, true) << 16u);
 }
+
+// The words the instruction names are read before (sdwa::SubDword::of).
+uint v_pack_b32_f16(uint a, uint b) { return a | (b << 16u); }
+
+// The half-float round mode is given: it is the wave's (HALF_TOWARD_ZERO).
+uint v_cvt_f16_f32(uint a, bool toward_zero) { return half_rounded(a, toward_zero); }
+uint v_cvt_f32_f16(uint a) { return widened_half(a); }
 
 uint v_add_co_u32(uint a, uint b, out bool carry)
 {
@@ -983,7 +971,7 @@ uint v_subrev_co_ci_u32(uint a, uint b, bool borrow_in, out bool carry)
     return v_sub_co_ci_u32(b, a, borrow_in, carry);
 }
 
-// --- The 32-bit integer compares, one lane ---------------------------------
+// --- The integer compares, one lane -----------------------------------------
 
 bool cmp_f_i32(uint a, uint b) { return false; }
 bool cmp_lt_i32(uint a, uint b) { return int(a) < int(b); }
@@ -1001,3 +989,38 @@ bool cmp_gt_u32(uint a, uint b) { return a > b; }
 bool cmp_ne_u32(uint a, uint b) { return a != b; }
 bool cmp_ge_u32(uint a, uint b) { return a >= b; }
 bool cmp_t_u32(uint a, uint b) { return true; }
+
+// Of the low 16 bits of each source.
+bool cmp_lt_i16(uint a, uint b) { return int(a << 16u) < int(b << 16u); }
+bool cmp_eq_i16(uint a, uint b) { return int(a << 16u) == int(b << 16u); }
+bool cmp_le_i16(uint a, uint b) { return int(a << 16u) <= int(b << 16u); }
+bool cmp_gt_i16(uint a, uint b) { return int(a << 16u) > int(b << 16u); }
+bool cmp_ne_i16(uint a, uint b) { return int(a << 16u) != int(b << 16u); }
+bool cmp_ge_i16(uint a, uint b) { return int(a << 16u) >= int(b << 16u); }
+bool cmp_lt_u16(uint a, uint b) { return (a & 0xffffu) < (b & 0xffffu); }
+bool cmp_eq_u16(uint a, uint b) { return (a & 0xffffu) == (b & 0xffffu); }
+bool cmp_le_u16(uint a, uint b) { return (a & 0xffffu) <= (b & 0xffffu); }
+bool cmp_gt_u16(uint a, uint b) { return (a & 0xffffu) > (b & 0xffffu); }
+bool cmp_ne_u16(uint a, uint b) { return (a & 0xffffu) != (b & 0xffffu); }
+bool cmp_ge_u16(uint a, uint b) { return (a & 0xffffu) >= (b & 0xffffu); }
+
+// Of two dwords each, the low one in x.
+bool cmp_eq_u64(uint2 a, uint2 b) { return a.x == b.x && a.y == b.y; }
+bool cmp_lt_u64(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
+bool cmp_f_u64(uint2 a, uint2 b) { return false; }
+bool cmp_le_u64(uint2 a, uint2 b) { return !cmp_lt_u64(b, a); }
+bool cmp_gt_u64(uint2 a, uint2 b) { return cmp_lt_u64(b, a); }
+bool cmp_ne_u64(uint2 a, uint2 b) { return !cmp_eq_u64(a, b); }
+bool cmp_ge_u64(uint2 a, uint2 b) { return !cmp_lt_u64(a, b); }
+bool cmp_t_u64(uint2 a, uint2 b) { return true; }
+
+// Signed: the sign bit flipped puts them in the unsigned order.
+uint2 unsigned_order(uint2 a) { return uint2(a.x, a.y ^ 0x80000000u); }
+bool cmp_f_i64(uint2 a, uint2 b) { return cmp_f_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_lt_i64(uint2 a, uint2 b) { return cmp_lt_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_eq_i64(uint2 a, uint2 b) { return cmp_eq_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_le_i64(uint2 a, uint2 b) { return cmp_le_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_gt_i64(uint2 a, uint2 b) { return cmp_gt_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_ne_i64(uint2 a, uint2 b) { return cmp_ne_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_ge_i64(uint2 a, uint2 b) { return cmp_ge_u64(unsigned_order(a), unsigned_order(b)); }
+bool cmp_t_i64(uint2 a, uint2 b) { return cmp_t_u64(unsigned_order(a), unsigned_order(b)); }

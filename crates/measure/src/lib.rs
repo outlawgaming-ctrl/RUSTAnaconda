@@ -71,52 +71,88 @@ pub enum Hatch {
     PipelineMissing,
     /// A shader run in an approximate form (for example wave64 not exact).
     ///
-    /// A lowered shader counts it for float results that are not
-    /// established (`anaconda_shader::Lowered::approximations`): once
-    /// each time the outcome of a wave or of a draw is read, when the
-    /// program holds such an instruction, whether or not that wave ran
-    /// it. There are two kinds. A result that rounds assumes the console
-    /// rounds to nearest even; that count goes when the program resource
-    /// register, which holds the float mode, reaches the launch. A
-    /// reciprocal, root, power of two or base-two logarithm runs as a
-    /// stand-in for the console's, which is within about one unit in the
-    /// last place (correctly rounded, but for `v_rsq_f32`, the reciprocal
-    /// of the rounded root, and `v_exp_f32` and `v_log_f32`, within 0.51
-    /// units), and so does each sine and cosine (within 0.51 units too; no
-    /// reference says how near the console's are); that
-    /// count goes when a captured run establishes the console's results.
+    /// A lowered shader counts it for float results that are not established
+    /// (`anaconda_shader::Lowered::approximations`): once each time the
+    /// outcome of a wave or of a draw is read, when the program holds such an
+    /// instruction, whether or not that wave ran it. In a run each made
+    /// dispatch of such a program counts it, and each made draw, whose launch
+    /// SGPRs are assumed too. There are six kinds. A result that rounds
+    /// assumes the console rounds to nearest even; that count goes when the
+    /// program resource register, which holds the float mode, reaches the
+    /// launch. A half float converted, packed, summed, compared and the like
+    /// assumes that the console keeps half denormals, and a converted one
+    /// that it keeps a NaN's payload; that count goes when that register does
+    /// and a captured run shows the console's half NaNs. A result with an
+    /// output modifier assumes that single denormals are flushed and the IEEE
+    /// bit is clear, without which the console ignores the modifier; that
+    /// count goes with that register too. A reciprocal, root, power of two or
+    /// base-two logarithm runs as a stand-in for the console's, which is
+    /// within about one unit in the last place (correctly rounded, but for
+    /// `v_rsq_f32`, the reciprocal of the rounded root, and `v_exp_f32` and
+    /// `v_log_f32`, within 0.51 units), and so does each sine and cosine
+    /// (within 0.51 units too; no reference says how near the console's are);
+    /// that count goes when a captured run establishes the console's results.
+    /// A float made a byte of a dword (`v_cvt_pk_u8_f32`) is taken to round
+    /// toward zero and to be held to 0 to 255; that count goes when a
+    /// captured run shows the console's bytes. A typed buffer load of 16 bits
+    /// a result (`d16`) assumes how the console makes a wider one 16 bits: a
+    /// float cut toward zero, a normalized value rounded to nearest, an
+    /// integer clamped; that count goes when a captured run shows its
+    /// results.
+    ///
+    /// Every write whose result can hang on the lanes' order counts it too:
+    /// a store or atomic to memory, an LDS write, and an LDS atomic that
+    /// returns or compares; that goes when the order is measured, or is shown to
+    /// decide nothing the title reads.
+    ///
     /// Every image access counts it too (docs/shader-draw-form.md §11.10):
-    /// a sample's bilinear weights, snapped to 256ths, and its footprint
+    /// a sample's bilinear weights, snapped to 256ths (a 3D image's along z
+    /// too, whatever the S#'s `PERF_Z` asks for), and its footprint
     /// gate, a gather's order of texels, a store's rounding, and what a
     /// load or store past an edge does are D3D's rules, not established on
-    /// the console; that goes when a captured run matches them. No switch
-    /// turns any off.
+    /// the console; that goes when a captured run matches them. So is the
+    /// texel a sample of a cube map takes past a face's edge, which is that
+    /// face's and not the next one's (§12.4 step 131); that goes once the
+    /// filter crosses the edge.
+    ///
+    /// A `v_permlane16_b32` or `v_permlanex16_b32` whose op_sel bit 3 is set
+    /// beside bit 0 counts it too: the guides call the bit reserved, and it is
+    /// taken to do nothing (docs/shader-draw-form.md §12.4 step 132); that
+    /// goes when a captured run shows the results.
+    ///
+    /// A program that reads its own address (`s_getpc_b64`) counts it too, as
+    /// the address is a made one; that goes when the console's is known, or
+    /// the program is shown to read only its own data by it. No switch turns
+    /// any off.
     ShaderApproximate,
     /// A made draw whose vertex entry fetches its inputs from a vertex
     /// buffer as the host writes the fetch (design vertex-fetch.md F8):
     /// the join of the layout to the shader's inputs by semantic, the
-    /// registers the console's fetch writes and keeps, and UNORM as the
-    /// byte over 255 are assumed, not read from the console. Counted once
-    /// per such draw. Removed when a picture and a hardware reference
+    /// registers the console's fetch writes and keeps, UNORM as the byte
+    /// over 255, and a NaN of a half float widened to a quiet one are
+    /// assumed, not read from the console. Counted once per such draw. Removed when a picture and a hardware reference
     /// confirm those assumptions (vertex-fetch.md F1, F4, F5).
     VertexFetchAssumed,
     /// A made draw whose pixel entry interpolates (reads I/J or a P10 or P20
-    /// difference, docs/shader-draw-form.md §11.6) or runs its pixel's whole
-    /// quad (§11.7): I and J from the host rasteriser, in v0 and v1
-    /// (PERSP_CENTER only, the input enables not read), the host geometry
-    /// entry's vertex order, P10 and P20 as correctly rounded single-float
-    /// differences of vertex 0, and a rectangle's fourth corner on the plane
-    /// of the other three are assumed. So are, for a whole quad, I and J at
-    /// the pixels of it the host does not cover, 0 in a register such a pixel
-    /// never wrote, and EXEC at launch: the pixels the host covers, where one
-    /// that failed an early depth test may count as covered, and where a
-    /// rectangle list's quad on its diagonal is launched twice, once for each
-    /// of the host's two triangles. Counted once per such draw. No switch
-    /// turns it off.
+    /// difference, docs/shader-draw-form.md §11.6), runs its pixel's whole
+    /// quad (§11.7), or has the mark of waves of 32 lanes in its record, whose
+    /// meaning is assumed as [`Hatch::ComputeLaunchAssumed`] says (§12.4 step
+    /// 88). I and J from the host rasteriser, in v0 and v1 (PERSP_CENTER only,
+    /// the input enables not read), the host geometry entry's vertex order,
+    /// P10 and P20 as correctly rounded single-float differences of vertex 0,
+    /// or half-float ones of each word, and a rectangle's fourth corner on the
+    /// plane of the other three are assumed. So are, for a whole quad, I and J
+    /// at the pixels of it the host does not cover, 0 in a register such a
+    /// pixel never wrote, and EXEC at launch: the pixels the host covers,
+    /// where one that failed an early depth test may count as covered, and
+    /// where a rectangle list's quad on its diagonal is launched twice, once
+    /// for each of the host's two triangles. Counted once per such draw. No
+    /// switch turns it off.
     /// Removed when the pixel stage record's input enables and the console's
     /// attribute and provoking-vertex state are read (draw-form §8 step 7), a
-    /// captured frame matches I/J and the interpolated values, and a run has
-    /// shown what the console launches a quad's other pixels with.
+    /// captured frame matches I/J and the interpolated values, a run has
+    /// shown what the console launches a quad's other pixels with, and the
+    /// mark's meaning is confirmed.
     InterpolationAssumed,
     /// A made draw of a rectangle list whose pipeline asks to cull back
     /// faces: the host draws it with no culling and its front stencil
@@ -151,18 +187,44 @@ pub enum Hatch {
     /// draw or dispatch that reads one. Removed when a run has checked the
     /// order and the pool's write watch answers for the bytes.
     TextureLoadAssumed,
-    /// An `image_sample` whose level of detail and anisotropic taps are not
-    /// shown to be the console's own (docs/shader-draw-form.md §11.10): the
-    /// level and the ratio come from D3D's reference rules, the taps' places
-    /// from Khronos' anisotropic extension, and its S#'s `PERF_MIP` and
-    /// `MIP_POINT_PRECLAMP` are not looked at. Counted once for each made
-    /// draw whose pixel program is given an image an `image_sample` reads,
-    /// whether or not its S# and T# leave anything to choose. One of a
-    /// dispatch, a vertex program or a mesh wave has no footprint: it stops
-    /// where there is a level or a tap to choose, and assumes nothing where
-    /// there is none, so it is not counted. Removed when the console's rules
-    /// are established.
+    /// An `image_sample`, `image_sample_b` or `image_sample_l` whose level of
+    /// detail and anisotropic taps are not shown to be the console's own
+    /// (docs/shader-draw-form.md §11.10): the level and the ratio come from
+    /// D3D's reference rules, the taps' places from Khronos' anisotropic
+    /// extension, a level or bias the program gives is rounded to 256ths, a
+    /// bias past D3D's 16 either way is held to it, and its S#'s `PERF_MIP`
+    /// and `MIP_POINT_PRECLAMP` are not looked at.
+    /// Counted once for each made draw or dispatch that is given an image one
+    /// of them reads, whether or not its S# and T# leave anything to choose.
+    /// Removed when the console's rules are established.
     SampleFootprintAssumed,
+    /// A draw whose pixel program stores to an image, or counts in one,
+    /// under a depth, stencil or depth bounds test that may reject its
+    /// pixel (docs/shader-draw-form.md §12.4 step 124): the host tests after
+    /// the program, so a rejected pixel's store is kept, and which of the
+    /// two comes first on the console is a field of the program's record
+    /// whose reading no run has checked. Counted once for each such made
+    /// draw, whether or not a pixel was rejected. Removed when the field is
+    /// read and the host's entry follows it.
+    PixelStoreDepthAssumed,
+    /// A draw whose vertex program was given a region of title memory to
+    /// store to (docs/shader-draw-form.md §12.4 step 130). How often the
+    /// host runs a vertex, and in what order, is its own choice, as it is
+    /// the console's, so a store of more than a value the vertex alone
+    /// makes may differ; and the host reads the same bytes through another
+    /// buffer in the draw's other stages and in its index buffer, where
+    /// D3D12 says nothing of which of the two a read sees. Counted once for
+    /// each such made draw, whether or not a vertex stored. Removed when
+    /// the title's programs are shown to store nothing either can change.
+    VertexStoreAssumed,
+    /// A result of an occlusion query written for the title as not known
+    /// (docs/shader-draw-form.md §12.4 step 126), one for each: a draw of
+    /// the query was not made or may have read an old count, the title did
+    /// not end it, its list was never executed or the host could not count.
+    /// The title skips its visibility callbacks for such a result (read in
+    /// run 76); that this leaves the object shown is inferred. Removed when
+    /// every draw is made.
+    QueryResultUnknown,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
@@ -343,23 +405,27 @@ pub enum Hatch {
     /// lanes along x, then y, then z, and the threads a group read from the
     /// container's `PSV0` part. Those facts follow public descriptions of
     /// the GPU family, not a console capture; the order of the threads in
-    /// the lanes is not in the document the rest is from. The
-    /// launch rows starting at s4 (compute replay plan D) are read off the
-    /// title's compute programs' code, not a capture either. The lanes
-    /// past a partial group's threads hold their lane number in `v0` (in a
-    /// group of more than one dimension, numbers as a thread's) and
-    /// zero or the head's values elsewhere, and run if the program widens
-    /// EXEC; the hardware leaves their state undefined.
+    /// the lanes is not in the document the rest is from. A wave is of 32
+    /// lanes when the program's record is marked with 0x20 at +0x14 and of
+    /// 64 when with 0 (§12.4 step 88). No document names that mark: it is a
+    /// correlation of run 334, where each of the 551 compute programs that
+    /// stopped at a 32-bit EXEC operation has it and no program without it
+    /// stopped at one. The launch rows starting at s4 (compute replay plan
+    /// D) are read off the title's compute programs' code, not a capture
+    /// either. The lanes past a partial group's threads hold their lane
+    /// number in `v0` (in a group of more than one dimension, numbers as a
+    /// thread's) and zero or the head's values elsewhere, and run if the
+    /// program widens EXEC; the hardware leaves their state undefined.
     /// Counted once per such dispatch. Removed when a console capture
     /// shows a compute wave's launch registers.
     ComputeLaunchAssumed,
     /// The host replayer submitted the work it had recorded so far in an
     /// execute and waited for it to run, so an indirect argument a made
-    /// dispatch may have written could be read on the CPU (compute replay
-    /// plan C6). A real wait, not a skipped one: it is counted because it
-    /// splits the execute's host work and costs frame time. Counted once
-    /// per wait. Removed by a host `ExecuteIndirect` (compute replay plan
-    /// C10), built only if the count costs frames.
+    /// dispatch, or a made draw's vertices, may have written could be read
+    /// on the CPU (compute replay plan C6). A real wait, not a skipped one:
+    /// it is counted because it splits the execute's host work and costs frame
+    /// time. Counted once per wait. Removed by a host `ExecuteIndirect`
+    /// (compute replay plan C10), built only if the count costs frames.
     IndirectFlush,
     /// A made indirect compute dispatch (compute replay plan C7), whose
     /// group counts were read from title memory in command order as three
@@ -473,9 +539,16 @@ pub enum Hatch {
     /// high half other than 0, passed over with no region
     /// (docs/shader-draw-form.md §12.4 step 48): an access through it
     /// stops the wave, counted `ShaderStopped`, and the dispatch's writes
-    /// go stale. Counted once per such slot of a made dispatch. Removed
-    /// when a run shows what those slots hold and they are either given
-    /// memory or shown never to be read.
+    /// go stale. Counted once per such slot of a made dispatch. Also
+    /// counted for a made mesh draw (step 86), and for a made draw with a
+    /// stage that names the table of a root parameter other than 0 (step
+    /// 93) or the view heap (step 104): once per slot that its mesh stage
+    /// or such a stage names, when
+    /// the draw is not given the slot's buffer to its end. Such a buffer is
+    /// in no held commit from its base or from a later byte, in a commit not
+    /// opened, or past the most regions, and a read there stops the wave.
+    /// Removed when a run shows what those slots hold and they are either
+    /// given memory or shown never to be read.
     SlotInNoCommitPassedOver,
     /// A buffer view at an address (device slot 70) served though its
     /// bytes were past the 64 KiB cap of the creation-time check or not
@@ -495,14 +568,15 @@ pub enum Hatch {
     /// pages of one section are one allocation (step 48, option 1) or a
     /// run shows no stop through such a buffer.
     HeapRecordPartlyGiven,
-    /// A made dispatch on a wide compute entry that stopped at a load
-    /// whose buffer only its waves knew, and reported its address: the
-    /// held commit there is given to the program's later dispatches, up to
-    /// four commits a program, the oldest replaced
-    /// (docs/shader-draw-form.md §12.4 step 56). This dispatch's waves
-    /// stopped, counted `ShaderStopped`. Counted once per such dispatch
-    /// whose address was learned or replaced one. Removed when a run shows
-    /// none.
+    /// A made dispatch on a wide compute entry, or a stage of a made draw
+    /// whose launch names the view heap, that stopped at a load whose buffer
+    /// only its waves knew, and reported its address: the held commit there
+    /// is given to the program's later dispatches, up to 256 commits a
+    /// program, four where FXC compiled the entry, or to every later draw, up
+    /// to 1,024 in all, the oldest replaced (docs/shader-draw-form.md §12.4
+    /// steps 56, 123 and 134). This one's waves stopped, counted
+    /// `ShaderStopped`. Counted once per such dispatch or stage whose address
+    /// was learned or replaced one. Removed when a run shows none.
     RegionLearnedFromStop,
     /// A whole list barrier record (list slot 146) on a resource the host
     /// holds out of step with the title's barriers, applied from the state
@@ -586,33 +660,35 @@ pub enum Hatch {
     /// through a reserved buffer's tiles. Counted once per call served so.
     /// Removed when the tile path serves every call, or with the switch.
     PageMappingNotTiled,
-    /// A write-watched title region that draws read kept in system RAM
-    /// while `ANACONDA_VRAM_TWINS` asks for a card-memory twin: it did not
-    /// fit the card's budget less the reserve, or its buffer was refused
+    /// A write-watched title region that draws, or dispatches' tables of
+    /// learned commits (§12.4 step 123), read, kept in system RAM while
+    /// `ANACONDA_VRAM_TWINS` asks for a card-memory twin: it did not fit
+    /// the card's budget less the reserve, or its buffer was refused
     /// (docs/design.md §2.5; docs/shader-draw-form.md §12.4 step 67.5).
     /// Counted once per region per open: a region opened again tries
     /// again. Removed when residency (design step 9) moves regions.
     TwinSpilled,
-    /// A title region that draws read and the OS does not write-watch (a
-    /// section view, a placeholder, a reserve made before the switch), so
-    /// it keeps the in-place path with `ANACONDA_VRAM_TWINS` on (§12.4
-    /// step 67.5). Counted once per region, at a draw's first read.
+    /// A title region that is read as for `TwinSpilled` and the OS does not
+    /// write-watch (a section view, a placeholder, a reserve made before the
+    /// switch), so it keeps the in-place path with `ANACONDA_VRAM_TWINS` on
+    /// (§12.4 step 67.5). Counted once per region, at its first read.
     /// Removed at stage 67.5d, with page protection or tile homes for
     /// views.
     TwinNotWatched,
-    /// A title region that draws read and a dispatch is given or a value
-    /// write names, so it keeps the in-place path with
-    /// `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the tracked
-    /// readback of design §2.3 (§12.4 step 67.5). A twin made before is
-    /// retired. A region only the GPU uses is not counted. Counted once
-    /// per region. Removed at stage 67.5c.
+    /// A title region that is read as for `TwinSpilled` and that a dispatch,
+    /// or a draw whose vertices store, is given as a region to write, or a
+    /// value write names, so it keeps the in-place
+    /// path with `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the
+    /// tracked readback of design §2.3 (§12.4 step 67.5). A twin made
+    /// before is retired. A region only the GPU uses is not counted.
+    /// Counted once per region. Removed at stage 67.5c.
     TwinGpuWritten,
     /// A twin's copy-in failed (its watch read, a written range outside
     /// it, the copy list or its send): the region left the twins (§12.4
     /// step 67.5). Counted once per region. Removed when a run shows it
     /// at 0.
     TwinCopyFailed,
-    /// A twin let go of, or a region a draw read kept in system RAM, with
+    /// A twin let go of, or a region that was read kept in system RAM, with
     /// `ANACONDA_VRAM_TWINS` on, because more of the title's file reads
     /// were in flight than the host tracks: the OS may write such a read
     /// past the write watch (test W7), so no twin is trusted for the rest
@@ -633,7 +709,7 @@ pub enum Hatch {
     TwinOverlappedUnreadable,
     /// A title reserve the OS refused with `MEM_WRITE_WATCH`, made again
     /// without it while `ANACONDA_VRAM_TWINS` is on: its regions keep the
-    /// in-place path, counted `TwinNotWatched` when drawn (§12.4 step
+    /// in-place path, counted `TwinNotWatched` when read (§12.4 step
     /// 67.5). Counted once per reserve. Removed with the switch at stage
     /// 67.6.
     TwinReserveUnwatched,
@@ -778,7 +854,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 101] = [
+    pub const ALL: [Hatch; 104] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -792,6 +868,9 @@ impl Hatch {
         Hatch::PlaceholderTexture,
         Hatch::TextureLoadAssumed,
         Hatch::SampleFootprintAssumed,
+        Hatch::PixelStoreDepthAssumed,
+        Hatch::VertexStoreAssumed,
+        Hatch::QueryResultUnknown,
         Hatch::StubReturned,
         Hatch::FrameDropped,
         Hatch::PresentFallback,

@@ -14,6 +14,7 @@ pub mod offscreen;
 pub(crate) mod pool;
 pub(crate) mod pool_copy;
 pub mod presenter;
+mod queries;
 pub mod queue;
 mod render;
 pub mod replay;

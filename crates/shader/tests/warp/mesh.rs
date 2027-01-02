@@ -6,18 +6,20 @@
 //! with the triangles `anaconda_wave::mesh::assemble` gives.
 
 use super::draw::{pixel, triangles_drawn, Counter, Readback, CHANNELS, CLEAR};
-use super::{compile, root_signature, run, turn, uploaded};
+use super::image::{bound, table};
+use super::{compile, run, turn, uploaded};
+use crate::corpus::image::every_step;
 use crate::corpus::mesh::{
-    head, interpreted, memory, mesh_group_past_sharing, request, FIRST_GROUP, GROUPS, MESH_GROUP,
-    SHARING_STEP_LIMIT,
+    head, interpreted, memory, mesh_group_past_sharing, pieces, request, FIRST_GROUP, GROUPS,
+    MESH_GROUP, SHARING_STEP_LIMIT,
 };
 use crate::corpus::{PIXEL_SHAPE, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::{blob_bytes, committed, texture_desc};
 // The mesh draw is made over the run's draw root signature, whose
 // `waves` parameter the assembly entry reads.
 use anaconda_d3d12::gpu::draw::{
-    pipeline, root_signature as draw_root_signature, Targets, LAUNCH_ROOT, MEMORY1_ROOT,
-    MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
+    mesh_root_signature, pipeline, root_signature as draw_root_signature, Targets, LAUNCH_ROOT,
+    MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
 };
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
@@ -25,10 +27,12 @@ use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
 use anaconda_pipeline::OPAQUE;
 use anaconda_shader::{
-    assembly, lower, lower_lane, memory_image, mesh_stop_names, ColourTarget, Linkage, Lowered,
-    PixelLaunch, Region, Stop, GROUP_VERTICES, PIXEL_PROFILE, PROFILE, VERTEX_PROFILE,
+    assembly, give_images, lower_lane, lower_mesh, memory_image, mesh_stop_names, ColourTarget,
+    Linkage, Lowered, PixelLaunch, Region, Stop, COMPUTE_REGIONS, GROUP_VERTICES, PIXEL_PROFILE,
+    PROFILE, VERTEX_PROFILE,
 };
 use anaconda_wave::export::ColourFormat;
+use anaconda_wave::image::Image;
 use anaconda_wave::memory::Memory;
 use anaconda_wave::mesh::{assemble, Meshlet, COUNTS, GROUP_WAVES};
 use anaconda_wave::{Refusal, Wave64, LANES};
@@ -43,21 +47,152 @@ const SIZE: u32 = 16;
 
 /// The states the pass's waves leave: `lowered`'s compute entry run on
 /// WARP over `memory`, one thread a wave, from a launch block whose first
-/// group is [`FIRST_GROUP`]. The buffer it starts from is zero: the entry
-/// fills each state itself.
+/// group is [`FIRST_GROUP`]. The memory is given in as many adjacent
+/// regions as the waves read, so a wave finds its records in each of them.
 fn pass(gpu: &GpuContext, lowered: &Lowered, memory: &Memory) -> Vec<u32> {
-    let root = root_signature(gpu);
+    let regions = pieces(memory, COMPUTE_REGIONS);
+    assert_eq!(regions.len(), COMPUTE_REGIONS);
+    pass_over(gpu, lowered, &head(memory), &regions, COMPUTE_REGIONS, None)
+}
+
+/// The states the pass's waves leave launched as `head` is, over `regions`,
+/// of which the first `low` answer a 32-bit address, the one image they
+/// name `image`. The buffer it starts from is zero: the entry fills each
+/// state itself.
+fn pass_over(
+    gpu: &GpuContext,
+    lowered: &Lowered,
+    head: &Wave64,
+    regions: &[Memory],
+    low: usize,
+    image: Option<&Image>,
+) -> Vec<u32> {
+    let root = mesh_root_signature(gpu.device()).unwrap();
     let code = compile(&lowered.mesh_waves().unwrap(), PROFILE).unwrap();
-    let regions = [Region::of(memory), Region::NONE];
-    let launch = lowered
-        .layout
-        .mesh_launch(&head(memory), regions, FIRST_GROUP);
+    let headers: Vec<_> = regions.iter().map(Region::of).collect();
+    let layout = &lowered.layout;
+    let mut launch = layout.wide_launch(head, &headers, low, None, FIRST_GROUP);
+    // Kept until the pass has run, as the heap does not keep it.
+    let texture = image.map(|image| {
+        give_images(&mut launch, 1, &[Some(image.t)], &[]);
+        bound(gpu, image, false, false)
+    });
+    let table = texture
+        .as_ref()
+        .map(|texture| table(gpu, &[Some(texture)], &[]));
     let waves = GROUPS as usize * GROUP_WAVES;
-    let before = vec![0; waves * lowered.layout.wave_dwords()];
-    let image = memory_image(memory);
+    let before = vec![0; waves * layout.wave_dwords()];
+    let images: Vec<_> = regions.iter().map(memory_image).collect();
+    let images: Vec<_> = images.iter().map(Vec::as_slice).collect();
     run(
-        gpu, &root, &code, &before, &image, None, &launch, waves, None,
+        gpu,
+        &root,
+        &code,
+        &before,
+        &images,
+        &launch,
+        waves,
+        table.as_ref(),
     )
+}
+
+/// What this proves (§12.4 step 86): a wave reads an address whose high
+/// half is 0 in the regions the launch block says answer one, and stops,
+/// counted, when only a later region would: that one's bytes are of its own
+/// high half. Of two that answer it, the first gives the dword. An address
+/// with both halves is read in any region.
+#[test]
+fn a_32_bit_address_is_read_in_a_mesh_passes_low_regions_alone() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    // s_load_dword s4, s[0:1], 0x0; s_endpgm
+    let lowered = lower_mesh(&[0xf400_0100, 0xfa00_0000, 0xbf81_0000], STEP_LIMIT);
+    // One dword each, no two alike in their low halves.
+    let regions: Vec<_> = (0..COMPUTE_REGIONS as u64)
+        .map(|n| Memory {
+            base: (n + 1) << 32 | (n + 1) << 12,
+            dwords: vec![0x100 + n as u32],
+        })
+        .collect();
+    let given = regions[5].clone();
+    let loaded = |regions: &[Memory], high: u32, low: usize| {
+        let mut head = Wave64::new();
+        head.sgprs[..2].copy_from_slice(&[given.base as u32, high]);
+        let after = pass_over(&gpu, &lowered, &head, regions, low, None);
+        let states = after.chunks_exact(lowered.layout.wave_dwords());
+        let each: Vec<_> = states
+            .map(|state| {
+                let ended = lowered.outcome(state, &HatchTally::new());
+                let mut wave = head.clone();
+                lowered.layout.load(state, &mut wave);
+                ended.is_ok().then_some(wave.sgprs[4])
+            })
+            .collect();
+        assert!(each.iter().all(|wave| *wave == each[0]), "{each:?}");
+        each[0]
+    };
+    let answered = Some(given.dwords[0]);
+    assert_eq!(loaded(&regions, 0, 6), answered, "the sixth answers");
+    assert_eq!(loaded(&regions, 0, 5), None, "the sixth does not");
+    let high = (given.base >> 32) as u32;
+    assert_eq!(loaded(&regions, high, 0), answered, "by both halves");
+    // The third given the sixth's low half.
+    let mut alike = regions;
+    alike[2].base = 3 << 32 | u64::from(given.base as u32);
+    let first = Some(alike[2].dwords[0]);
+    assert_eq!(loaded(&alike, 0, 6), first, "the first that answers");
+    assert_eq!(loaded(&alike, high, 6), answered, "by both halves");
+}
+
+/// What this proves (§12.4 steps 86 and 87): the waves of a mesh pass read
+/// the image bound for a T# in their sixth region, whose list of images is
+/// behind all eight regions' headers. Where that region does not answer
+/// the T#'s 32-bit address, each wave stops.
+#[test]
+fn a_mesh_pass_reads_an_image_whose_t_sharp_is_in_a_later_region() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    #[rustfmt::skip]
+    let program = [
+        0xbe81_0380, // s_mov_b32 s1, 0
+        0xf40c_0a00, 0xfa00_0000, // s_load_dwordx8 s[40:47], s[0:1]
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0x7e50_0283, // v_mov_b32_e32 v40, 3
+        0x7e52_0282, // v_mov_b32_e32 v41, 2
+        0xf000_1f08, 0x000a_2a28, // image_load v[42:45], v[40:41], s[40:47] dmask:0xf unorm
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0xbf81_0000, // s_endpgm
+    ];
+    let lowered = lower_mesh(&program, STEP_LIMIT);
+    let (image, _) = every_step();
+    let regions: Vec<_> = (0..COMPUTE_REGIONS as u64)
+        .map(|n| Memory {
+            base: (n + 1) << 32 | (n + 1) << 12,
+            dwords: image.t.map(|dword| dword * u32::from(n == 5)).into(),
+        })
+        .collect();
+    let mut head = Wave64::new();
+    head.sgprs[0] = regions[5].base as u32;
+    let texel = image.texels[(2 * image.width + 3) as usize];
+    for (low, read) in [(6, true), (5, false)] {
+        let after = pass_over(&gpu, &lowered, &head, &regions, low, Some(&image));
+        for state in after.chunks_exact(lowered.layout.wave_dwords()) {
+            let ended = lowered.outcome(state, &HatchTally::new());
+            assert_eq!(ended.is_ok(), read, "{ended:?}");
+            let mut wave = head.clone();
+            lowered.layout.load(state, &mut wave);
+            assert_ne!(wave.exec, 0);
+            let lanes = (0..LANES).filter(|lane| read && wave.exec >> lane & 1 != 0);
+            for lane in lanes {
+                let got = [42, 43, 44, 45].map(|vgpr| wave.vgpr(vgpr, lane));
+                assert_eq!(got, texel, "lane {lane}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -80,7 +215,7 @@ fn passes_as_interpreted(program: &[u32], step_limit: u32) {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let lowered = lower(program, step_limit);
+    let lowered = lower_mesh(program, step_limit);
     let scene = memory(None);
     let after = pass(&gpu, &lowered, &scene);
     let expected = interpreted(program, &scene, step_limit);
@@ -150,7 +285,7 @@ fn a_mesh_pass_draws_the_triangles_its_groups_assemble() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let lowered = lower(MESH_GROUP, STEP_LIMIT);
+    let lowered = lower_mesh(MESH_GROUP, STEP_LIMIT);
     let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
     let draw = MeshDraw::new(&gpu, &lowered, &ps);
     let clear = [CLEAR.to_bits(); CHANNELS];
@@ -245,7 +380,7 @@ impl MeshDraw {
         let pixel = ps
             .pixel(&linkage, &targets, &PixelLaunch::default())
             .unwrap();
-        let root = draw_root_signature(device).unwrap();
+        let root = draw_root_signature(device, false, false).unwrap();
         let vs = compile(&vertex, VERTEX_PROFILE).unwrap();
         let ps_code = compile(&pixel, PIXEL_PROFILE).unwrap();
         let formats = Targets {

@@ -237,6 +237,7 @@ pub mod vopc {
 /// The SDWA extension dword.
 pub mod sdwa {
     use super::Bits;
+    use crate::table::Mods;
 
     /// The src0 VGPR.
     pub const SRC0: Bits = Bits::at(0, 8);
@@ -276,6 +277,18 @@ pub mod sdwa {
     pub const SRC1_SPARE: Bits = Bits::bit(30);
     /// src1 is a scalar source code, not a VGPR.
     pub const SRC1_SCALAR: Bits = Bits::bit(31);
+    /// Every source modifier bit: neg and abs of src0 and src1.
+    pub const SOURCE_MODS: u32 =
+        SRC0_NEG.mask() | SRC0_ABS.mask() | SRC1_NEG.mask() | SRC1_ABS.mask();
+    /// Each source modifier bit, and what an opcode that takes it has.
+    pub const MODS: [(Bits, Mods); 6] = [
+        (SRC0_SEXT, Mods::SEXT0),
+        (SRC0_NEG, Mods::NEG0),
+        (SRC0_ABS, Mods::ABS0),
+        (SRC1_SEXT, Mods::SEXT1),
+        (SRC1_NEG, Mods::NEG1),
+        (SRC1_ABS, Mods::ABS1),
+    ];
 }
 
 /// The DPP16 extension dword.

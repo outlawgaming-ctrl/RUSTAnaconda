@@ -6,11 +6,11 @@ use crate::emit::{Emitter, Reached};
 use crate::provenance::destinations;
 use crate::sample::writes_exec;
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Instruction, Value};
+use anaconda_rdna::{Instruction, Value, Wave};
 use anaconda_wave::access::{Register, Source};
-use anaconda_wave::image::{ImageAccess, ImageOp};
+use anaconda_wave::image::ImageAccess;
 use anaconda_wave::launch::{refusal_with_helpers, stays_in_quad};
-use anaconda_wave::scalar::{ExecOp, Saved, EXEC_OPS};
+use anaconda_wave::scalar::{exec_op, mask_operation, ExecOp, Saved};
 use anaconda_wave::{base_name, Wave64};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,7 +26,7 @@ pub(crate) fn needs_quad(emitter: &Emitter, cases: &BTreeMap<usize, Reached>) ->
         let traced = emitter.images.as_ref().and_then(|i| i.accesses.get(at));
         matches!(traced, Some(Ok(traced)) if traced.coordinates.is_none())
             && ImageAccess::of(inst, base_name(inst.info.name))
-                .is_ok_and(|access| access.op == ImageOp::Sample)
+                .is_ok_and(|access| access.op.derives())
     };
     cases.iter().any(|(at, Reached { case, .. })| {
         let Some(inst) = &case.inst else {
@@ -42,18 +42,20 @@ pub(crate) fn needs_quad(emitter: &Emitter, cases: &BTreeMap<usize, Reached>) ->
     })
 }
 
-/// The scalar operations followed from lane masks to a lane mask.
+/// The scalar operations followed from lane masks to a lane mask, as
+/// [`mask_operation`] names them.
 const MASK_OPS: [(&str, ExecOp); 5] = [
-    ("s_mov_b64", |a, _| a),
-    ("s_and_b64", |a, b| a & b),
-    ("s_andn2_b64", |a, b| a & !b),
-    ("s_or_b64", |a, b| a | b),
-    ("s_xor_b64", |a, b| a ^ b),
+    ("s_mov", |a, _| a),
+    ("s_and", |a, b| a & b),
+    ("s_andn2", |a, b| a & !b),
+    ("s_or", |a, b| a | b),
+    ("s_xor", |a, b| a ^ b),
 ];
 
 /// At each of `cases`, the lane masks, each by its low register, that hold no
 /// lane but the launched one whatever path was taken there: EXEC, or a copy
-/// kept in an SGPR pair. While EXEC is one of them no helper lane is active.
+/// kept in an SGPR pair, or in one SGPR of a wave of 32 lanes. While EXEC is
+/// one of them no helper lane is active.
 fn launched_masks(cases: &BTreeMap<usize, Reached>) -> BTreeMap<usize, Vec<Register>> {
     let mut found = BTreeMap::from([(0, vec![Register::ExecLo])]);
     let mut work = BTreeSet::from([0]);
@@ -86,11 +88,11 @@ fn launched_masks(cases: &BTreeMap<usize, Reached>) -> BTreeMap<usize, Vec<Regis
 
 /// The masks [`launched_masks`] knows after `inst`, given those before it.
 fn masks_after(before: &[Register], inst: &Instruction) -> Vec<Register> {
-    let name = base_name(inst.info.name);
+    let whole = inst.wave == Wave::Wave64;
     let exec = before.contains(&Register::ExecLo);
     let source = |field| {
         let read = inst.operand(field).map(|op| Source::of(inst, op));
-        matches!(read, Some(Ok((Source::Register(mask), true))) if before.contains(&mask))
+        matches!(read, Some(Ok((Source::Register(mask), _))) if before.contains(&mask))
     };
     let [first, second] = [Field::Ssrc0, Field::Ssrc1].map(source);
     // A lane outside a launched mask is 0 in it, and may be either elsewhere.
@@ -98,7 +100,7 @@ fn masks_after(before: &[Register], inst: &Instruction) -> Vec<Register> {
         let bits = |launched| if launched { 0..=0 } else { 0..=1 };
         bits(a).all(|a| bits(b).all(|b| op(a, b) & 1 == 0))
     };
-    let (to_exec, to_destination) = match EXEC_OPS.iter().find(|(op, ..)| *op == name) {
+    let (to_exec, to_destination) = match exec_op(inst) {
         Some((_, op, saved)) => {
             let after = gives(*op, first, exec);
             match saved {
@@ -107,9 +109,10 @@ fn masks_after(before: &[Register], inst: &Instruction) -> Vec<Register> {
             }
         }
         // A compare gives the lanes EXEC leaves out 0.
-        None if name.starts_with("v_cmpx") => (exec, false),
+        None if base_name(inst.info.name).starts_with("v_cmpx") => (exec, false),
         None => {
-            let op = MASK_OPS.iter().find(|(op, _)| *op == name);
+            let name = mask_operation(inst);
+            let op = MASK_OPS.iter().find(|(op, _)| Some(*op) == name);
             let given = op.is_some_and(|(_, op)| gives(*op, first, second));
             (if writes_exec(inst) { given } else { exec }, given)
         }
@@ -126,7 +129,7 @@ fn masks_after(before: &[Register], inst: &Instruction) -> Vec<Register> {
         let written = first..first + usize::from(count);
         after.retain(|mask| {
             !matches!(mask, Register::Sgpr(low)
-                if written.contains(low) || written.contains(&(low + 1)))
+                if written.contains(low) || whole && written.contains(&(low + 1)))
         });
         if to_destination {
             after.push(Register::Sgpr(first));

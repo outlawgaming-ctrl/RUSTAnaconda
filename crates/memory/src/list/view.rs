@@ -28,12 +28,20 @@
 //! (no format, a stride) and a raw view of dwords. Every other form is
 //! refused.
 //!
-//! Unordered-access views of a buffer the host made (the PC's
-//! `CreateUnorderedAccessView`, compute replay plan D) keep the same
-//! record under a second tag, so a dispatch can tell a view it may write
-//! from one it may only read ([`BufferView::unordered`]).
+//! A view of a buffer the host made, with a resource object, is one of
+//! three forms: structured, raw or typed. A shader resource view of one (the
+//! PC's `CreateShaderResourceView`, docs/shader-draw-form.md §12.4 step
+//! 118) is such a record too ([`BufferView::shader_resource`]). An
+//! unordered-access view (`CreateUnorderedAccessView`, compute replay plan
+//! D) keeps the same record under a second tag, so a dispatch can tell a
+//! view it may write from one it may only read ([`BufferView::unordered`]).
+//!
+//! A view of no resource is Direct3D's null descriptor and no record: a
+//! descriptor of no records, or of a texture's shape a T# over one texel of
+//! zeros (`docs/shader-draw-form.md` §12.4 step 122, [`NullView`]).
 
-use super::{u32_at, u64_at, WORD_BYTES};
+use super::{shader_view, u32_at, u64_at, WORD_BYTES};
+use anaconda_wave::image::{null_shape, Shape};
 use anaconda_wave::memory::{
     Typed, BASE_HIGH, FORMAT_SHIFT, RAW_BOUNDED, RAW_DWORDS, SELECT_BITS, SELECT_ONE, SELECT_X,
     SELECT_ZERO, STRIDE_BITS, STRIDE_SHIFT, TYPED_FIELDS,
@@ -66,32 +74,72 @@ pub const UNORDERED_DESC_BYTES: usize = 0x28;
 
 /// `D3D12_UAV_DIMENSION_BUFFER`.
 const UNORDERED_DIMENSION_BUFFER: u32 = 1;
-/// `D3D12_BUFFER_UAV_FLAG_RAW`.
-const UNORDERED_FLAG_RAW: u32 = 1;
 
-/// The typed formats an unordered-access buffer view is taken in, each
-/// with the gfx10 buffer format a wave reads it in (`anaconda_wave`'s
-/// `TYPED_FORMATS` numbering): the 32-bit one-channel formats and the
-/// four-channel ones. Another format is added by name when a run shows it.
-const TYPED_FORMATS: [(u32, u32); 12] = [
+/// The typed formats a view of a buffer resource is taken in, by DXGI
+/// number, each with the gfx10 buffer format a wave reads it in
+/// (`anaconda_wave`'s `TYPED_FORMATS` numbering): one to four channels of 8,
+/// 16 or 32 bits in memory order, each a format Direct3D takes for a typed
+/// buffer.
+// shortcut: no packed, scaled, sRGB or B8G8R8A8 format; add one when a run's
+// refused view names it and a wave reads it.
+const TYPED_FORMATS: [(u32, u32); 39] = [
     // DXGI_FORMAT_R32G32B32A32_FLOAT, _UINT, _SINT: 32_32_32_32_FLOAT,
     // _UINT, _SINT.
     (2, 77),
     (3, 75),
     (4, 76),
-    // DXGI_FORMAT_R16G16B16A16_FLOAT, _UINT, _SINT: 16_16_16_16_FLOAT,
-    // _UINT, _SINT.
+    // DXGI_FORMAT_R32G32B32_FLOAT, _UINT, _SINT: 32_32_32_FLOAT, _UINT,
+    // _SINT.
+    (6, 74),
+    (7, 72),
+    (8, 73),
+    // DXGI_FORMAT_R16G16B16A16_FLOAT, _UNORM, _UINT, _SNORM, _SINT:
+    // 16_16_16_16_FLOAT, _UNORM, _UINT, _SNORM, _SINT.
     (10, 71),
+    (11, 65),
     (12, 69),
+    (13, 66),
     (14, 70),
-    // DXGI_FORMAT_R8G8B8A8_UNORM, _UINT, _SINT: 8_8_8_8_UNORM, _UINT, _SINT.
+    // DXGI_FORMAT_R32G32_FLOAT, _UINT, _SINT: 32_32_FLOAT, _UINT, _SINT.
+    (16, 64),
+    (17, 62),
+    (18, 63),
+    // DXGI_FORMAT_R8G8B8A8_UNORM, _UINT, _SNORM, _SINT: 8_8_8_8_UNORM,
+    // _UINT, _SNORM, _SINT.
     (28, 56),
     (30, 60),
+    (31, 57),
     (32, 61),
+    // DXGI_FORMAT_R16G16_FLOAT, _UNORM, _UINT, _SNORM, _SINT: 16_16_FLOAT,
+    // _UNORM, _UINT, _SNORM, _SINT.
+    (34, 29),
+    (35, 23),
+    (36, 27),
+    (37, 24),
+    (38, 28),
     // DXGI_FORMAT_R32_FLOAT, _UINT, _SINT: 32_FLOAT, _UINT, _SINT.
     (41, 22),
     (42, 20),
     (43, 21),
+    // DXGI_FORMAT_R8G8_UNORM, _UINT, _SNORM, _SINT: 8_8_UNORM, _UINT,
+    // _SNORM, _SINT.
+    (49, 14),
+    (50, 18),
+    (51, 15),
+    (52, 19),
+    // DXGI_FORMAT_R16_FLOAT, _UNORM, _UINT, _SNORM, _SINT: 16_FLOAT,
+    // _UNORM, _UINT, _SNORM, _SINT.
+    (54, 13),
+    (56, 7),
+    (57, 11),
+    (58, 8),
+    (59, 12),
+    // DXGI_FORMAT_R8_UNORM, _UINT, _SNORM, _SINT: 8_UNORM, _UINT, _SNORM,
+    // _SINT.
+    (61, 1),
+    (62, 5),
+    (63, 2),
+    (64, 6),
 ];
 
 /// The gfx10 buffer format a typed view in DXGI `format` is read in, and
@@ -131,7 +179,7 @@ const FORMAT_R32_TYPELESS: u32 = 39;
 const LAYOUT_ROW_MAJOR: u32 = 1;
 /// `D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING`.
 pub(super) const DEFAULT_COMPONENT_MAPPING: u32 = 0x1688;
-/// `D3D12_BUFFER_SRV_FLAG_RAW`.
+/// `D3D12_BUFFER_SRV_FLAG_RAW` and `D3D12_BUFFER_UAV_FLAG_RAW`.
 const FLAG_RAW: u32 = 1;
 
 /// Field offsets in the resource description (`D3D12_RESOURCE_DESC`). The
@@ -151,7 +199,8 @@ pub(super) mod in_resource {
     pub const FLAGS: usize = 0x30;
 }
 
-/// Field offsets in the view description. The dwords at 0x0c and 0x24 are
+/// Field offsets in the view description, a `D3D12_SHADER_RESOURCE_VIEW_DESC`
+/// of a buffer up to [`in_view::ADDRESS`]. The dwords at 0x0c and 0x24 are
 /// padding the title does not write.
 mod in_view {
     pub const FORMAT: usize = 0x00;
@@ -201,13 +250,13 @@ pub struct BufferView {
     pub address: u64,
     /// How many elements the view holds, at least 1.
     pub elements: u32,
-    /// The bytes of one element of a structured view, or 0 for a raw view
-    /// of dwords.
+    /// The bytes of one element of a structured view or of a typed read-only
+    /// one, or 0 for a raw view of dwords and for a typed writable one.
     pub stride: u32,
-    /// The console's code for the view's format: 0 for a structured view,
-    /// any value for a raw one. What it means is not known, so it is kept as
-    /// the title gave it. An unordered-access view keeps its DXGI format
-    /// here instead.
+    /// A view at an address's console code for its format: 0 for a
+    /// structured view, any value for a raw one. What it means is not known,
+    /// so it is kept as the title gave it, and may be a typed format's
+    /// number. A view of a resource keeps its DXGI format here instead.
     pub format_code: u32,
     /// An unordered-access view: a dispatch may write through it.
     pub writable: bool,
@@ -271,6 +320,36 @@ impl BufferView {
         (form_fits && fixed_fits && whole).then_some(made)
     }
 
+    /// The shader resource view of the buffer at `resource_address` of
+    /// `resource_bytes` bytes that `description` (a
+    /// `D3D12_SHADER_RESOURCE_VIEW_DESC`, [`shader_view::VIEW_DESC_BYTES`]
+    /// long) names, or `None` when it is not one of the three forms, as
+    /// [`BufferView::unordered`], or does not map the channels as they are.
+    /// Its padding is the call site's stack (run 334) and is not read.
+    pub fn shader_resource(
+        resource_address: u64,
+        resource_bytes: u64,
+        description: &[u8],
+    ) -> Option<BufferView> {
+        if description.len() != shader_view::VIEW_DESC_BYTES {
+            return None;
+        }
+        let dword = |at| u32_at(description, at);
+        if dword(in_view::DIMENSION) != DIMENSION_BUFFER
+            || dword(in_view::COMPONENT_MAPPING) != DEFAULT_COMPONENT_MAPPING
+        {
+            return None;
+        }
+        let elements = Elements {
+            format: dword(in_view::FORMAT),
+            first: u64_at(description, in_view::FIRST_ELEMENT),
+            count: dword(in_view::ELEMENTS),
+            stride: dword(in_view::STRIDE),
+            flags: dword(in_view::FLAGS),
+        };
+        elements.view(resource_address, resource_bytes, false)
+    }
+
     /// The unordered-access view of the buffer at `resource_address` of
     /// `resource_bytes` bytes that `description` (a
     /// `D3D12_UNORDERED_ACCESS_VIEW_DESC`, [`UNORDERED_DESC_BYTES`] long)
@@ -288,29 +367,19 @@ impl BufferView {
             return None;
         }
         let dword = |at| u32_at(description, at);
-        let (format, stride) = (dword(in_unordered::FORMAT), dword(in_unordered::STRIDE));
-        let element = match (format, stride, dword(in_unordered::FLAGS)) {
-            (FORMAT_UNKNOWN, 1.., 0) => stride,
-            (FORMAT_R32_TYPELESS, 0, UNORDERED_FLAG_RAW) => WORD_BYTES as u32,
-            (_, 0, 0) => typed_format(format)?.1.element_bytes() as u32,
-            _ => return None,
+        if dword(in_unordered::DIMENSION) != UNORDERED_DIMENSION_BUFFER
+            || u64_at(description, in_unordered::COUNTER_OFFSET) != 0
+        {
+            return None;
+        }
+        let elements = Elements {
+            format: dword(in_unordered::FORMAT),
+            first: u64_at(description, in_unordered::FIRST_ELEMENT),
+            count: dword(in_unordered::ELEMENTS),
+            stride: dword(in_unordered::STRIDE),
+            flags: dword(in_unordered::FLAGS),
         };
-        let fixed_fits = dword(in_unordered::DIMENSION) == UNORDERED_DIMENSION_BUFFER
-            && u64_at(description, in_unordered::COUNTER_OFFSET) == 0;
-        let elements = dword(in_unordered::ELEMENTS);
-        // Checked: the first element is a u64 from the title.
-        let start =
-            u64_at(description, in_unordered::FIRST_ELEMENT).checked_mul(u64::from(element))?;
-        let bytes = u64::from(elements) * u64::from(element);
-        let made = BufferView {
-            address: resource_address.checked_add(start)?,
-            elements,
-            stride,
-            format_code: format,
-            writable: true,
-        };
-        let inside = start.checked_add(bytes)? <= resource_bytes;
-        (fixed_fits && inside && made.expressible()).then_some(made)
+        elements.view(resource_address, resource_bytes, true)
     }
 
     /// Whether the record says the view exactly: some elements at a 48-bit
@@ -325,11 +394,12 @@ impl BufferView {
             && self.element_bytes() <= STRIDE_BITS
     }
 
-    /// A typed writable view's buffer format and element, else `None`.
+    /// A typed view's buffer format and element, else `None`. A read-only
+    /// one has its element's bytes as its stride, which tells it from a raw
+    /// view at an address whose code is a typed format's number.
     fn typed(&self) -> Option<(u32, Typed)> {
-        self.writable
-            .then(|| typed_format(self.format_code))
-            .flatten()
+        typed_format(self.format_code)
+            .filter(|(_, typed)| self.writable || u64::from(self.stride) == typed.element_bytes())
     }
 
     /// Whether a wave reaches the view by element index: a structured or
@@ -424,6 +494,237 @@ impl BufferView {
     }
 }
 
+/// The dwords of a descriptor as they lie in it.
+pub fn descriptor_bytes(words: [u32; DESCRIPTOR_BYTES / WORD_BYTES]) -> [u8; DESCRIPTOR_BYTES] {
+    let mut bytes = [0; DESCRIPTOR_BYTES];
+    for (to, word) in bytes.chunks_exact_mut(WORD_BYTES).zip(words) {
+        to.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
+/// A view of no resource: Direct3D's null descriptor, which a shader reads 0
+/// from in every channel and stores nothing through
+/// (docs/shader-draw-form.md §12.4 step 122). Only what it is a view of
+/// tells one from another.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NullView {
+    Buffer,
+    Image(Shape),
+}
+
+/// The buffer descriptor of [`NullView::Buffer`]: no records, so every index
+/// and offset is out of range and reads 0, whatever the access. Its one
+/// channel is the first and the others are 0, so a typed load gives no
+/// channel the 1 that Direct3D has an element without an alpha give. No tag
+/// follows it: a record names bytes, which it has none of.
+const NULL_BUFFER: [u32; DESCRIPTOR_BYTES / WORD_BYTES] = {
+    let first = (1 << SELECT_BITS) - 1;
+    let others = ((1 << (CHANNEL_SELECTS * SELECT_BITS)) - 1) & !first;
+    [0, 0, 0, RAW_DWORDS & !others, 0, 0, 0, 0]
+};
+
+impl NullView {
+    /// The eight dwords the host writes into the title's descriptor: a
+    /// buffer's, or a shape's T# ([`Shape::null`]).
+    pub fn words(self) -> [u32; DESCRIPTOR_BYTES / WORD_BYTES] {
+        match self {
+            NullView::Buffer => NULL_BUFFER,
+            NullView::Image(shape) => shape.null(),
+        }
+    }
+
+    /// The null view `words` are, by all of them, or `None`.
+    pub fn of(words: [u32; DESCRIPTOR_BYTES / WORD_BYTES]) -> Option<NullView> {
+        match words {
+            NULL_BUFFER => Some(NullView::Buffer),
+            _ => null_shape(words).map(NullView::Image),
+        }
+    }
+
+    /// [`NullView::words`] as they lie in the descriptor.
+    pub fn descriptor(self) -> [u8; DESCRIPTOR_BYTES] {
+        descriptor_bytes(self.words())
+    }
+}
+
+impl std::fmt::Display for NullView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            NullView::Buffer => "null view of a buffer",
+            NullView::Image(Shape::Line) => "null view of a 1D texture",
+            NullView::Image(Shape::Plane) => "null view of a 2D texture",
+            NullView::Image(Shape::Volume) => "null view of a 3D texture",
+            NullView::Image(Shape::Layers) => "null view of a 2D texture array",
+        })
+    }
+}
+
+/// The elements of a buffer resource a view of it names, as both
+/// descriptions give them.
+struct Elements {
+    format: u32,
+    first: u64,
+    count: u32,
+    stride: u32,
+    flags: u32,
+}
+
+impl Elements {
+    /// The view of them in the buffer at `address` of `bytes` bytes, or
+    /// `None` when they are not one of the three forms
+    /// ([`BufferView::unordered`]), run past the buffer, the buffer has no
+    /// address, or no record says the view exactly.
+    fn view(&self, address: u64, bytes: u64, writable: bool) -> Option<BufferView> {
+        // Each element's bytes, then the stride the record keeps.
+        let (element, stride) = match (self.format, self.stride, self.flags) {
+            (FORMAT_UNKNOWN, 1.., 0) => (self.stride, self.stride),
+            (FORMAT_R32_TYPELESS, 0, FLAG_RAW) => (WORD_BYTES as u32, 0),
+            (format, 0, 0) => {
+                let element = typed_format(format)?.1.element_bytes() as u32;
+                (element, if writable { 0 } else { element })
+            }
+            _ => return None,
+        };
+        // Checked: the first element is a u64 from the title.
+        let start = self.first.checked_mul(u64::from(element))?;
+        let end = start.checked_add(u64::from(self.count) * u64::from(element))?;
+        let made = BufferView {
+            address: address.checked_add(start)?,
+            elements: self.count,
+            stride,
+            format_code: self.format,
+            writable,
+        };
+        (address != 0 && end <= bytes && made.expressible()).then_some(made)
+    }
+}
+
+/// What a view description asks for, as the log names a refused one
+/// (docs/shader-draw-form.md §12.4 step 118): two views of one form differ
+/// in the resource and in what part of it they name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Form {
+    dimension: u32,
+    format: u32,
+    /// The default of an unordered-access view, whose description has none.
+    component_mapping: u32,
+    /// A buffer's stride and flags, which tell its kind; 0 of a texture,
+    /// whose dwords there are other fields or the call site's stack.
+    stride: u32,
+    flags: u32,
+    /// Whether the description is a shader resource view's, which alone may
+    /// be of a cube.
+    resource: bool,
+}
+
+impl Form {
+    /// The form of a `D3D12_SHADER_RESOURCE_VIEW_DESC`, alone or at the
+    /// start of a method 70 description. `None` for fewer bytes.
+    pub fn shader_resource(description: &[u8]) -> Option<Form> {
+        let form = Form::read(description, in_view::STRIDE)?;
+        let component_mapping = u32_at(description, in_view::COMPONENT_MAPPING);
+        Some(Form {
+            component_mapping,
+            resource: true,
+            ..form
+        })
+    }
+
+    /// The form of a `D3D12_UNORDERED_ACCESS_VIEW_DESC`. `None` for fewer
+    /// bytes.
+    pub fn unordered(description: &[u8]) -> Option<Form> {
+        Form::read(description, in_unordered::STRIDE)
+    }
+
+    /// Whether a view of this form is made of some resource, by
+    /// [`BufferView::shader_resource`], [`BufferView::unordered`] or the
+    /// texture views' checks: what else refuses one is in its other fields or
+    /// its resource.
+    pub fn taken(&self) -> bool {
+        let taken = match self.dimension {
+            DIMENSION_BUFFER => {
+                let one = Elements {
+                    format: self.format,
+                    first: 0,
+                    count: 1,
+                    stride: self.stride,
+                    flags: self.flags,
+                };
+                // Any address but 0, in a buffer that holds any element.
+                one.view(1, u64::MAX, false).is_some()
+            }
+            _ => self.shape().is_some() && shader_view::image_format(self.format).is_some(),
+        };
+        taken && self.component_mapping == DEFAULT_COMPONENT_MAPPING
+    }
+
+    /// The view of no resource a description of this form makes, or `None`
+    /// for one of a dimension no T# is made of (a 1D array's, a multisampled
+    /// one's), or that does not map the channels as they are, which may have
+    /// it give 1. Its format, and a buffer's stride and flags, show in no
+    /// access; nor does it that a cube's is given as the array of its faces.
+    pub fn null(&self) -> Option<NullView> {
+        let view = match self.dimension {
+            DIMENSION_BUFFER => NullView::Buffer,
+            _ => NullView::Image(self.shape()?),
+        };
+        (self.component_mapping == DEFAULT_COMPONENT_MAPPING).then_some(view)
+    }
+
+    /// The shape of the image a texture view of this form is of.
+    fn shape(&self) -> Option<Shape> {
+        match self.resource {
+            true => shader_view::shape_viewed(self.dimension),
+            false => shader_view::shape_of(self.dimension),
+        }
+    }
+
+    /// The fields both descriptions have, a buffer's stride at `stride`.
+    fn read(description: &[u8], stride: usize) -> Option<Form> {
+        const _: () = assert!(
+            in_view::FORMAT == in_unordered::FORMAT
+                && in_view::DIMENSION == in_unordered::DIMENSION
+                && in_view::FLAGS == in_unordered::FLAGS
+                && DIMENSION_BUFFER == UNORDERED_DIMENSION_BUFFER
+                && UNORDERED_DESC_BYTES == shader_view::VIEW_DESC_BYTES
+        );
+        if description.len() < UNORDERED_DESC_BYTES {
+            return None;
+        }
+        let dimension = u32_at(description, in_view::DIMENSION);
+        let of_buffer = |at| match dimension {
+            DIMENSION_BUFFER => u32_at(description, at),
+            _ => 0,
+        };
+        Some(Form {
+            dimension,
+            format: u32_at(description, in_view::FORMAT),
+            component_mapping: DEFAULT_COMPONENT_MAPPING,
+            stride: of_buffer(stride),
+            flags: of_buffer(in_view::FLAGS),
+            resource: false,
+        })
+    }
+}
+
+impl std::fmt::Display for Form {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "dimension {}, format {}", self.dimension, self.format)?;
+        match (self.dimension, self.stride, self.flags) {
+            (DIMENSION_BUFFER, 0, 0) => write!(f, ", typed")?,
+            (DIMENSION_BUFFER, 0, FLAG_RAW) => write!(f, ", raw")?,
+            (DIMENSION_BUFFER, stride, 0) => write!(f, ", structured of {stride} bytes")?,
+            (DIMENSION_BUFFER, stride, flags) => write!(f, ", stride {stride}, flags {flags:#x}")?,
+            _ => {}
+        }
+        match self.component_mapping {
+            DEFAULT_COMPONENT_MAPPING => Ok(()),
+            mapping => write!(f, ", mapping {mapping:#x}"),
+        }
+    }
+}
+
 /// The width in bytes of the plain buffer `resource` describes, or `None`
 /// when it describes anything else.
 fn buffer_width(resource: &[u8]) -> Option<u64> {
@@ -445,15 +746,16 @@ fn buffer_width(resource: &[u8]) -> Option<u64> {
 #[doc(hidden)]
 pub mod fixture {
     use super::{
-        in_resource, in_unordered, in_view, DEFAULT_COMPONENT_MAPPING, DIMENSION_BUFFER, FLAG_RAW,
-        FORMAT_R32_TYPELESS, FORMAT_UNKNOWN, LAYOUT_ROW_MAJOR, ONE_ROW_SLICE_AND_MIP,
-        RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES, UNORDERED_DIMENSION_BUFFER, VIEW_DESC_BYTES,
+        in_resource, in_unordered, in_view, shader_view, DEFAULT_COMPONENT_MAPPING,
+        DIMENSION_BUFFER, FLAG_RAW, FORMAT_R32_TYPELESS, FORMAT_UNKNOWN, LAYOUT_ROW_MAJOR,
+        ONE_ROW_SLICE_AND_MIP, RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES,
+        UNORDERED_DIMENSION_BUFFER, VIEW_DESC_BYTES,
     };
 
     /// `DXGI_FORMAT_R32_TYPELESS`, a raw view's format.
     pub const R32_TYPELESS: u32 = FORMAT_R32_TYPELESS;
     /// `D3D12_BUFFER_UAV_FLAG_RAW`.
-    pub const UNORDERED_RAW: u32 = super::UNORDERED_FLAG_RAW;
+    pub const UNORDERED_RAW: u32 = FLAG_RAW;
 
     /// A made-up format code for the raw form.
     pub const FORMAT_CODE: u32 = 9;
@@ -512,6 +814,30 @@ pub mod fixture {
         ] {
             put(&mut b, at, &value.to_le_bytes());
         }
+        b
+    }
+
+    /// A `D3D12_SHADER_RESOURCE_VIEW_DESC` of the buffer form, as
+    /// [`unordered_desc`], the channels mapped as they are.
+    pub fn shader_resource_desc(
+        format: u32,
+        first: u64,
+        elements: u32,
+        stride: u32,
+        flags: u32,
+    ) -> Vec<u8> {
+        let mut b = vec![0xcc; shader_view::VIEW_DESC_BYTES];
+        for (at, value) in [
+            (in_view::FORMAT, format),
+            (in_view::DIMENSION, DIMENSION_BUFFER),
+            (in_view::COMPONENT_MAPPING, DEFAULT_COMPONENT_MAPPING),
+            (in_view::ELEMENTS, elements),
+            (in_view::STRIDE, stride),
+            (in_view::FLAGS, flags),
+        ] {
+            put(&mut b, at, &value.to_le_bytes());
+        }
+        put(&mut b, in_view::FIRST_ELEMENT, &first.to_le_bytes());
         b
     }
 
@@ -754,6 +1080,17 @@ mod tests {
     }
 
     #[test]
+    fn a_raw_view_whose_format_code_is_a_typed_format_s_number_stays_raw() {
+        for (code, _) in TYPED_FORMATS {
+            let raw = with(view_desc(10, 0), in_view::FORMAT_CODE, code);
+            let made = BufferView::checked(&resource_desc(40), &raw).unwrap();
+            assert_eq!((made.stride, made.format_code, made.bytes()), (0, code, 40));
+            assert_eq!(BufferView::from_descriptor(&made.descriptor()), Some(made));
+            assert_reaches_raw(&made.descriptor(), ADDRESS, 40);
+        }
+    }
+
+    #[test]
     fn a_view_as_wide_as_a_u32_of_elements_does_not_overflow() {
         let view = BufferView {
             address: ADDRESS,
@@ -765,7 +1102,7 @@ mod tests {
         assert_eq!(view.bytes(), u64::from(u32::MAX) * u64::from(u32::MAX));
     }
 
-    use super::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
+    use super::fixture::{shader_resource_desc, unordered_desc, R32_TYPELESS, UNORDERED_RAW};
     use anaconda_wave::memory::{Number, FORMAT_BITS};
 
     /// `DXGI_FORMAT_R32_UINT` and `DXGI_FORMAT_R32G32B32A32_UINT`.
@@ -819,58 +1156,364 @@ mod tests {
         }
     }
 
+    /// The bytes of the first 16 of a record: what a wave reads through.
+    const V_SHARP: std::ops::Range<usize> = 0..record::TAG;
+
     #[test]
-    fn a_wave_reads_each_typed_unordered_view_in_its_format() {
+    fn a_shader_view_of_each_logged_form_is_a_read_only_record_of_the_same_elements() {
+        const FIRST: u32 = 3;
+        const ELEMENTS: u32 = 5;
+        // The 18 forms of run 334: each one's format, its stride and flags as
+        // described, and its element's bytes.
+        let structured = [4, 8, 12, 16, 24, 28, 36, 48, 56, 512];
+        let typed = [
+            (2, 16),
+            (10, 8),
+            (36, 4),
+            (42, 4),
+            (50, 2),
+            (57, 2),
+            (62, 1),
+        ];
+        let forms = structured
+            .map(|stride| (FORMAT_UNKNOWN, stride, 0, stride))
+            .into_iter()
+            .chain(typed.map(|(format, element)| (format, 0, 0, element)))
+            .chain([(R32_TYPELESS, 0, FLAG_RAW, 4)]);
+        for (format, stride, flags, element) in forms {
+            let desc = shader_resource_desc(format, FIRST.into(), ELEMENTS, stride, flags);
+            let bytes = u64::from((FIRST + ELEMENTS) * element);
+            let made = BufferView::shader_resource(ADDRESS, bytes, &desc).unwrap();
+            let want = BufferView {
+                address: ADDRESS + u64::from(FIRST * element),
+                elements: ELEMENTS,
+                stride: if flags == FLAG_RAW { 0 } else { element },
+                format_code: format,
+                writable: false,
+            };
+            assert_eq!(made, want);
+            assert_eq!(made.bytes(), u64::from(ELEMENTS * element));
+            let record = made.descriptor();
+            assert_eq!(&record[16..20], b"AVBV");
+            assert_eq!(BufferView::from_descriptor(&record), Some(made));
+            // A wave reaches what it reaches through a writable view of them.
+            let desc = unordered_desc(format, FIRST.into(), ELEMENTS, stride, flags);
+            let writable = BufferView::unordered(ADDRESS, bytes, &desc).unwrap();
+            assert_eq!(record[V_SHARP], writable.descriptor()[V_SHARP]);
+        }
+    }
+
+    #[test]
+    fn every_other_shader_view_of_a_buffer_is_refused() {
+        let good = || shader_resource_desc(R32_UINT, 2, 4, 0, 0);
+        let made = |desc: &[u8]| BufferView::shader_resource(ADDRESS, 24, desc);
+        assert!(made(&good()).is_some());
+        for (at, value) in [
+            // R10G10B10A2_UNORM, R11G11B10_FLOAT, R8G8B8A8_UNORM_SRGB,
+            // B8G8R8A8_UNORM, a typeless format, and raw with no flag.
+            (in_view::FORMAT, 24),
+            (in_view::FORMAT, 26),
+            (in_view::FORMAT, 29),
+            (in_view::FORMAT, 87),
+            (in_view::FORMAT, 60),
+            (in_view::FORMAT, R32_TYPELESS),
+            // No format and no stride.
+            (in_view::FORMAT, FORMAT_UNKNOWN),
+            // A 2D texture's.
+            (in_view::DIMENSION, 4),
+            // Green first.
+            (in_view::COMPONENT_MAPPING, 0x1689),
+            // One element past the buffer, its high half too, and none.
+            (in_view::FIRST_ELEMENT, 3),
+            (in_view::FIRST_ELEMENT + 4, 1),
+            // A first element whose bytes wrap to those of element 2.
+            (in_view::FIRST_ELEMENT + 4, 1 << 30),
+            (in_view::ELEMENTS, 5),
+            (in_view::ELEMENTS, 0),
+            // A stride and a flag a typed view has not.
+            (in_view::STRIDE, 4),
+            (in_view::FLAGS, FLAG_RAW),
+            (in_view::FLAGS, 2),
+        ] {
+            assert_eq!(made(&with(good(), at, value)), None, "+{at:#x}={value}");
+        }
+        for (format, stride, flags) in [
+            // A structured or raw view with a flag more, and a raw one with
+            // a stride.
+            (FORMAT_UNKNOWN, 4, FLAG_RAW),
+            (R32_TYPELESS, 0, FLAG_RAW | 2),
+            (R32_TYPELESS, 4, FLAG_RAW),
+        ] {
+            let desc = shader_resource_desc(format, 0, 4, stride, flags);
+            assert_eq!(made(&desc), None, "{format} {stride} {flags}");
+        }
+        // Another length: a method 70 description, and a short one.
+        assert_eq!(made(&[good(), vec![0; 0x18]].concat()), None);
+        assert_eq!(made(&good()[..0x24]), None);
+        // A resource with no address, and one of no bytes (a texture's).
+        assert_eq!(BufferView::shader_resource(0, 24, &good()), None);
+        assert_eq!(BufferView::shader_resource(ADDRESS, 0, &good()), None);
+    }
+
+    #[test]
+    fn a_wave_reads_each_typed_view_in_its_format() {
+        use Number::{Float, Sint, Snorm, Uint, Unorm};
         // Each DXGI format the views take: its channels, their bytes and
         // how a wave reads each.
         let formats = [
-            (2, 4, 4, Number::Float),
-            (3, 4, 4, Number::Uint),
-            (4, 4, 4, Number::Sint),
-            (10, 4, 2, Number::Float),
-            (12, 4, 2, Number::Uint),
-            (14, 4, 2, Number::Sint),
-            (28, 4, 1, Number::Unorm),
-            (30, 4, 1, Number::Uint),
-            (32, 4, 1, Number::Sint),
-            (41, 1, 4, Number::Float),
-            (42, 1, 4, Number::Uint),
-            (43, 1, 4, Number::Sint),
+            (2, 4, 4, Float),
+            (3, 4, 4, Uint),
+            (4, 4, 4, Sint),
+            (6, 3, 4, Float),
+            (7, 3, 4, Uint),
+            (8, 3, 4, Sint),
+            (10, 4, 2, Float),
+            (11, 4, 2, Unorm),
+            (12, 4, 2, Uint),
+            (13, 4, 2, Snorm),
+            (14, 4, 2, Sint),
+            (16, 2, 4, Float),
+            (17, 2, 4, Uint),
+            (18, 2, 4, Sint),
+            (28, 4, 1, Unorm),
+            (30, 4, 1, Uint),
+            (31, 4, 1, Snorm),
+            (32, 4, 1, Sint),
+            (34, 2, 2, Float),
+            (35, 2, 2, Unorm),
+            (36, 2, 2, Uint),
+            (37, 2, 2, Snorm),
+            (38, 2, 2, Sint),
+            (41, 1, 4, Float),
+            (42, 1, 4, Uint),
+            (43, 1, 4, Sint),
+            (49, 2, 1, Unorm),
+            (50, 2, 1, Uint),
+            (51, 2, 1, Snorm),
+            (52, 2, 1, Sint),
+            (54, 1, 2, Float),
+            (56, 1, 2, Unorm),
+            (57, 1, 2, Uint),
+            (58, 1, 2, Snorm),
+            (59, 1, 2, Sint),
+            (61, 1, 1, Unorm),
+            (62, 1, 1, Uint),
+            (63, 1, 1, Snorm),
+            (64, 1, 1, Sint),
         ];
-        assert_eq!(formats.len(), TYPED_FORMATS.len());
+        assert!(TYPED_FORMATS.iter().map(|f| f.0).eq(formats.map(|f| f.0)));
         for (format, channels, bytes, number) in formats {
             let element = u32::from(channels) * u32::from(bytes);
             let elements = VIEW_BYTES as u32 / element;
             let desc = unordered_desc(format, 0, elements, 0, 0);
-            let made = BufferView::unordered(ADDRESS, VIEW_BYTES, &desc).unwrap();
-            let record = made.descriptor();
-            let words = words(&record);
-            // A typed access takes its format from word 3.
-            let typed = Typed::of(words[3] >> FORMAT_SHIFT & FORMAT_BITS).unwrap();
-            assert_eq!(
-                (typed.channels, typed.bytes, typed.number),
-                (channels, bytes, number),
-                "format {format}"
-            );
-            // A typed store's channels in order; a load of all four reads
-            // the missing ones as Direct3D does.
-            let selects: Vec<u32> = anaconda_wave::memory::selects(words[3], 4).collect();
-            let present = SELECT_X..SELECT_X + u32::from(channels);
-            assert!(selects.iter().copied().take(channels.into()).eq(present));
-            assert_eq!(typed.check_selects(words[3], 4), Ok(()), "format {format}");
-            if channels == 1 {
-                assert_eq!(selects[1..], [SELECT_ZERO, SELECT_ZERO, SELECT_ONE]);
+            let written = BufferView::unordered(ADDRESS, VIEW_BYTES, &desc).unwrap();
+            let desc = shader_resource_desc(format, 0, elements, 0, 0);
+            let read = BufferView::shader_resource(ADDRESS, VIEW_BYTES, &desc).unwrap();
+            assert!(written.writable && !read.writable);
+            for made in [written, read] {
+                let record = made.descriptor();
+                let words = words(&record);
+                // A typed access takes its format from word 3.
+                let typed = Typed::of(words[3] >> FORMAT_SHIFT & FORMAT_BITS).unwrap();
+                assert_eq!(
+                    (typed.channels, typed.bytes, typed.number),
+                    (channels, bytes, number),
+                    "format {format}"
+                );
+                // The element's channels in order; a load of all four reads
+                // the missing ones as Direct3D does.
+                let selects: Vec<u32> = anaconda_wave::memory::selects(words[3], 4).collect();
+                let (present, missing) = selects.split_at(channels.into());
+                let in_order = SELECT_X..SELECT_X + u32::from(channels);
+                assert!(present.iter().copied().eq(in_order), "format {format}");
+                let defaults = [SELECT_ZERO, SELECT_ZERO, SELECT_ZERO, SELECT_ONE];
+                assert_eq!(missing, &defaults[channels.into()..], "format {format}");
+                assert_eq!(typed.check_selects(words[3], 4), Ok(()), "format {format}");
+                // An indexed typed element n at `base + n * element`, the
+                // index range-checked against the elements.
+                let buffer = anaconda_wave::memory::indexed(words).unwrap();
+                let element_bytes = typed.element_bytes();
+                for n in [0, 1, elements - 1] {
+                    let at = ADDRESS + u64::from(n) * element_bytes;
+                    assert_eq!(buffer.element(n, 0, element_bytes), Ok(Some(at)));
+                }
+                assert_eq!(buffer.element(elements, 0, element_bytes), Ok(None));
+                assert_eq!(BufferView::from_descriptor(&record), Some(made));
             }
-            // An indexed typed element n at `base + n * element`, the index
-            // range-checked against the elements.
-            let buffer = anaconda_wave::memory::indexed(words).unwrap();
-            let element_bytes = typed.element_bytes();
-            for n in [0, 1, elements - 1] {
-                let at = ADDRESS + u64::from(n) * element_bytes;
-                assert_eq!(buffer.element(n, 0, element_bytes), Ok(Some(at)));
+        }
+    }
+
+    #[test]
+    fn a_format_a_texture_view_takes_too_has_the_same_number() {
+        let both = TYPED_FORMATS
+            .iter()
+            .filter_map(|&(format, buffer)| Some((buffer, shader_view::image_format(format)?)));
+        let both: Vec<_> = both.collect();
+        assert_eq!(both.len(), 14);
+        assert!(both.iter().all(|(buffer, image)| buffer == image));
+    }
+
+    #[test]
+    fn a_form_names_the_dimension_the_format_and_a_buffer_s_kind() {
+        let read = |desc: &[u8]| Form::shader_resource(desc).unwrap().to_string();
+        let desc = |format, stride, flags| shader_resource_desc(format, 7, 9, stride, flags);
+        assert_eq!(read(&desc(24, 0, 0)), "dimension 1, format 24, typed");
+        assert_eq!(read(&desc(39, 0, 1)), "dimension 1, format 39, raw");
+        assert_eq!(
+            read(&desc(0, 16, 0)),
+            "dimension 1, format 0, structured of 16 bytes"
+        );
+        assert_eq!(
+            read(&desc(0, 16, 2)),
+            "dimension 1, format 0, stride 16, flags 0x2"
+        );
+        let green_first = with(desc(42, 0, 0), in_view::COMPONENT_MAPPING, 0x1689);
+        assert_eq!(
+            read(&green_first),
+            "dimension 1, format 42, typed, mapping 0x1689"
+        );
+        // A cube's: no stride or flags, whatever its dwords there.
+        let cube = |stride, flags| with(desc(98, stride, flags), in_view::DIMENSION, 9);
+        assert_eq!(read(&cube(16, 2)), "dimension 9, format 98");
+        assert_eq!(
+            Form::shader_resource(&cube(16, 2)),
+            Form::shader_resource(&cube(0, 0))
+        );
+        // The elements are no part of it.
+        let other = shader_resource_desc(24, 0, 1, 0, 0);
+        assert_eq!(
+            Form::shader_resource(&other),
+            Form::shader_resource(&desc(24, 0, 0))
+        );
+        // An unordered view has no mapping, and its stride elsewhere.
+        let written = Form::unordered(&unordered_desc(0, 7, 9, 16, 0)).unwrap();
+        assert_eq!(
+            written.to_string(),
+            "dimension 1, format 0, structured of 16 bytes"
+        );
+        assert_eq!(Form::unordered(&[0; 0x27]), None);
+        assert_eq!(Form::shader_resource(&[0; 0x27]), None);
+    }
+
+    /// What this proves: a description of no resource makes a null view of its
+    /// dimension, whatever its format, but none of a dimension no T# is made
+    /// of, or with its channels mapped otherwise; and its dwords are the ones
+    /// written out here, which no host record has and each tells apart.
+    #[test]
+    fn a_null_view_is_of_a_forms_dimension_and_no_record() {
+        // `RAW_DWORDS` with its last three selects 0.
+        let buffer = [0, 0, 0, 0x1101_4004, 0, 0, 0, 0];
+        assert_eq!(NullView::Buffer.words(), buffer);
+        let of = |dimension, format| {
+            let desc = with(vec![0; 0x28], in_unordered::DIMENSION, dimension);
+            let desc = with(desc, in_unordered::FORMAT, format);
+            let unordered = Form::unordered(&desc).unwrap().null();
+            let desc = with(desc, in_view::COMPONENT_MAPPING, DEFAULT_COMPONENT_MAPPING);
+            let read = Form::shader_resource(&desc).unwrap().null();
+            // No unordered view is of a cube or of a cube array.
+            let cube = matches!(dimension, 9 | 10);
+            assert_eq!(unordered, read.filter(|_| !cube), "{dimension}");
+            let desc = with(desc, in_view::COMPONENT_MAPPING, 0x1689);
+            assert_eq!(Form::shader_resource(&desc).unwrap().null(), None);
+            read
+        };
+        // R32_UINT, as run 334's ten; a format no view of a resource has.
+        for format in [R32_UINT, 24] {
+            for (dimension, null) in [
+                (1, NullView::Buffer),
+                (2, NullView::Image(Shape::Line)),
+                (4, NullView::Image(Shape::Plane)),
+                (5, NullView::Image(Shape::Layers)),
+                (8, NullView::Image(Shape::Volume)),
+                // A cube and a cube array.
+                (9, NullView::Image(Shape::Layers)),
+                (10, NullView::Image(Shape::Layers)),
+            ] {
+                assert_eq!(of(dimension, format), Some(null));
+                assert_eq!(NullView::of(null.words()), Some(null));
+                let bytes = null.descriptor();
+                assert_eq!(BufferView::from_descriptor(&bytes), None);
+                assert_eq!(u32_at(&bytes, 12), null.words()[3]);
             }
-            assert_eq!(buffer.element(elements, 0, element_bytes), Ok(None));
-            assert_eq!(BufferView::from_descriptor(&record), Some(made));
+            // None, a 1D array, a multisampled texture, its array, and none
+            // Direct3D has.
+            for dimension in [0, 3, 6, 7, 12] {
+                assert_eq!(of(dimension, format), None, "{dimension}");
+            }
+        }
+        assert_eq!(NullView::of([0; 8]), None);
+        let made = BufferView::bounded(ADDRESS, 8).unwrap().descriptor();
+        let made = std::array::from_fn(|i| u32_at(&made, i * WORD_BYTES));
+        assert_eq!(NullView::of(made), None);
+    }
+
+    /// What this proves: each way a wave reaches through a null buffer's
+    /// descriptor is out of range at its first byte, and gives 0 there and in
+    /// every channel of a typed load.
+    #[test]
+    fn a_wave_reaches_nothing_through_a_null_buffer() {
+        use anaconda_wave::memory::{descriptor, lane_buffer, scalar_descriptor, typed_descriptor};
+        let record = words(&NullView::Buffer.descriptor());
+        let scalar = scalar_descriptor(record).unwrap();
+        assert_eq!(scalar.scalar_dword_at(0), Ok(None));
+        for raw in [descriptor, typed_descriptor] {
+            for indexed in [false, true] {
+                let buffer = lane_buffer(record, indexed, raw).unwrap();
+                for (index, offset) in [(0, 0), (1, 0), (0, 4), (u32::MAX, 0)] {
+                    assert_eq!(buffer.dword(index, offset), Ok(None));
+                    assert_eq!(buffer.element(index, offset, 4), Ok(None));
+                }
+                assert!((0..4).all(|i| buffer.out_of_range_dword(i) == Ok(0)));
+            }
+        }
+        let typed = Typed::of(record[3] >> FORMAT_SHIFT & FORMAT_BITS).unwrap();
+        assert_eq!(typed.check_selects(record[3], 4), Ok(()));
+        let mut selects = anaconda_wave::memory::selects(record[3], 4);
+        assert!(selects.all(|select| typed.selected(select, &[0; 4]) == 0));
+    }
+
+    #[test]
+    fn a_form_is_taken_when_some_view_of_it_is() {
+        let buffer = |format, stride, flags| {
+            // Elements past every buffer are no part of the form.
+            let desc = shader_resource_desc(format, u64::MAX, 0, stride, flags);
+            Form::shader_resource(&desc).unwrap().taken()
+        };
+        assert!(buffer(R32_UINT, 0, 0) && buffer(FORMAT_UNKNOWN, STRIDE_BITS, 0));
+        assert!(buffer(R32_TYPELESS, 0, FLAG_RAW));
+        // R10G10B10A2_UNORM, no format, a typeless one, raw of no flag, a
+        // flag more, and a stride past the descriptor's field.
+        assert!(!buffer(24, 0, 0) && !buffer(FORMAT_UNKNOWN, 0, 0));
+        assert!(!buffer(60, 0, 0) && !buffer(R32_TYPELESS, 0, 0));
+        assert!(!buffer(FORMAT_UNKNOWN, 16, 2));
+        assert!(!buffer(FORMAT_UNKNOWN, STRIDE_BITS + 1, 0));
+        // A texture's: each dimension and format that is served, and a
+        // multisampled one, a 1D array, R10G10B10A2_UNORM and a typeless
+        // format.
+        let texture = |dimension, format| {
+            let desc = with(vec![0; 0x28], in_unordered::DIMENSION, dimension);
+            let desc = with(desc, in_unordered::FORMAT, format);
+            Form::unordered(&desc).unwrap().taken()
+        };
+        assert!([2, 4, 5, 8].iter().all(|&dimension| texture(dimension, 98)));
+        // A cube and a cube array, which a shader resource view alone is of.
+        for dimension in [9, 10] {
+            let desc = with(vec![0; 0x28], in_view::DIMENSION, dimension);
+            let desc = with(desc, in_view::FORMAT, 98);
+            let desc = with(desc, in_view::COMPONENT_MAPPING, DEFAULT_COMPONENT_MAPPING);
+            assert!(Form::shader_resource(&desc).unwrap().taken());
+            assert!(!texture(dimension, 98), "{dimension}");
+        }
+        assert!(!texture(3, 98) && !texture(6, 98) && !texture(4, 24) && !texture(4, 97));
+        // Green first, of a buffer and of a texture.
+        for dimension in [DIMENSION_BUFFER, 4] {
+            let desc = with(vec![0; 0x28], in_view::DIMENSION, dimension);
+            let desc = with(desc, in_view::FORMAT, R32_UINT);
+            let mapped = |mapping| {
+                let desc = with(desc.clone(), in_view::COMPONENT_MAPPING, mapping);
+                Form::shader_resource(&desc).unwrap().taken()
+            };
+            assert!(mapped(DEFAULT_COMPONENT_MAPPING) && !mapped(0x1689));
         }
     }
 
@@ -904,6 +1547,8 @@ mod tests {
             (in_unordered::DIMENSION, 4),
             (in_unordered::COUNTER_OFFSET, 16),
             (in_unordered::FLAGS, UNORDERED_RAW),
+            // A first element whose bytes wrap to 0.
+            (in_unordered::FIRST_ELEMENT + 4, 1 << 27),
             // Elements past the resource, and none.
             (in_unordered::ELEMENTS, 5),
             (in_unordered::ELEMENTS, 0),
@@ -936,5 +1581,7 @@ mod tests {
         assert_eq!(BufferView::unordered(0, 128, &good()), None);
         assert_eq!(BufferView::unordered(1 << 48, 128, &good()), None);
         assert_eq!(BufferView::unordered(ADDRESS, 0, &good()), None);
+        let second = unordered_desc(FORMAT_UNKNOWN, 1, 1, 32, 0);
+        assert_eq!(BufferView::unordered(0, 128, &second), None);
     }
 }

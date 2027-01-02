@@ -296,7 +296,7 @@ pub enum PoolKept {
     /// A GPU-visible view of pages of no section the GPU was told
     /// (`Hatch::PoolChunkNoSection`). Once a view.
     NoSection,
-    /// A dispatch or a value write names the chunk
+    /// A dispatch, a draw whose vertices store or a value write names the chunk
     /// (`Hatch::TwinGpuWritten`). Once a chunk.
     GpuWritten,
     /// Its twin is past the card's budget or `ANACONDA_VRAM_MIB`, or a

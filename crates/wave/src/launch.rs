@@ -23,11 +23,12 @@
 //! A wave launched with whole quads ([`Wave64::quad`], §11.7) holds its
 //! helper lanes as lanes of its own, so none of that is unknown in it, and
 //! a move between lanes that keeps each quad to itself
-//! ([`stays_in_quad`]) runs.
+//! ([`stays_in_quad`]) runs. An image write still stops while a helper is
+//! active ([`HELPER_STORE`]).
 
-use crate::access::{LaneSource, Register, Source};
+use crate::access::{Register, Source};
 use crate::lanes::{dpp16_source, swizzle_source, DPP8_LANES};
-use crate::scalar::{destination, ADD_CONSTANT, EXEC_OPS, MULTIPLY_CONSTANT};
+use crate::scalar::{destination, exec_op, ADD_CONSTANT, COMPARE_CONSTANT, MULTIPLY_CONSTANT};
 use crate::vector::{dpp16_ctrl, lanewise, split, Lanewise, MASK_SOURCE};
 use crate::{base_name, Error, Refusal, Wave64, HALF_LANES, LANES, QUAD_LANES, VGPRS};
 use anaconda_rdna::{Encoding, Instruction, Modifiers, Swizzle, Value};
@@ -64,7 +65,10 @@ pub const HELPER_FIRST: Refusal = Refusal::Unestablished(
 );
 
 /// What it gives a lane memory write or atomic while a helper lane is
-/// active: the helper's side effect would be missing.
+/// active: the helper's side effect would be missing. In a wave launched
+/// with whole quads it is an image write's alone, while a lane is active
+/// that was not at the launch: the wave holds that lane, but the draw has no
+/// pixel for it, and no host writes for one.
 pub const HELPER_STORE: Refusal =
     Refusal::Unestablished("a memory write by lanes while a lane the wave does not hold is active");
 
@@ -94,11 +98,24 @@ const MEMORY_WRITES: [&str; 2] = ["_store", "_atomic"];
 
 /// The scalar operations, less their `_b32` or `_b64`, that give each bit
 /// of a lane mask from the same lane's bits (`s_wqm` from its quad's, and
-/// the lanes it adds are refused when they run): what a program moves and
-/// combines masks with.
-const MASK_TO_MASK: [&str; 11] = [
-    "s_mov", "s_not", "s_and", "s_or", "s_xor", "s_andn2", "s_orn2", "s_nand", "s_nor", "s_xnor",
+/// the lanes it adds are refused when they run; `s_cselect` from one of two
+/// masks, all lanes from the same one): what a program moves and combines
+/// masks with. SCC, by which `s_cselect` picks, is one value a wave: where
+/// it comes from a mask only the packing check sees it
+/// (docs/shader-draw-form.md §1 rule 4).
+const MASK_TO_MASK: [&str; 12] = [
+    "s_mov",
+    "s_not",
+    "s_and",
+    "s_or",
+    "s_xor",
+    "s_andn2",
+    "s_orn2",
+    "s_nand",
+    "s_nor",
+    "s_xnor",
     "s_wqm",
+    "s_cselect",
 ];
 
 /// The instructions that move a value between lanes whatever their
@@ -183,21 +200,22 @@ pub fn stays_in_quad(inst: &Instruction) -> bool {
 /// as a scalar source of anything but a mask-to-mask operation, or as the
 /// value a vector instruction gives every lane. A carry-in or select mask
 /// is read by lane, and is not one; a third value ([`Lanewise::third`])
-/// is a value like the first two. `s_mulk_i32` and `s_addk_i32` read
-/// their destination.
+/// is a value like the first two. `s_mulk_i32`, `s_addk_i32` and the
+/// compares with a constant read their destination.
 pub fn reads_mask_as_number(inst: &Instruction) -> bool {
     use Register::{ExecHi, ExecLo, VccHi, VccLo};
     let is_mask = |source| matches!(source, Source::Register(ExecLo | ExecHi | VccLo | VccHi));
     // Whether a mask is zero is a number whatever reads it.
-    let is_test = |source| matches!(source, Source::Vccz | Source::Execz);
+    let is_test = |source| matches!(source, Source::Vccz(_) | Source::Execz);
     let (_, sources) = split(inst);
     match inst.encoding {
         Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
             let name = base_name(inst.info.name);
             let sized = name.strip_suffix("_b32").or(name.strip_suffix("_b64"));
-            let mask_to_mask = sized.is_some_and(|op| MASK_TO_MASK.contains(&op))
-                || EXEC_OPS.iter().any(|(op, _, _)| *op == name);
-            let by_constant = [MULTIPLY_CONSTANT, ADD_CONSTANT].contains(&name);
+            let mask_to_mask =
+                sized.is_some_and(|op| MASK_TO_MASK.contains(&op)) || exec_op(inst).is_some();
+            let by_constant = [MULTIPLY_CONSTANT, ADD_CONSTANT].contains(&name)
+                || name.starts_with(COMPARE_CONSTANT);
             let constant_onto = destination(inst).ok().filter(|_| by_constant);
             let read = sources.iter().chain(constant_onto);
             let read = read.filter_map(|op| Source::of(inst, op).ok());
@@ -213,9 +231,9 @@ pub fn reads_mask_as_number(inst: &Instruction) -> bool {
                 _ => MASK_SOURCE,
             };
             let given = sources.iter().take(values);
-            given.into_iter().any(|op| {
-                matches!(LaneSource::of(inst, op), Ok(LaneSource::Scalar(s)) if is_mask(s) || is_test(s))
-            })
+            given
+                .into_iter()
+                .any(|op| matches!(Source::of(inst, op), Ok((s, _)) if is_mask(s) || is_test(s)))
         }
         _ => false,
     }
@@ -357,22 +375,25 @@ impl Wave64 {
     /// The `count` lanes of this wave from `first` on as a wave of their
     /// own, as launched: they are its lanes 0 on and the only ones
     /// launched, each active if it was here, with its bit of VCC, its
-    /// barycentric derivatives and where its VGPR values come from. The
-    /// other scalar registers, the memory and whether it may be written are
-    /// the wave's (a lane mask held in SGPRs is not moved), so a compute
-    /// wave's lane writes alone as it did. Exports and the lane order count
-    /// are not carried over.
+    /// barycentric derivatives and where its VGPR values come from, in a wave
+    /// of the same size. The other scalar registers, the half-float rounding,
+    /// the memory and whether it may be written are the wave's (a lane mask
+    /// held in SGPRs is not moved), so a compute wave's lane writes alone as
+    /// it did. Exports and the lane order count are not carried over.
     ///
     /// Panics on a lane past 63.
     fn part(&self, first: usize, count: usize) -> Wave64 {
         let mut wave = Wave64::new();
+        wave.wave = self.wave;
         wave.sgprs = self.sgprs;
         (wave.m0, wave.scc) = (self.m0, self.scc);
+        wave.half_toward_zero = self.half_toward_zero;
+        wave.vgpr_count = self.vgpr_count;
         wave.launched = count;
         wave.vcc = self.vcc >> first & wave.launched_mask();
         wave.prim_mask = self.prim_mask;
         wave.memory = self.memory.clone();
-        wave.writable = self.writable;
+        (wave.writable, wave.stores) = (self.writable, self.stores);
         wave.exec = self.exec >> first & wave.launched_mask();
         wave.pixel_quads = self.pixel_quads;
         wave.images = self.images.clone();
@@ -406,7 +427,7 @@ impl Wave64 {
     /// what a helper lane active would change ([`refusal_with_helpers`]).
     /// Nothing is refused in a wave launched whole.
     pub(crate) fn launch_refusal(&self, inst: &Instruction) -> Option<Refusal> {
-        if self.launched == LANES {
+        if self.launched == self.wave.lanes() {
             return None;
         }
         refusal_unlaunched(inst, self.launched)
@@ -435,11 +456,14 @@ impl Wave64 {
 /// The first active lane of `wave` whose exports differ between the wave
 /// run whole and its `group` lanes run as a wave of their own, the lane
 /// [`alone`](Wave64::alone) for 1 and its [`quad`](Wave64::quad) for 4, each
-/// for at most `step_limit` instructions; `None` when every lane hands on
-/// the same either way, which is what a draw relies on. A lane whose group
-/// stops alone differs. The exports are compared as recorded, so a program
-/// whose lanes take another path alone to hand on the same (a killed
-/// pixel's early end) differs too.
+/// for at most `step_limit` instructions; the first active lane of all where
+/// only the images or the memory the groups leave, run one after the other,
+/// differ; `None`
+/// when every lane hands on the same either way, which is what a draw relies
+/// on. A lane whose group stops, alone or after the groups before it, differs. The exports are compared as
+/// recorded, so a program whose lanes take another path alone to hand on the
+/// same (a killed pixel's early end) differs too, and so may one whose lanes
+/// reach one texel or dword by several instructions, for the order alone.
 ///
 /// Gives the error when the whole wave stops: then there is nothing to
 /// compare.
@@ -467,7 +491,24 @@ pub fn packing_difference(
                 || (0..apart.values.len()).any(|i| apart.values[i][at] != together.values[i][*lane])
         })
     };
-    Ok((0..LANES)
-        .filter(|lane| wave.exec >> lane & 1 == 1)
-        .find(differs))
+    let mut lanes = (0..LANES).filter(|lane| wave.exec >> lane & 1 == 1);
+    if let Some(lane) = lanes.clone().find(differs) {
+        return Ok(Some(lane));
+    }
+    let mut left = (wave.images.clone(), wave.memory.clone());
+    for first in (0..LANES).step_by(group) {
+        let mut part = wave.part(first, group);
+        if part.exec != 0 {
+            (part.images, part.memory) = left;
+            let active = first + part.exec.trailing_zeros() as usize;
+            // One that ran above may stop on what the ones before it wrote.
+            if part.run(program, step_limit).is_err() {
+                return Ok(Some(active));
+            }
+            left = (part.images, part.memory);
+        }
+    }
+    Ok(lanes
+        .next()
+        .filter(|_| left != (whole.images, whole.memory)))
 }

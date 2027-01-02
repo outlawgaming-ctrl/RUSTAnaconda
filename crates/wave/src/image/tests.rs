@@ -5,6 +5,8 @@
 
 use super::*;
 use crate::tests::{decoded, program, refusal, Line, ENDPGM, STEP_LIMIT, UNTOUCHED};
+use crate::HALF_LANES;
+use anaconda_rdna::Wave;
 
 const SAMPLE: Line = (
     "image_sample v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -13,6 +15,17 @@ const SAMPLE: Line = (
 const SAMPLE_XZ: Line = (
     "image_sample v[4:5], v[0:1], s[8:15], s[16:19] dmask:0x5 dim:SQ_RSRC_IMG_2D",
     &[0xf0800508, 0x00820400],
+);
+
+/// The level in v2.
+const SAMPLE_L: Line = (
+    "image_sample_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf0900f08, 0x00820400],
+);
+/// The bias in v2 as well, where a wave's own coordinates stay in v0 and v1.
+const SAMPLE_B: Line = (
+    "image_sample_b v[4:7], [v2, v0, v1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+    &[0xf0940f0a, 0x00820402, 0x00000100],
 );
 
 /// The SGPRs the lines name: T# at s8, S# at s16.
@@ -67,6 +80,7 @@ fn image(t: [u32; 8], width: u32, height: u32) -> Image {
         t,
         width,
         height,
+        depth: 1,
         texels,
     }
 }
@@ -138,13 +152,14 @@ fn refused(mut wave: Wave64, line: Line, want: Refusal, case: &str) {
 fn texture_fields_decode_at_mesas_bit_positions() {
     // Width less one 0x1006: low 2 bits (2) at word 1 bits 31:30, the rest
     // (0x401) at word 2 bits 11:0. Height less one 0x2abc at word 2 bits
-    // 27:14.
+    // 27:14. Depth less one 0x1234 at word 4 bits 12:0, the base layer at
+    // bits 28:16.
     let words = [
         0x89ab_cdef,
         0xa5 | 77 << 20 | 2 << 30,
         0x401 | 0x2abc << 14,
         1 | 4 << 3 | 7 << 6 | 6 << 9 | 3 << 12 | 9 << 16 | 0x15 << 20 | 13 << 28,
-        0,
+        0x1234 | 0x1567 << 16,
         0,
         0,
         0,
@@ -156,6 +171,8 @@ fn texture_fields_decode_at_mesas_bit_positions() {
             format: 77,
             width: 0x1007,
             height: 0x2abd,
+            depth: 0x1235,
+            base_layer: 0x1567,
             dst_sel: [1, 4, 7, 6],
             base_level: 3,
             last_level: 9,
@@ -170,7 +187,7 @@ fn texture_fields_decode_at_mesas_bit_positions() {
             !(0xff | 0x1ff << 20 | 3 << 30),
             0xf000_3000,
             7 << 25,
-            0,
+            0xe000_e000,
             0,
             0,
             0
@@ -180,6 +197,8 @@ fn texture_fields_decode_at_mesas_bit_positions() {
             format: 0,
             width: 1,
             height: 1,
+            depth: 1,
+            base_layer: 0,
             dst_sel: [0; 4],
             base_level: 0,
             last_level: 0,
@@ -188,15 +207,16 @@ fn texture_fields_decode_at_mesas_bit_positions() {
         }
     );
     assert_eq!(Texture::of(plain_t()).base, BASE);
-    assert_eq!(Texture::of(plain_t()).level_size(), (WIDTH, HEIGHT));
+    assert_eq!(Texture::of(plain_t()).level_size(), [WIDTH, HEIGHT, 1]);
     let level_2 = Texture::of(t_words(16, 2, [4, 5, 6, 7], (2, 2), 9));
-    assert_eq!(level_2.level_size(), (4, 1));
+    assert_eq!(level_2.level_size(), [4, 1, 1]);
 }
 
 #[test]
 fn sampler_fields_decode_at_mesas_bit_positions() {
     let words = [
         3 | 5 << 3
+            | 7 << 6
             | 4 << 9
             | 6 << 12
             | 1 << 15
@@ -207,15 +227,16 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
             | 1 << 27
             | 2 << 29,
         0x123 | 0xabc << 12,
-        0x0102 | 0x15 << 14 | 1 << 20 | 2 << 22 | 3 << 26 | 1 << 29,
+        0x0102 | 0x15 << 14 | 1 << 20 | 2 << 22 | 1 << 24 | 3 << 26 | 1 << 29,
         2 << 30,
     ];
     assert_eq!(
         Sampler::of(words),
         Sampler {
-            clamp: [3, 5],
+            clamp: [3, 5, 7],
             mag_filter: 1,
             min_filter: 2,
+            z_filter: 1,
             mip_filter: 3,
             max_aniso_ratio: 4,
             aniso_override: true,
@@ -250,9 +271,9 @@ fn sampler_fields_decode_at_mesas_bit_positions() {
     assert_eq!((most.lod_bias, most.lod_bias_sec), (0, 0x3f));
     // The bits between the fields read as none of them.
     let between = [
-        !(0x3f | 7 << 9 | 7 << 12 | 1 << 15 | 7 << 16 | 3 << 19 | 0x3f << 21 | 1 << 27 | 3 << 29),
+        !(0x1ff | 7 << 9 | 7 << 12 | 1 << 15 | 7 << 16 | 3 << 19 | 0x3f << 21 | 1 << 27 | 3 << 29),
         !0xff_ffff,
-        !(0x3fff | 0x3f << 14 | 0xf << 20 | 3 << 26 | 1 << 29),
+        !(0x3fff | 0x3f << 14 | 0xff << 20 | 1 << 29),
         !(3 << 30),
     ];
     assert_eq!(Sampler::of(between), Sampler::of([0; 4]));
@@ -466,7 +487,7 @@ fn point_wraps() {
 fn an_s_sharp_with_any_bit_not_run_is_refused() {
     for bit in (0..u32::BITS).filter(|bit| CLAMP.iter().all(|f| f.1.mask() >> bit & 1 == 0)) {
         let refused = Sampler::of([1 << bit, 0, 0, 0])
-            .check(ImageOp::SampleZero)
+            .check(ImageOp::SampleZero, Shape::Plane)
             .is_err();
         assert_eq!(refused, SAMPLER_NOT_RUN >> bit & 1 == 1, "bit {bit}");
     }
@@ -581,20 +602,45 @@ fn a_nan_coordinate_of_an_active_lane_is_refused() {
 
 #[test]
 fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 27] = [
+    let forms: [Line; 50] = [
         // Two addresses, as a 2D sample has.
         (
             "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
             &[0xf0800120, 0x00820400],
         ),
-        // One data VGPR, as dmask 0x1 asks without d16.
         (
-            "image_sample v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D d16",
-            &[0xf0800108, 0x80820400],
+            "image_sample_lz v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
+            &[0xf09c0118, 0x00820400],
+        ),
+        // A compare: another shape, another channel than the one it gives,
+        // a footprint, a status dword.
+        (
+            "image_sample_c_lz v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D",
+            &[0xf0bc0100, 0x00820400],
         ),
         (
-            "image_sample v4, v0, s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D",
-            &[0xf0800100, 0x00820400],
+            "image_sample_c_lz v4, v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
+            &[0xf0bc0110, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v4, v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_CUBE",
+            &[0xf0bc0118, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v4, v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D",
+            &[0xf0bc0208, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v[4:5], v[0:2], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            &[0xf0bc0308, 0x00820400],
+        ),
+        (
+            "image_sample_c v4, v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            &[0xf0a00108, 0x00820400],
+        ),
+        (
+            "image_sample_c_lz v[4:5], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D tfe",
+            &[0xf0bd0108, 0x00820400],
         ),
         (
             "image_sample v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
@@ -625,16 +671,13 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0820f08, 0x00820400],
         ),
         (
-            "image_sample v[4:7], v0, s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
-            &[0xf0800f08, 0x40820400],
+            "image_sample_d v[4:7], v[0:5], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
+            &[0xf0880f08, 0x00820400],
         ),
+        // Three addresses, as a 2D sample of two and a level has.
         (
-            "image_sample v[4:5], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D d16",
-            &[0xf0800f08, 0x80820400],
-        ),
-        (
-            "image_sample_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D",
-            &[0xf0900f08, 0x00820400],
+            "image_sample_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_1D_ARRAY",
+            &[0xf0900f20, 0x00820400],
         ),
         // llvm-mc refuses an empty dmask; these words only disassemble, and
         // print with no dmask.
@@ -643,8 +686,7 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0800008, 0x00820400],
         ),
         // A load or store: normalized coordinates, a flag, another
-        // dimension, 16-bit data or addresses, a status dword, another
-        // opcode.
+        // dimension, 16-bit data to write, a status dword, another opcode.
         (
             "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
             &[0xf0000f08, 0x00020400],
@@ -654,28 +696,16 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             &[0xf0003f08, 0x00020400],
         ),
         (
-            "image_load v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D_ARRAY unorm",
-            &[0xf0001f28, 0x00020400],
+            "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_1D_ARRAY unorm",
+            &[0xf0001f20, 0x00020400],
         ),
         (
-            "image_load v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_3D unorm",
-            &[0xf0001f10, 0x00020400],
-        ),
-        (
-            "image_load v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm d16",
-            &[0xf0001108, 0x80020400],
-        ),
-        (
-            "image_load v[4:7], v0, s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
-            &[0xf0001f08, 0x40020400],
+            "image_load v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_CUBE unorm",
+            &[0xf0001f18, 0x00020400],
         ),
         (
             "image_load v[4:8], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm tfe",
             &[0xf0011f08, 0x00020400],
-        ),
-        (
-            "image_load_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
-            &[0xf0041f08, 0x00020400],
         ),
         (
             "image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D",
@@ -693,9 +723,101 @@ fn image_forms_not_run_are_refused_whatever_the_wave_holds() {
             "image_store_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
             &[0xf0241f08, 0x00020400],
         ),
+        // An atomic: a signed one, one that wraps, one of floats, data of
+        // another size than its own, normalized coordinates, a flag.
         (
-            "image_atomic_add v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
-            &[0xf0441108, 0x00020400],
+            "image_atomic_smax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0581108, 0x00020400],
+        ),
+        (
+            "image_atomic_smin v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0501108, 0x00020400],
+        ),
+        (
+            "image_atomic_inc v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf06c1108, 0x00020400],
+        ),
+        (
+            "image_atomic_dec v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0701108, 0x00020400],
+        ),
+        (
+            "image_atomic_fmin v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0781108, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v[4:5], v[0:1], s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf05c1308, 0x00020400],
+        ),
+        (
+            "image_atomic_cmpswap v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0401f08, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+            &[0xf05c0108, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm slc",
+            &[0xf25c1108, 0x00020400],
+        ),
+        (
+            "image_atomic_umax v4, v[0:1], s[8:15] dmask:0x1 dim:SQ_RSRC_IMG_2D unorm dlc",
+            &[0xf05c1188, 0x00020400],
+        ),
+        // 16-bit coordinates with a level, a bias or a reference beside them.
+        (
+            "image_sample_l v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
+            &[0xf0900f08, 0x40820400],
+        ),
+        (
+            "image_sample_b v[4:7], v[0:1], s[8:15], s[16:19] dmask:0xf dim:SQ_RSRC_IMG_2D a16",
+            &[0xf0940f08, 0x40820400],
+        ),
+        (
+            "image_sample_c_lz v4, v[0:1], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D a16",
+            &[0xf0bc0108, 0x40820400],
+        ),
+        (
+            "image_load_mip v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm a16",
+            &[0xf0041f08, 0x40020400],
+        ),
+        // Three addresses, as a load of a 2D image's level has.
+        (
+            "image_load_mip v[4:7], v[0:2], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_1D_ARRAY unorm",
+            &[0xf0041f20, 0x00020400],
+        ),
+        // The size of an image: normalized coordinates, of another shape, its
+        // depth, a 16-bit level, a flag, a status dword.
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D",
+            &[0xf0380308, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_3D unorm",
+            &[0xf0381310, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v4, v0, s[8:15] dmask:0x4 dim:SQ_RSRC_IMG_2D unorm",
+            &[0xf0381408, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm a16",
+            &[0xf0381308, 0x40020400],
+        ),
+        (
+            "image_get_resinfo v[4:5], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm glc",
+            &[0xf0383308, 0x00020400],
+        ),
+        (
+            "image_get_resinfo v[4:6], v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_2D unorm tfe",
+            &[0xf0391308, 0x00020400],
+        ),
+        // A status dword past the last VGPR, which llvm-mc has no text for:
+        // these words decode to the operands of a load without one.
+        (
+            "image_load v255, v0, s[8:15] dmask:0x3 dim:SQ_RSRC_IMG_1D unorm tfe d16",
+            &[0xf0011300, 0x8002ff00],
         ),
     ];
     for line in &forms {
@@ -718,6 +840,8 @@ fn a_textures_words_read_back_as_the_texture() {
         format: 77,
         width: 0x1007,
         height: 0x2abd,
+        depth: 0x1235,
+        base_layer: 0x1567,
         dst_sel: [1, 4, 7, 6],
         base_level: 3,
         last_level: 9,
@@ -727,7 +851,7 @@ fn a_textures_words_read_back_as_the_texture() {
     let words = t.words();
     assert_eq!(Texture::of(words), t);
     assert_eq!(words[2] >> 31, 1, "RESOURCE_LEVEL, as gfx10.3 sets it");
-    assert_eq!(words[4..], [0; 4]);
+    assert_eq!(words[5..], [0; 3]);
     // The decode test's words, but for RESOURCE_LEVEL, which the read
     // ignores: one table of positions both ways.
     let mut want = [
@@ -735,7 +859,7 @@ fn a_textures_words_read_back_as_the_texture() {
         0xa5 | 77 << 20 | 2 << 30,
         0x401 | 0x2abc << 14,
         1 | 4 << 3 | 7 << 6 | 6 << 9 | 3 << 12 | 9 << 16 | 0x15 << 20 | 13 << 28,
-        0,
+        0x1234 | 0x1567 << 16,
         0,
         0,
         0,
@@ -765,10 +889,10 @@ const TITLE_S: [u32; 4] = [0x400, 0xc0_0000, 0x18f0_0000, 0];
 #[test]
 fn the_titles_sampler_decodes_as_aniso_bilinear_with_wrap() {
     let s = Sampler::of(TITLE_S);
-    assert_eq!(s.clamp, [TEX_WRAP, TEX_WRAP]);
+    assert_eq!(s.clamp, [TEX_WRAP; 3]);
     assert_eq!((s.mag_filter, s.min_filter), (3, 3));
     assert_eq!((s.mip_filter, s.max_aniso_ratio), (2, 2));
-    assert_eq!(s.check(ImageOp::Sample), Ok(Filter::Bilinear));
+    assert_eq!(s.check(ImageOp::Sample, Shape::Plane), Ok(Filter::Bilinear));
     assert_eq!(s.aniso_ratio(), 2);
 }
 
@@ -785,6 +909,16 @@ fn pixel_wave(
     wave.pixel_quads = true;
     wave.exec = exec;
     wave
+}
+
+/// `wave`, and it as a wave of 32 lanes: of its first 32, those it was
+/// launched with and has active.
+fn in_both_sizes(wave: Wave64) -> [Wave64; 2] {
+    let mut narrow = wave.clone();
+    narrow.wave = Wave::Wave32;
+    narrow.launched = wave.launched.min(HALF_LANES);
+    narrow.exec &= u64::MAX >> HALF_LANES;
+    [wave, narrow]
 }
 
 /// Lane `l` of quad `q` is pixel (2q + l % 2, l / 2), at a quarter texel
@@ -826,12 +960,12 @@ const STRETCHED_ALONG_V: f32 = 0.25 + 10.0 * (149.0 / 256.0 + 21.0 / 256.0) / 2.
 #[test]
 fn the_titles_sampler_on_a_one_to_one_footprint_runs_bilinear() {
     let launched = LANES;
-    for exec in [SOME_LANES, u64::MAX] {
-        let mut wave = pixel_wave(launched, exec, TITLE_S, one_to_one);
+    let waves = [SOME_LANES, u64::MAX].map(|exec| pixel_wave(launched, exec, TITLE_S, one_to_one));
+    for mut wave in waves.into_iter().flat_map(in_both_sizes) {
         run(&mut wave, SAMPLE).unwrap();
         for lane in 0..LANES {
             for c in 0..4 {
-                let want = if exec >> lane & 1 == 1 {
+                let want = if wave.exec >> lane & 1 == 1 {
                     one_to_one_want(lane, c)
                 } else {
                     UNTOUCHED
@@ -862,9 +996,11 @@ fn the_footprint_is_read_from_lanes_outside_exec() {
                 _ => (u, v),
             }
         };
-        let mut wave = pixel_wave(LANES, 1, TITLE_S, stretched);
-        run(&mut wave, SAMPLE).unwrap();
-        assert_eq!(wave.vgpr(4, 0), want.to_bits(), "lane {lane} stretched");
+        for mut wave in in_both_sizes(pixel_wave(LANES, 1, TITLE_S, stretched)) {
+            run(&mut wave, SAMPLE).unwrap();
+            let size = wave.wave;
+            assert_eq!(wave.vgpr(4, 0), want.to_bits(), "lane {lane}, {size:?}");
+        }
     }
     // Lane 3 is not read: coarse derivatives take lanes 0, 1 and 2.
     let far_corner = |l: usize| if l == 3 { (9.0, 9.0) } else { one_to_one(l) };
@@ -898,12 +1034,13 @@ fn a_footprint_needs_the_quads_lanes_held() {
     // and lane 4 is not active.
     let mut ok = pixel_wave(5, 1, TITLE_S, one_to_one);
     run(&mut ok, SAMPLE).unwrap();
-    refused(
-        pixel_wave(5, 1 | 1 << 4, TITLE_S, one_to_one),
-        SAMPLE,
-        launch::LOD_FROM_QUAD,
-        "lane 4 active, lanes 5 and 6 helpers",
-    );
+    let last = HALF_LANES - QUAD_LANES;
+    for (quad, launched) in [(4, 5), (last, last + 1)] {
+        for wave in in_both_sizes(pixel_wave(launched, 1 | 1 << quad, TITLE_S, one_to_one)) {
+            let case = format!("lane {quad} alone of its quad, {:?}", wave.wave);
+            refused(wave, SAMPLE, launch::LOD_FROM_QUAD, &case);
+        }
+    }
     // A wave not a pixel's has no quads.
     let mut whole = pixel_wave(LANES, 1, TITLE_S, one_to_one);
     whole.pixel_quads = false;
@@ -959,7 +1096,7 @@ fn floats_are_flushed_as_d3d_does() {
 
 /// The taps and weight along the 4-texel width for `u`.
 fn taps(clamp: u32, u: f32) -> Result<([u32; 2], f32), Refusal> {
-    bilinear_taps(u.to_bits(), WIDTH, clamp)
+    bilinear_taps(u.to_bits(), WIDTH, clamp, 0)
 }
 
 #[test]
@@ -1021,6 +1158,33 @@ fn bilinear_weights_snap_to_a_256th_of_a_texel() {
     assert_eq!(at(3.0 / 1024.0), ([1, 2], 1.0 / 256.0));
     // Just below the next texel rounds up into it.
     assert_eq!(at(1.0 - 1.0 / 1024.0), ([2, 3], 0.0));
+}
+
+#[test]
+fn an_offset_moves_the_taps_before_an_edge_holds_or_wraps_them() {
+    let size = i64::from(WIDTH);
+    for over in -32..32 {
+        for at in -400..400 {
+            let u = at as f32 / 32.0;
+            // In 256ths of a texel, by no clamp: u is a 32nd of an image.
+            let fixed = i64::from(at) * 32 - 128;
+            let first = fixed.div_euclid(256) + i64::from(over);
+            for (clamp, place) in [
+                (TEX_WRAP, [0, 1].map(|i| (first + i).rem_euclid(size))),
+                (
+                    TEX_CLAMP_LAST_TEXEL,
+                    [0, 1].map(|i| (first + i).clamp(0, size - 1)),
+                ),
+            ] {
+                let (taps, _) = bilinear_taps(u.to_bits(), WIDTH, clamp, over).unwrap();
+                assert_eq!(taps.map(i64::from), place, "{u} over {over}, {clamp}");
+            }
+        }
+        for (u, edge) in [(f32::NEG_INFINITY, 0), (f32::INFINITY, WIDTH - 1)] {
+            let taps = bilinear_taps(u.to_bits(), WIDTH, TEX_CLAMP_LAST_TEXEL, over);
+            assert_eq!(taps.unwrap().0, [edge; 2], "{u} over {over}");
+        }
+    }
 }
 
 #[test]
@@ -1120,11 +1284,12 @@ fn interpolated_sample(chain: [Line; 4], extra: &[Line]) -> Vec<u32> {
 #[test]
 fn a_one_lane_pixel_takes_its_footprint_from_its_interpolation() {
     let chain = [P1_X, P2_X, P1_Y, P2_Y];
-    let mut wave = interpolating_wave(Some(ONE_TEXEL));
-    wave.run(&interpolated_sample(chain, &[]), STEP_LIMIT)
-        .unwrap();
-    for c in 0..4 {
-        assert_eq!(wave.vgpr(4 + c as u8, 0), one_to_one_want(0, c), "c {c}");
+    for mut wave in in_both_sizes(interpolating_wave(Some(ONE_TEXEL))) {
+        wave.run(&interpolated_sample(chain, &[]), STEP_LIMIT)
+            .unwrap();
+        for c in 0..4 {
+            assert_eq!(wave.vgpr(4 + c as u8, 0), one_to_one_want(0, c), "c {c}");
+        }
     }
     // The lane alone carries its derivatives and marks.
     let mut alone = interpolating_wave(Some(ONE_TEXEL)).alone(0);
@@ -1155,6 +1320,32 @@ fn an_interpolated_footprint_needs_each_link_of_the_chain() {
         interpolated_sample(chain, &[rewrite]),
         "v2 written after p2",
     );
+    // The chain in half floats, which the register holds and a sample does
+    // not read.
+    let p1_half: Line = (
+        "v_interp_p1ll_f16 v2, v0, attr0.x",
+        &[0xd742_0002, 0x0002_0000],
+    );
+    let p2_half: Line = (
+        "v_interp_p2_f16 v2, v1, attr0.x, v2",
+        &[0xd75a_0002, 0x040a_0200],
+    );
+    refused_with(
+        interpolating_wave(Some(ONE_TEXEL)),
+        interpolated_sample(chain, &[p1_half, p2_half]),
+        "u a half float",
+    );
+    // One link alone a half float, the other as it was.
+    for (mixed, case) in [
+        ([p1_half, P2_X, P1_Y, P2_Y], "u's p1 a half float"),
+        ([P1_X, p2_half, P1_Y, P2_Y], "u's p2 a half float"),
+    ] {
+        refused_with(
+            interpolating_wave(Some(ONE_TEXEL)),
+            interpolated_sample(mixed, &[]),
+            case,
+        );
+    }
     // p1 of J, not I.
     let p1_of_j: Line = ("v_interp_p1_f32_e32 v2, v1, attr0.x", &[0xc808_0001]);
     refused_with(
@@ -1297,7 +1488,7 @@ fn gather_data_registers_may_end_at_v255() {
 
 #[test]
 fn gather_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let forms: [Line; 16] = [
+    let forms: [Line; 19] = [
         (
             "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D",
             &[0xf1100208, 0x00820400],
@@ -1319,6 +1510,19 @@ fn gather_forms_not_run_are_refused_whatever_the_wave_holds() {
         (
             "image_gather4_lz v[4:7], v[0:1], s[8:15], s[16:19] dmask:0x3 dim:SQ_RSRC_IMG_2D",
             &[0xf11c0308, 0x00820400],
+        ),
+        (
+            "image_gather4_lz v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
+            &[0xf11c0110, 0x00820400],
+        ),
+        (
+            "image_gather4_lz_o v[4:7], v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_3D",
+            &[0xf15c0110, 0x00820400],
+        ),
+        // Four addresses, as a gather at an offset has.
+        (
+            "image_gather4_l v[4:7], v[0:3], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D_ARRAY",
+            &[0xf1100128, 0x00820400],
         ),
         (
             "image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_1D_ARRAY",
@@ -1395,4 +1599,11 @@ fn a_compute_wave_is_given_the_far_depth_and_others_none() {
 }
 
 mod access;
+mod address;
+mod compare;
 mod footprint;
+mod integer;
+mod narrow;
+mod null;
+mod pixel;
+mod shape;

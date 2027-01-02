@@ -6,9 +6,11 @@
 //! CPU and put in rows ([`Order`]) in one piece of a staging ring, and
 //! copied into a texture of as many levels.
 //!
-//! The copy is queue work of its own ([`Queue::in_order`]), sent while the
-//! execute that names the texture is still being recorded, so it runs
-//! before that execute's list, and no list holds a barrier for it.
+//! The copy is queue work of its own ([`Queue::in_order`]), sent before the
+//! first list that names the texture is, so it runs before that list and
+//! those after it, and no list holds a barrier for it. The lists of the same
+//! execute already sent (an execute may be split) do not name the texture, as
+//! a load always fills a new one.
 //!
 //! Nothing watches the title's bytes after a load. The title makes its view
 //! again after each streaming change, so a load is kept until then, and a

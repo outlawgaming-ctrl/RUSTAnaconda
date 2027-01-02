@@ -32,6 +32,8 @@ use anaconda_memory::homes::{
     aligned, freed, home_in, padded, rounded, HomeCounts, HomeFree, HomeKept,
 };
 use anaconda_memory::list::indirect::WrittenCounts;
+use anaconda_memory::list::learned::HeldCommit;
+use anaconda_memory::list::query::ReadSamples;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::shader_view::Viewed;
@@ -48,14 +50,15 @@ use anaconda_memory::twins::{fits, within_cap, Bound, Kept, Twin, TwinCounts};
 use anaconda_memory::{
     if_free, AddressMap, CompileCounts, Descriptions, DrawPipeline, Freed, GpuMemory, GpuWaits,
     HostCounters, KeyBytes, PipelineCounts, Placement, ReleaseCounts, ReleaseQueue, Released,
-    ResourceId, WaitCaller,
+    ResourceId, StageTime, WaitCaller,
 };
 use anaconda_watch::{overlapped_done, WriteWatch};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::c_void;
 use std::fmt;
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
@@ -75,6 +78,9 @@ pub struct TitleMemory {
     /// Keeps the heap open while the buffer lives.
     heap: ID3D12Heap,
     buffer: ID3D12Resource,
+    /// A second buffer over the same bytes ([`TitleMemory::writer`]), made
+    /// at its first use.
+    writer: OnceLock<ID3D12Resource>,
     size: u64,
     /// Why the buffer was placed without unordered access, so no dispatch
     /// writes it; `None` when it allows it. Shared, so a dispatch refused
@@ -207,6 +213,7 @@ impl TitleMemory {
         Ok(TitleMemory {
             heap,
             buffer,
+            writer: OnceLock::new(),
             size,
             writes_refused: writes_refused.map(Arc::from),
             _opened: Some(HeapCounted::new(size)),
@@ -323,6 +330,7 @@ impl TitleMemory {
         Ok(TitleMemory {
             heap,
             buffer,
+            writer: OnceLock::new(),
             size: len,
             writes_refused,
             _opened: None,
@@ -357,6 +365,23 @@ impl TitleMemory {
     /// aligned.
     pub fn buffer(&self) -> &ID3D12Resource {
         &self.buffer
+    }
+
+    /// A second buffer over all of [`Self::buffer`]'s bytes, in the common
+    /// state between draws: what a draw's vertices store through
+    /// (docs/shader-draw-form.md §12.4 step 130) while the draw reads the
+    /// region through the first, as one resource cannot be in the unordered
+    /// access state and a read state. Refused when it cannot be placed.
+    pub fn writer(&self, device: &ID3D12Device) -> Result<ID3D12Resource, String> {
+        if let Some(made) = self.writer.get() {
+            return Ok(made.clone());
+        }
+        // SAFETY: a live buffer.
+        let flags = unsafe { self.buffer.GetDesc() }.Flags;
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let over = "a region a draw's vertices store to";
+        let made = place_buffer(device, &self.heap, self.size, flags, common, over)?;
+        Ok(self.writer.get_or_init(|| made).clone())
     }
 
     /// The heap opened over the region, which reserved buffers' tiles can
@@ -530,6 +555,8 @@ impl ReplaySeen {
 pub(crate) struct Held {
     map: AddressMap,
     regions: BTreeMap<u64, Region>,
+    /// The commits the title made so far.
+    committed: u64,
     /// Whether a region placed without unordered access was logged: a
     /// driver that refuses it refuses it for every region.
     writes_refused_logged: bool,
@@ -646,7 +673,8 @@ enum PoolRoute {
 /// walks no region map.
 pub(crate) struct HeldTwins {
     counts: Arc<TwinCounts>,
-    /// Bases of regions a draw read since the last execute; a base may
+    /// Bases of regions read for reading alone, by a draw or a dispatch's
+    /// table of learned commits, since the last execute; a base may
     /// come twice (wanted, closed, read again).
     wanted: Vec<u64>,
     /// Bases of regions with a twin made.
@@ -704,16 +732,21 @@ impl HeldTwins {
 /// buffer it starts, its title address and its bytes.
 pub(crate) struct Opened {
     pub(crate) buffer: ID3D12Resource,
-    /// The buffer byte that holds the title's byte at `base`: 0 for every
-    /// buffer made today (a heap over the region, or its twin), kept so a
-    /// buffer that holds more than one region can answer for each (design
-    /// §2.1, docs/shader-draw-form.md §12.4 step 67.10).
+    /// The buffer byte that holds the title's byte at `base`: 0 in a heap
+    /// over the region or its twin; in the twin of a pool chunk, which
+    /// holds more than one region, where the region's first page lies
+    /// (design §2.1, docs/shader-draw-form.md §12.4 step 67.11).
     pub(crate) at: u64,
     pub(crate) base: u64,
     pub(crate) len: u64,
 }
 
 impl Opened {
+    /// The region's title address and bytes.
+    pub(crate) fn span(&self) -> (u64, u64) {
+        (self.base, self.len)
+    }
+
     /// The buffer byte that holds the title's byte at `address`, which
     /// lies in the region or at its end.
     pub(crate) fn offset(&self, address: u64) -> u64 {
@@ -978,6 +1011,33 @@ impl Held {
         Some((region.base, region.len))
     }
 
+    /// The number of the title's last commit of pages of the region at `base`,
+    /// held: no other commit of the run has it.
+    pub(crate) fn last_committed(&self, base: u64) -> u64 {
+        self.regions[&base].committed
+    }
+
+    /// The committed region that holds `address`, with the pool pages under
+    /// it.
+    pub(crate) fn commit_of(&self, address: u64) -> Option<HeldCommit> {
+        let at = self.map.find(address)?;
+        let region = &self.regions[&at.resource.0];
+        Some(HeldCommit {
+            base: region.base,
+            len: region.len,
+            pages: region.pages.clone(),
+        })
+    }
+
+    /// How many twins were let go of since the last execute began: a buffer
+    /// opened to read before the last of them may be a twin that GPU work
+    /// recorded since does not write.
+    pub(crate) fn twins_let_go(&self) -> usize {
+        let pool = self.pool.as_ref().and_then(|pool| pool.twins.as_ref());
+        self.twins.as_ref().map_or(0, |twins| twins.retired.len())
+            + pool.map_or(0, |twins| twins.retired.len())
+    }
+
     /// The title's address and bytes of the upload home that holds
     /// `address`, if one does: not its region's, which starts at the
     /// heap's mapped byte 0, before the home where the map is not aligned.
@@ -1202,6 +1262,18 @@ impl Held {
         self.regions.get(&base)?.writes_refused()
     }
 
+    /// The buffer a draw's vertices store to the open region at `base`
+    /// through ([`TitleMemory::writer`]), or why there is none.
+    pub(crate) fn writer(
+        &self,
+        device: &ID3D12Device,
+        base: u64,
+    ) -> Result<ID3D12Resource, String> {
+        let open = self.regions.get(&base).and_then(|r| r.opened.get());
+        let memory = open.ok_or_else(|| format!("the region at {base:#x} is not open"))?;
+        memory.writer(device)
+    }
+
     /// What a free of the `len` bytes at `address` waits for, under the
     /// old rule when `old_rule` ([`release_wait`]).
     fn release_wait(&self, address: u64, len: u64, old_rule: bool) -> Option<ReleaseWait> {
@@ -1366,6 +1438,12 @@ struct Region {
     /// Where it lies in the pool, when it is a view of physical pages
     /// keyed by chunk (step 67.10).
     pool: Option<Keyed>,
+    /// The numbers of the pool pages it is a view of, keyed or not; empty
+    /// for an allocation of its own (step 123).
+    pages: Range<u64>,
+    /// The number, among all the title's commits ([`Held::committed`]), of the
+    /// last of its pages: an open that failed may succeed after the next.
+    committed: u64,
 }
 
 impl Region {
@@ -1484,7 +1562,8 @@ impl TitleHeaps {
     }
 
     /// These heaps, keeping a card-memory twin of each write-watched region
-    /// that only draws read when `on` (`ANACONDA_VRAM_TWINS`, with the
+    /// that only draws and dispatches' tables of learned commits read when
+    /// `on` (`ANACONDA_VRAM_TWINS`, with the
     /// device's [`twins::probe`] passed; docs/shader-draw-form.md §12.4
     /// step 67.5). Twins are made and copied only with a replayer.
     pub fn with_vram_twins(mut self, on: bool) -> TitleHeaps {
@@ -1813,6 +1892,9 @@ impl TitleHeaps {
                 opened: OpenSlot::Open(memory),
                 twin: Twin::None,
                 pool: None,
+                pages: 0..0,
+                // Open for its life.
+                committed: 0,
             };
             held.regions.insert(base, region);
             homes.counts.made(card, started.elapsed());
@@ -2220,8 +2302,16 @@ impl TitleHeaps {
         let len = allocation_len(base)?;
         let mut held = self.held.lock().unwrap();
         // A view is an allocation of its own, so its region's base.
-        let keyed = view.filter(|v| v.at == base).map(|v| held.pool_key(v));
+        let view = view.filter(|v| v.at == base);
+        let keyed = view.map(|v| held.pool_key(v));
+        let pages = view.map_or(0..0, |v| v.page..v.page + v.len.div_ceil(POOL_PAGE_BYTES));
+        held.committed += 1;
+        let committed = held.committed;
         if let Some(region) = held.regions.get_mut(&base) {
+            region.committed = committed;
+            if view.is_some() {
+                region.pages = pages;
+            }
             // An allocation keeps its size; another size means a free was
             // missed, and the old heap would name pages that are gone.
             if region.len != len {
@@ -2251,6 +2341,8 @@ impl TitleHeaps {
             opened: OpenSlot::Closed,
             twin: Twin::None,
             pool: keyed.flatten(),
+            pages,
+            committed,
         };
         if self.opening == Opening::AtCommit {
             // Not mapped yet, so no other caller sees it opening.
@@ -2601,6 +2693,14 @@ impl GpuMemory for TitleHeaps {
         let list_splits = Some(seen.list_splits);
         let written = Some(seen.written);
         let gpu_waits = Some(seen.gpu_waits);
+        let draw_regions = self
+            .resolver
+            .as_ref()
+            .map_or(Some(StageTime::default()), |r| r.draw_regions());
+        let t_sharps = self
+            .resolver
+            .as_ref()
+            .map_or(Some(StageTime::default()), |r| r.t_sharps());
         let never_asked = Some((
             seen.indirect_stale_programs,
             seen.mesh_stale_descriptions,
@@ -2629,6 +2729,8 @@ impl GpuMemory for TitleHeaps {
             list_splits,
             written,
             gpu_waits,
+            draw_regions,
+            t_sharps,
             releases: *self.releases(),
             compile,
             key_bytes,
@@ -2744,6 +2846,11 @@ impl GpuMemory for TitleHeaps {
             }
             None => refuse_all(lists),
         }
+    }
+
+    fn query_results(&self) -> Vec<ReadSamples> {
+        let replayer = self.replay.as_ref();
+        replayer.map_or(Vec::new(), |r| r.lock().unwrap().query_results())
     }
 }
 
@@ -2872,14 +2979,14 @@ pub fn readable(address: u64, len: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        heap_opened_text, writable_first, GpuContext, Held, OpenSlot, Region, ResidentSplit,
-        TitleHeaps, READ_ONLY_FLAGS, WRITABLE_FLAGS,
+        heap_opened_text, twins, writable_first, Bound, GpuContext, Held, HeldTwins, MadeTwin,
+        OpenSlot, Region, ResidentSplit, TitleHeaps, WriteWatch, READ_ONLY_FLAGS, WRITABLE_FLAGS,
     };
     use crate::gpu::resolve::tests::{executing, is_noted, viewed, NoDescriptions};
     use crate::gpu::timeline::tests::warp;
     use anaconda_harness::require_gpu;
     use anaconda_memory::{GpuMemory, Released};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
 
@@ -2889,6 +2996,32 @@ mod tests {
         TitleHeaps::new(gpu.device().clone())
             .with_draw_resolve(gpu, Arc::new(NoDescriptions), Default::default())
             .unwrap()
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 134): a region's
+    /// twin that a use lets go of is counted, so a table of views made before
+    /// is made again.
+    #[test]
+    fn a_regions_twin_let_go_of_is_counted() {
+        let gpu = require_gpu!(warp());
+        let mut held = Held {
+            twins: Some(HeldTwins::new(Arc::default())),
+            ..Held::default()
+        };
+        assert_eq!(held.twins_let_go(), 0);
+        let (base, len) = (0x7d_0000_0000, 0x1_0000);
+        let twin = MadeTwin {
+            buffer: twins::make_twin(gpu.device(), len).unwrap(),
+            watch: Arc::new(Mutex::new(WriteWatch::new(base, len).unwrap())),
+        };
+        let bound = Bound {
+            twin: None,
+            wanted: false,
+            kept: None,
+            retired: Some(twin),
+        };
+        held.twins.as_mut().unwrap().take(base, len, bound);
+        assert_eq!(held.twins_let_go(), 1);
     }
 
     /// What this proves: the title's texture view reaches the resolver while
@@ -2989,6 +3122,8 @@ mod tests {
             opened: OpenSlot::Closed,
             twin: Default::default(),
             pool: None,
+            pages: 0..0,
+            committed: 1,
         };
         held.regions.insert(0x1000, region);
         assert_eq!(held.open_unordered(0x1000), None, "held, closed");

@@ -18,8 +18,9 @@
 //! - The launch SGPRs are filled from the root arguments the
 //!   description's user-SGPR tables name (§9.9 step 8,
 //!   [`anaconda_memory::list::resolve::launch_sgprs`]): root views,
-//!   root constants and the low half of each bound table's handle. The primitive mask's
-//!   SGPR and the row kinds not known (5 and 6, as 0) are assumed
+//!   root constants, the low half of each bound table's handle and of the
+//!   bound view heap's start. The primitive mask's
+//!   SGPR and the row kind not known (6, as 0) are assumed
 //!   (`Hatch::ShaderApproximate`), logged once per description.
 //! - The memory is the title region the first root view's address lies
 //!   in, or with no root view the region of the vertex buffer the draw
@@ -31,14 +32,42 @@
 //!   launch block is bound as memory under a region of 0 dwords, so every
 //!   read stops its lane.
 //! - A draw is given a second region at `memory1` (t3): the title region
-//!   of the first bound descriptor table its launch map names
-//!   ([`table_address`]), when that is not the first region; a wave reads
+//!   of the bound descriptor table of the least root parameter its launch
+//!   map names ([`table_address`]), when that is not the first region; a
+//!   wave reads
 //!   it where the first gives nothing. When that region is not open or is
 //!   over 4 GiB, it is logged once a description and the draw has no
 //!   second region (a read there stops its lane). A table whose handle's
 //!   low half widens into the first region refuses the draw
 //!   ([`Unresolved::Memory`], [`table_shadowed`], logged once a
 //!   description): the wave would read the first region's dword instead.
+//! - A draw with a wide entry (`DrawFacts::wide_slots`: every mesh draw,
+//!   a draw with a vertex or pixel stage that names the table of a root
+//!   parameter other than 0 or the view heap, and one whose vertices store)
+//!   is given one list of regions after those two, up to `COMPUTE_REGIONS`
+//!   in all, read only but for the one its vertices store to, which its wide
+//!   entries read and its others the first two of
+//!   ([`DrawResolver::given_regions`], docs/shader-draw-form.md §12.4 steps
+//!   86, 93 and 104): the view heap's when its launch names the heap
+//!   and those of every table it names ([`table_regions`]), both
+//!   refused `Memory` as a dispatch's, then those of the buffers the named
+//!   slots hold, read from title memory now ([`table_buffers`],
+//!   [`named_buffer_regions`]), the slots of the vertex or mesh stage before
+//!   those the pixel stage alone names: a buffer based below 4 GiB in a
+//!   held commit is refused as a dispatch's, any other is given the held
+//!   commits its span runs through, and one not given to its end is counted
+//!   and not refused, unless it is based below 4 GiB and a region given for
+//!   another address would answer it. After the buffers based below 4 GiB,
+//!   which may take several regions each, and before every other comes the
+//!   commit a vertex entry stores to (`DrawFacts::written`, step 130), found
+//!   by its V# as an image by its T# ([`written_base`]): its entry reads and
+//!   writes it through a buffer of its own ([`WrittenRegion`]), and the draw
+//!   counts `Hatch::VertexStoreAssumed`. Not given, as when the regions are
+//!   at their most before it, logged once a description with why, it stops
+//!   only the lanes that reach the store. Past its regions, an entry of it
+//!   that learns (`DrawFacts::learns`, step 134) reads the held commits that
+//!   earlier draws' stops named, through a table of raw views the draws of an
+//!   execute share ([`DrawResolver::draws_table`]).
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
 //!   F3), logged once a description with both input layouts. A draw whose
@@ -56,24 +85,31 @@
 //! - For each image a draw's or dispatch's program names
 //!   (`DrawFacts::images`, `ComputeFacts::images`,
 //!   docs/shader-draw-form.md §11.10) the T# is read where its wave loads
-//!   it ([`image_address`]). It names the target or written texture at its
+//!   it, at an address the host works out as the wave does
+//!   ([`image_address`]). It names the target or written texture at its
 //!   base address (`Target::address`) when it is the T# the host wrote for
 //!   that one ([`sampled`]), or else the resource of the newest texture view
 //!   the title made there ([`Resolve::texture_viewed`]), whose texture a
 //!   store makes ([`DrawResolver::image_named`]); the title's barriers must
-//!   have left it in the state the program uses it in. Its view goes in the
+//!   have left it in the state the program uses it in, which is one state for
+//!   all its mip levels and slices, and the T# must be of the shape (1D, 2D,
+//!   3D or a 2D array) the program declares it as. Its view goes in the
 //!   program's table ([`DrawResolver::image_table`]) and the T#'s words in
 //!   the launch block, so the program uses it only while it still loads
-//!   them. A view the title made at an address, of no resource, is of a
-//!   texture it read from its files: the levels the T# names are loaded
+//!   them. A view the title made at an address, with no resource object, is
+//!   of a texture it read from its files: the levels the T# names are loaded
 //!   from title memory into a host texture ([`LoadedTextures`], §12.4 step
 //!   89), which counts the draw or dispatch `Hatch::TextureLoadAssumed`.
+//!   The T# of a view of no resource ([`null_shape`], §12.4 step 122) names
+//!   no texture: it is given as a null view, and is no placeholder.
 //!   Any of that failing leaves the image not given, logged once a
 //!   description or program with why, and stops only the lanes that reach
-//!   it. A draw whose pixel program reads any image it is given by an
-//!   `image_sample` counts `Hatch::SampleFootprintAssumed`. Reading a mip level no made draw or dispatch wrote, or none since
-//!   the title put the texture in unordered access, reads none of the
-//!   title's texels (`Hatch::PlaceholderTexture`).
+//!   it. A draw or dispatch that reads any image it is given by a sample
+//!   that picks its levels (`image_sample`, `_b` or `_l`) counts
+//!   `Hatch::SampleFootprintAssumed`. Reading a mip level, or an array's
+//!   slice of one, that no made draw or dispatch wrote, or none since the
+//!   title put the texture in unordered access, reads none of the title's
+//!   texels (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap (a dispatch's
 //!   launch blocks are one piece of a ring of their own), the stop ring
@@ -81,7 +117,7 @@
 //!   before the list and read after its fence (`Hatch::ShaderStopped`).
 //! - A mesh draw (docs/shader-draw-form.md §12.4 step 4) is resolved as
 //!   a draw is, but fetches nothing, and gets one launch block for each
-//!   of its passes (`mesh_passes`, `mesh_pass_launch`) and the one
+//!   of its passes (`mesh_passes`, `wide_draw_launch`) and the one
 //!   `waves` buffer, on a default heap in the unordered access state,
 //!   grown to the largest pass yet; a buffer outgrown is held until the
 //!   execute ran. Its pipeline must be a mesh one
@@ -94,11 +130,13 @@
 //!   region, written in place ([`Unresolved::Memory`] when there is none
 //!   or it is over 4 GiB), then, when its launch names the view heap and
 //!   the heap does not start in that region, the region at the heap's
-//!   start ([`heap_region`], docs/shader-draw-form.md §12.4 step 43;
+//!   start (docs/shader-draw-form.md §12.4 step 43;
 //!   `Memory` when it cannot be opened or its low half would read the
 //!   first region at addresses not its own), the regions of the other
-//!   tables its launch names ([`table_regions`], step 80, refused alike),
-//!   then those of the named buffers these do not hold,
+//!   tables its launch names (step 80, refused alike; both are
+//!   [`table_regions`]),
+//!   then those of the named buffers these do not hold, one for each
+//!   commit such a buffer runs through (step 127),
 //!   up to `COMPUTE_REGIONS_FIRST` in all, the regions of the program's
 //!   entry ([`dispatch_regions`]; a named buffer in no held commit, based
 //!   at or above 4 GiB, is passed over with none, [`without_unheld`],
@@ -108,7 +146,9 @@
 //!   compile worker, and is refused `PipelineCompiling` until it is made,
 //!   `Memory` if it is not; once made, a dispatch is given up to
 //!   `COMPUTE_REGIONS` and runs on the wide entry when it is given more
-//!   than three, else on the default one (`Memory` past them), then one
+//!   than three or has learned commits to read (step 123: a table of raw
+//!   views in the image heap, [`learned_table`]), else on the default one
+//!   (`Memory` past them), then one
 //!   launch block for each of its passes
 //!   ([`compute_passes`], [`compute_pass_launches`]), the shared `waves`
 //!   buffer and a piece of the stop ring, read as a draw's is.
@@ -118,7 +158,8 @@ use super::context::GpuContext;
 use super::draw::{host_format, ComputeFacts, DrawPipelines};
 use super::loaded::{LoadedTextures, HELD_BYTES_MOST, STAGING_BYTES};
 use super::replay::{
-    self, Arguments, ComputeArguments, HeapRecordCounts, MeshArguments, MeshPass, Pipeline, Resolve,
+    self, Arguments, ComputeArguments, DrawsLearned, HeapRecordCounts, MeshArguments, MeshPass,
+    Pipeline, Resolve, WrittenRegion,
 };
 use super::title_memory::{self, writable_first, Opened, SharedHeld, Use};
 use crate::compile_queue::Tier;
@@ -136,7 +177,10 @@ use anaconda_memory::list::evidence::{
     heap_record_said, heap_records, record_bytes, BufferSummary, HeapIndex, HEAP_RECORDS_READ,
     HEAP_RECORD_DWORDS,
 };
-use anaconda_memory::list::learned::{learned_regions, miss_line, LearnedCommits, LearnedCounts};
+use anaconda_memory::list::learned::{
+    draws_views, held_commits, learned_regions, learned_table, miss_line, DrawsViews, Given,
+    HeldCommit, LearnedCommits, LearnedCounts, Learner, DRAWS_LEARNED_MOST, LEARNED_COMMITS_MOST,
+};
 use anaconda_memory::list::replay::{
     groups_in_all, passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MadeDispatch,
     MeshDraw, Unresolved,
@@ -144,30 +188,34 @@ use anaconda_memory::list::replay::{
 use anaconda_memory::list::resolve::{
     compute_passes, compute_waves_bytes, covering, dispatch_buffers, dispatch_regions,
     dispatch_sgprs, dispatch_table_address, draw_work, entry_regions, fetch_assumed_line,
-    fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, heap_region,
-    image_address, last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard,
-    mesh_passes, mesh_work, named_slots_line, named_tables, named_view_heap, placeholder,
-    probe_line, region_refusal, regions_wanted, regions_wanted_line, resource_description,
-    stops_reached, straddling_line, table_address, table_regions, table_shadowed, target_refusal,
-    vertex_line, wanted_addresses, wants_wider, waves_bytes, with_non_buffer_slots, without_unheld,
-    DescriptorRefusal, DrawFacts, GivenRegion, HeapBuffer, HeapRecordsGiven, NamedTable, OpenedFor,
-    PieceWork, ProbedImage, RegionsRefusal, SlotBuffer, StopsRead, WalkEnd, WantedFor,
-    COMPUTE_GROUPS_PER_PASS, MESH_GROUPS_PER_PASS,
+    fetch_buffer, fetch_view, heap_indexes, heap_record_line, heap_record_regions, image_address,
+    last_piece_lines, launch_sgprs, made_line, memory_address, mesh_fault_guard, mesh_passes,
+    mesh_work, named_buffer_regions, named_slots_line, named_tables, named_view_heap, placeholder,
+    probe_line, region_refusal, regions_line, regions_wanted, regions_wanted_line,
+    resource_description, stops_reached, straddling_line, table_address, table_buffers,
+    table_regions, table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider,
+    waves_bytes, with_non_buffer_slots, without_unheld, written_base, DescriptorRefusal, DrawFacts,
+    GivenRegion, HeapBuffer, NamedTable, OpenedFor, PieceWork, ProbedImage, RegionsRefusal,
+    SlotBuffer, StageSlots, StopsRead, WalkEnd, WalkedRegions, WantedFor, COMPUTE_GROUPS_PER_PASS,
+    MESH_GROUPS_PER_PASS,
 };
-use anaconda_memory::list::shader_view::{image_base, sampled, stored, HostView, Viewed};
-use anaconda_memory::list::table::tables_said;
+use anaconda_memory::list::shader_view::{
+    image_base, null_shape, sampled, stored, HostView, Shape, Texels, Viewed, R8G8B8A8_UNORM,
+};
+use anaconda_memory::list::table::{tables_said, DESCRIPTOR_DWORDS};
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
-use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
+use anaconda_memory::list::view::{descriptor_bytes, BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::sections::{run_sections, Access};
-use anaconda_memory::Descriptions;
-use anaconda_pipeline::launch::SourceKind;
+use anaconda_memory::{if_free, Descriptions, StageTime};
+use anaconda_pipeline::launch::{Launch, SourceKind};
 use anaconda_shader::{
-    compute_pass_launches, draw_launch, give_images, mesh_pass_launch, ImageUse, Region,
-    COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
+    compute_pass_launches, draw_launch, give_images, give_written, images_read, learned_list,
+    wide_draw_launch, BufferSite, ImageSite, ImageUse, Region, COMPUTE_LEARNED, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, DRAWS_LEARNED, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
 };
 use anaconda_texture::Description;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -176,7 +224,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+    DXGI_FORMAT, DXGI_FORMAT_R32_TYPELESS, DXGI_SAMPLE_DESC,
 };
 
 // The recorded view dimensions are D3D12's numbers.
@@ -187,16 +235,21 @@ const _: () = {
 };
 
 /// Bytes of the launch ring: the launch blocks of one execute's draws.
-// Proposed, not measured: a block is 40 bytes an image and 544 more, so
-// this holds 2048 draws of 37 images an execute. Measure it in the next
-// scene run (rule 19).
+// Proposed, not measured: a block is 40 bytes an image and 548 more, or
+// 612 for a draw with a wide entry and each pass of a mesh draw, rounded
+// up to 512, so this holds 2048 draws of 37 images an execute, or 1638
+// with a wide entry. The list of draws' learned commits takes 12 KB at most,
+// once an execute and again after a twin was let go of. Measure it in the
+// next scene run (rule 19).
 const LAUNCH_RING_BYTES: u64 = 4 << 20;
 /// Bytes of the dispatches' own launch ring: the launch blocks of one
 /// execute's compute passes, which take no room of its draws
 /// (docs/shader-draw-form.md §12.4 step 82).
-// Proposed, not measured: a pass's block is 560 bytes, or 624 on a wide
+// Proposed, not measured: a pass's block is 560 bytes, or 640 on a wide
 // entry, so this holds 33 dispatches of 320 by 180 groups an execute. A
-// dispatch's images add 40 bytes each, once for all its passes.
+// wide entry's learned commits after the first add 12 bytes each to every
+// pass, 3,696 in all at most, so two dispatches of the most passes still fit.
+// A dispatch's images add 40 bytes each, once for all its passes.
 // Measure it in the first run that makes such dispatches (rule 19).
 const COMPUTE_LAUNCH_RING_BYTES: u64 = 8 << 20;
 /// Bytes of the stop ring: the `stops` buffers of one execute's draws and
@@ -209,13 +262,28 @@ const STOP_RING_BYTES: u64 = 8 << 20;
 const DWORD_BYTES: u64 = 4;
 /// Dwords of a T#.
 const T_DWORDS: usize = 8;
-/// The views the image heap holds: those of the tables of one execute's
-/// draws and dispatches.
+/// The views the image heap holds for one execute's images and dispatches'
+/// learned commits.
 // Proposed, not measured: 32 a draw for 2048 draws. A draw past them is
 // refused and logged; grow it if a run logs it full.
 const IMAGE_VIEWS: usize = 1 << 16;
-/// The views a table spans at most, whatever it holds.
+/// The views a table of images spans at most, whatever it holds.
 const TABLE_VIEWS: usize = IMAGES_READ + IMAGES_STORED;
+/// The views the heap holds after those for the tables of the commits draws
+/// learned, so that they refuse no draw its images: of one table an execute,
+/// and of those made again once a twin was let go of.
+// Proposed, not measured: past them a table has fewer commits, and the log
+// counts those left out.
+const DRAWS_TABLE_VIEWS: usize = 4 * DRAWS_LEARNED;
+/// The views the heap holds past both: as many as the widest table a root
+/// signature declares spans, that of draws' learned commits, so one bound at
+/// the last view taken stays in the heap.
+const VIEWS_PAST: usize = DRAWS_LEARNED;
+const _: () = assert!(TABLE_VIEWS <= VIEWS_PAST && COMPUTE_LEARNED <= VIEWS_PAST);
+// As many as are kept a program, so no commit kept is without a view, and as
+// many as are kept for draws, of which one may take several.
+const _: () = assert!(COMPUTE_LEARNED == LEARNED_COMMITS_MOST);
+const _: () = assert!(DRAWS_LEARNED == DRAWS_LEARNED_MOST);
 
 /// What one title resource's host texture is made from: the resource
 /// object, its copied description's fields, and the kind of target view it
@@ -223,20 +291,34 @@ const TABLE_VIEWS: usize = IMAGES_READ + IMAGES_STORED;
 /// allows. A new description at a reused address is a new texture.
 type TextureKey = (u64, Description, TargetKind);
 
+/// A mip level of a texture, and the slice of it: an array's, and 0 of every
+/// other texture, a 3D one too, whose level is one whole.
+type Subresource = (TextureKey, u32, u32);
+
+/// D3D12's number of a subresource.
+fn subresource((key, mip, slice): Subresource) -> u32 {
+    mip + slice * key.1.mip_count()
+}
+
 /// An image a program is given: what a T# it loads names.
 #[derive(Debug)]
 struct GivenImage {
     /// The T#.
     words: [u32; T_DWORDS],
-    key: TextureKey,
-    /// The mip levels of it the program is given.
+    /// What its texture is made from; `None` of a view of no resource
+    /// ([`null_shape`]), which reads 0 because the title made it so: no
+    /// placeholder, no level of any texture.
+    key: Option<TextureKey>,
+    /// The mip levels and slices of it the program is given.
     view: HostView,
-    /// Whether an `image_sample` of the program reads it, which may choose
-    /// any of those levels; every other access uses the first.
+    /// Whether a sample of the program reads it that picks its levels.
     sampled: bool,
-    /// Its texture, or `None` for a resource nothing on the host wrote: a
-    /// null view stands in, whose every channel reads 0, also one the T#
-    /// fixes at 1.
+    /// Whether an access of the program may read any of those levels; the
+    /// others use the first.
+    any_level: bool,
+    /// Its texture, or `None` for a view of no resource, and for a resource
+    /// nothing on the host wrote: a null view stands in, whose every channel
+    /// reads 0, also one the T# fixes at 1.
     texture: Option<ID3D12Resource>,
     /// For a view the title made at an address, the views it has made there:
     /// its texture is loaded from title memory ([`LoadedTextures`]), and
@@ -245,15 +327,23 @@ struct GivenImage {
 }
 
 impl GivenImage {
-    /// Its texture and the first mip level it is a view of.
-    fn level(&self) -> (TextureKey, u32) {
-        (self.key, self.view.mip)
+    /// Its first `levels` mip levels, each of every slice; none of a view of
+    /// no resource.
+    fn levels(&self, levels: u32) -> impl Iterator<Item = Subresource> + '_ {
+        let (mip, first) = (self.view.mip, self.view.first_slice);
+        let slices = match self.view.shape {
+            Shape::Layers => self.view.slices,
+            _ => 1,
+        };
+        self.key.into_iter().flat_map(move |key| {
+            (mip..mip + levels)
+                .flat_map(move |mip| (first..first + slices).map(move |slice| (key, mip, slice)))
+        })
     }
 
-    /// Its texture and each mip level the program may read.
-    fn levels_read(&self) -> impl Iterator<Item = (TextureKey, u32)> + '_ {
-        let count = if self.sampled { self.view.levels } else { 1 };
-        (self.view.mip..self.view.mip + count).map(|mip| (self.key, mip))
+    /// Each of its mip levels the program may read.
+    fn levels_read(&self) -> impl Iterator<Item = Subresource> + '_ {
+        self.levels(if self.any_level { self.view.levels } else { 1 })
     }
 }
 
@@ -261,6 +351,23 @@ impl GivenImage {
 /// (`Hatch::TextureLoadAssumed`).
 fn any_loaded<'a>(images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
     images.into_iter().any(|image| image.views.is_some())
+}
+
+/// Whether a sample that picks its levels reads one of `images`
+/// (`Hatch::SampleFootprintAssumed`).
+fn any_sampled<'a>(images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
+    images.into_iter().any(|image| image.sampled)
+}
+
+/// Those of `images`, one for each of `uses`, whose texels the program
+/// reads: an atomic reads the texel it writes.
+fn texels_read<'a>(
+    uses: &'a [ImageUse],
+    images: &'a [Option<GivenImage>],
+) -> impl Iterator<Item = &'a GivenImage> {
+    let named = uses.iter().zip(images);
+    let read = named.filter(|(used, _)| !used.stored || used.texels == Texels::Counted);
+    read.filter_map(|(_, given)| given.as_ref())
 }
 
 /// The T# words of `images`, as [`give_images`] takes them.
@@ -290,8 +397,53 @@ impl Work<'_> {
     }
 }
 
-/// The waves buffer of a mesh draw and its passes.
+/// What a mesh draw's passes need past a draw's arguments
+/// ([`MeshArguments`]): the `waves` buffer and each pass.
 type Passes = (ID3D12Resource, Vec<MeshPass>);
+
+/// A region of title memory a draw's waves read
+/// ([`DrawResolver::read_region`]): the GPU address of its first dword and
+/// its header. One of 0 dwords is none, and its address is not used.
+type ReadRegion = (u64, Region);
+
+/// Its title address and bytes.
+fn read_span(&(_, region): &ReadRegion) -> (u64, u64) {
+    (region.base, u64::from(region.dwords) * DWORD_BYTES)
+}
+
+/// The memory a draw's wide entries are given
+/// ([`DrawResolver::given_regions`]).
+struct WideGiven {
+    /// The regions, and where the walk over each of `buffers` ended.
+    walked: WalkedRegions<ReadRegion>,
+    /// How many of the first regions answer a 32-bit address.
+    low: usize,
+    /// The buffers the tables' named slots hold.
+    buffers: Vec<SlotBuffer>,
+    /// The region the draw's vertices store to, and its place among the
+    /// regions.
+    written: Option<(usize, WrittenRegion)>,
+}
+
+/// What a draw's vertices store by: their launch's SGPRs, where the V# of the
+/// buffer lies, and whether their entry learns (`DrawFacts::learns`).
+type Stores<'a> = (&'a [(u8, u32)], &'a BufferSite, bool);
+
+/// The held commits draws' stops named, as the draws of an execute read them
+/// ([`DrawResolver::draws_table`]).
+#[derive(Clone)]
+struct DrawsTable {
+    /// What each binds.
+    bound: DrawsLearned,
+    /// The header of each view, in order.
+    headers: Arc<[Region]>,
+    /// The same, base and bytes, which the address a stop reports is judged
+    /// against.
+    spans: Arc<[(u64, u64)]>,
+    /// The twins let go of ([`title_memory::Held::twins_let_go`]) when it was
+    /// made.
+    twins_let_go: usize,
+}
 
 /// The first real resolver: it shares the heaps' regions and draw
 /// pipelines, and owns the targets and the two rings.
@@ -337,6 +489,13 @@ struct Inner {
     // presents (`Hatch::PresentFallback`); take it from the present-like
     // call (queue slot 32) once that is read.
     shown: Option<TextureKey>,
+    /// The times of [`DrawResolver::given_regions`], for the run's measure
+    /// line.
+    draw_regions: StageTime,
+    /// The times a draw's or dispatch's T# was found and read
+    /// ([`DrawResolver::t_sharp`]), or refused, its texture not counted
+    /// (docs/shader-draw-form.md §12.4 step 108).
+    t_sharps: StageTime,
     /// Each view of a texture, or `None` when it could not be made.
     views: HashMap<(TextureKey, TargetView), Option<View>>,
     launch: Ring,
@@ -356,9 +515,10 @@ struct Inner {
     /// step 49): the line's head, and the buffer's address, bytes and
     /// record bytes ([`record_bytes`]).
     summaries: Vec<(String, u64, u64, usize)>,
-    /// The view heap records a dumped compute program's first made
-    /// dispatch may index by its root constants, read there: the program,
-    /// its heap and its constants ([`DrawResolver::log_heap_records`]).
+    /// The view heap records that the first made draw of a description, or
+    /// dispatch of a dumped compute program, may index by its root
+    /// constants, read there: which, its heap and its constants
+    /// ([`DrawResolver::log_heap_records`]).
     heap_reads: Vec<(Subject, ViewHeap, BTreeMap<u32, Vec<u32>>)>,
     /// The executes run, the fence the rings close and retire with.
     executes: u64,
@@ -398,18 +558,33 @@ struct Inner {
     /// The held commits a heap record's walk could not open, skipped for
     /// a while (docs/shader-draw-form.md §12.4 step 52).
     heap_opens_refused: RefusedOpens,
-    /// The held commits each compute program's stops named
-    /// (docs/shader-draw-form.md §12.4 step 56).
+    /// The held commits the walk over a wide draw's named buffers could
+    /// not open to read, skipped for a while (docs/shader-draw-form.md
+    /// §12.4 steps 86 and 93): apart from `heap_opens_refused`, as a commit
+    /// without unordered access fails only a dispatch.
+    read_opens_refused: RefusedOpens,
+    /// The held commits each compute program's stops named, and those draws'
+    /// did (docs/shader-draw-form.md §12.4 steps 56 and 134).
     learned: LearnedCommits,
-    /// Whether a compute dispatch is given none of them
+    /// Whether a compute dispatch or a draw is given none of them
     /// (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`); reports are still read.
     no_learned: bool,
-    /// The run's learned regions so far, for the totals line.
+    /// The run's learned regions of dispatches so far, for the totals line.
     learned_counts: LearnedCounts,
     /// `learned_counts`' total when its line was last printed.
     learned_logged: u64,
-    /// Dispatches whose report taught their program a commit since the
-    /// last [`Resolve::learned_from_stop`] (`Hatch::RegionLearnedFromStop`).
+    /// The run's learned commits of draws so far, for a line of their own.
+    draws_learned: LearnedCounts,
+    /// `draws_learned`' total when that line was last printed.
+    draws_learned_logged: u64,
+    /// What draws that learn read since the last [`Resolve::ran`]; `None`
+    /// before the first.
+    draws_table: Option<DrawsTable>,
+    /// The base and bytes of each commit kept for draws that is still held,
+    /// once a draw whose vertices store asked for them since then.
+    draws_spans: Option<Arc<[(u64, u64)]>>,
+    /// Reports that taught a program or the draws a commit since the last
+    /// [`Resolve::learned_from_stop`] (`Hatch::RegionLearnedFromStop`).
     learned_unreported: u64,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
@@ -418,12 +593,14 @@ struct Inner {
     /// what a T# names there, as the title may lay several resources over
     /// one address in turn.
     by_address: HashMap<u64, TextureKey>,
-    /// The mip levels of the textures a made draw drew to or a made dispatch
-    /// stored to.
-    written: HashSet<(TextureKey, u32)>,
+    /// The mip levels and slices of the textures a made draw drew to or a
+    /// made draw or dispatch stored to.
+    written: HashSet<Subresource>,
     /// The views of the image heap given out since the last
     /// [`Resolve::ran`], from its first.
     image_views: usize,
+    /// Those of [`DRAWS_TABLE_VIEWS`].
+    draws_views: usize,
     /// Made draws still to probe (`ANACONDA_DRAW_PROBE`), and how many
     /// were.
     probes_left: u64,
@@ -560,7 +737,10 @@ impl DrawResolver {
         )?;
         // A table spans its root signature's ranges, inside the heap also
         // where it is the last and shorter.
-        let images = shader_visible_heap(&device, (IMAGE_VIEWS + TABLE_VIEWS) as u32)?;
+        let images = shader_visible_heap(
+            &device,
+            (IMAGE_VIEWS + DRAWS_TABLE_VIEWS + VIEWS_PAST) as u32,
+        )?;
         // SAFETY: a live device.
         let image_step = unsafe {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -578,6 +758,8 @@ impl DrawResolver {
                 textures: HashMap::new(),
                 states: HashMap::new(),
                 shown: None,
+                draw_regions: StageTime::default(),
+                t_sharps: StageTime::default(),
                 views: HashMap::new(),
                 launch,
                 compute_launch,
@@ -596,15 +778,21 @@ impl DrawResolver {
                 no_heap_records: false,
                 heap_reads_timed: (0, 0, Duration::ZERO, Duration::ZERO),
                 heap_opens_refused: RefusedOpens::default(),
+                read_opens_refused: RefusedOpens::default(),
                 learned: LearnedCommits::new(),
                 no_learned: false,
                 learned_counts: LearnedCounts::default(),
                 learned_logged: 0,
+                draws_learned: LearnedCounts::default(),
+                draws_learned_logged: 0,
+                draws_table: None,
+                draws_spans: None,
                 learned_unreported: 0,
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
                 written: HashSet::new(),
                 image_views: 0,
+                draws_views: 0,
                 probes_left: 0,
                 probed: 0,
                 probed_descriptions: HashSet::new(),
@@ -664,10 +852,11 @@ impl DrawResolver {
         self.inner.lock().unwrap().no_heap_records = true;
     }
 
-    /// Gives a compute dispatch no region learned from an earlier stop, as
-    /// before docs/shader-draw-form.md §12.4 step 56
-    /// (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`), to compare against; the wide
-    /// entry still reports the address and the lines still say it.
+    /// Gives a compute dispatch or a draw no commit learned from an earlier
+    /// stop, as a region or in its table, as before docs/shader-draw-form.md
+    /// §12.4 step 56 (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`), to compare
+    /// against; the entries still report the address and the lines still say
+    /// it.
     pub fn give_no_learned_regions(&self) {
         self.inner.lock().unwrap().no_learned = true;
     }
@@ -692,6 +881,29 @@ impl DrawResolver {
         let inner = self.inner.lock().unwrap();
         let key = inner.shown?;
         inner.texture_in(key)
+    }
+
+    /// The times draws were given their lists of regions, or refused by
+    /// them, without waiting: `None` while the resolver is at work.
+    pub fn draw_regions(&self) -> Option<StageTime> {
+        if_free(&self.inner, |inner| inner.draw_regions)
+    }
+
+    /// The times a T# was found and read, or refused, without waiting, as
+    /// [`DrawResolver::draw_regions`].
+    pub fn t_sharps(&self) -> Option<StageTime> {
+        if_free(&self.inner, |inner| inner.t_sharps)
+    }
+
+    /// What compute programs learned from their stops and dispatches were
+    /// given for it, without waiting, as [`DrawResolver::draw_regions`].
+    pub fn learned_counts(&self) -> Option<LearnedCounts> {
+        if_free(&self.inner, |inner| inner.learned_counts)
+    }
+
+    /// The same of draws and the tables they share.
+    pub fn draws_learned_counts(&self) -> Option<LearnedCounts> {
+        if_free(&self.inner, |inner| inner.draws_learned)
     }
 
     /// The descriptor of `target`'s view, made with its texture at first
@@ -768,36 +980,35 @@ impl DrawResolver {
 
     /// What a program of `what` is given for each image of `uses`, in order:
     /// what the T# holds that its waves load there, by their launch `sgprs`
-    /// and memory `regions`. It reads one in the legacy state `read`. One
+    /// and memory `regions`, with how many of the first of them answer a
+    /// 32-bit address. It reads one in the legacy state `read`. One
     /// not given, logged the first time, stops only the lanes that reach it.
     fn images(
         &self,
         what: Subject,
         uses: &[ImageUse],
         sgprs: &[(u8, u32)],
-        regions: &[Region],
+        (regions, low): ([&[Region]; 2], usize),
         read: u32,
     ) -> Vec<Option<GivenImage>> {
-        let spans = regions
-            .iter()
-            .map(|region| (region.base, u64::from(region.dwords) * DWORD_BYTES));
         let given = |image: &ImageUse| {
-            let at = image_address(sgprs, image.site, spans.clone())
-                .ok_or_else(|| format!("{:?} is in no memory region it has", image.site))?;
-            let (_, words) = self
-                .title_dwords::<T_DWORDS>(at)
-                .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
+            let started = Instant::now();
+            let t_sharp = self.t_sharp(&image.site, sgprs, regions, low);
+            let took = started.elapsed();
+            self.inner.lock().unwrap().t_sharps.add(took);
+            let (at, words) = t_sharp?;
             let used = if image.stored {
                 STATE_UNORDERED_ACCESS
             } else {
                 read
             };
-            let used = (used, image.sampled);
+            let levels = [image.sampled, image.levels];
+            let used = (used, levels, image.shape, image.texels);
             let named = self.image_named(&mut self.inner.lock().unwrap(), at, words, used);
             self.with_levels_loaded(at, named?)
         };
         let said = |image: &ImageUse, why: String| {
-            let key = Said::ImageNotGiven(what, *image);
+            let key = Said::ImageNotGiven(what, image.clone());
             if self.inner.lock().unwrap().said.first_time(key) {
                 eprintln!("[graphics] resolve: {what}: {image:?} not given: {why}");
             }
@@ -807,14 +1018,41 @@ impl DrawResolver {
             .collect()
     }
 
-    /// The image the T# `words`, read at `at`, names, or why a shader that
-    /// uses it in the legacy state `used` cannot; `by_sample` says whether
-    /// one of its `image_sample`s reads it. The texture last bound,
-    /// cleared, stored to or put in unordered access at the T#'s address
-    /// comes first; where there is none or the T# is not one of it, what
-    /// the newest texture view the title made there is of. A store makes its
-    /// texture. One of a view at an address is not loaded yet
-    /// ([`DrawResolver::with_levels_loaded`]).
+    /// The title address of the T# at `site` and its words, read there, for a
+    /// wave launched with `sgprs` and given `regions`, its own and then its
+    /// learned commits, as [`DrawResolver::images`] says, or why there are
+    /// none.
+    // shortcut: a load two T#s of a draw share is read for each; keep a
+    // draw's dwords once the `T#s` time on the measure line asks for it.
+    fn t_sharp(
+        &self,
+        site: &ImageSite,
+        sgprs: &[(u8, u32)],
+        regions: [&[Region]; 2],
+        low: usize,
+    ) -> Result<(u64, [u32; T_DWORDS]), String> {
+        let spans = regions
+            .into_iter()
+            .flatten()
+            .map(|region| (region.base, u64::from(region.dwords) * DWORD_BYTES));
+        let read = |at, count| self.title_words(at, count).map(|(_, dwords)| dwords);
+        let at = image_address(sgprs, site, spans, low, read)?;
+        let (_, words) = self
+            .title_dwords(at)
+            .map_err(|why| format!("the T# at {at:#x}: {why}"))?;
+        Ok((at, words))
+    }
+
+    /// The image the T# `words`, read at `at`, names, or why a shader that uses
+    /// it in the legacy state `used`, as an image of `shape` and of `texels`,
+    /// cannot; `by_sample` and `any_level` are its `sampled` and `any_level`.
+    /// The texture last bound, cleared, stored to or put in unordered access at
+    /// the T#'s address comes first; where there is none or the T# is not one
+    /// of it, what the newest texture view the title made there is of. A store
+    /// makes its texture. One of a view at an address is not loaded yet
+    /// ([`DrawResolver::with_levels_loaded`]). A view of no resource is given
+    /// whatever lies at address 0, and no sample of it assumes a footprint, as
+    /// each texel it may read is 0.
     // shortcut: a view counts from the call that made it, not from its
     // place in the title's lists, so an older resource's T# still to be
     // replayed finds the newer one; note views in list order once a run
@@ -824,13 +1062,33 @@ impl DrawResolver {
         inner: &mut Inner,
         at: u64,
         words: [u32; T_DWORDS],
-        (used, by_sample): (u32, bool),
+        (used, [by_sample, any_level], shape, texels): (u32, [bool; 2], Shape, Texels),
     ) -> Result<GivenImage, String> {
         let named = image_base(words);
         let refused = |why: &dyn Display| format!("the T# at {at:#x} for {named:#x}: {why}");
+        // The program declares a texture of its own shape, and a view of
+        // another is none of it.
+        let of_shape = |of: Shape| match of == shape {
+            true => Ok(()),
+            false => Err(refused(&format_args!(
+                "the T# is of shape {of:?}, and the shader's image of shape {shape:?}"
+            ))),
+        };
+        if let Some(of) = null_shape(words) {
+            of_shape(of)?;
+            return Ok(GivenImage {
+                words,
+                key: None,
+                view: null_view(shape),
+                sampled: false,
+                any_level,
+                texture: None,
+                views: None,
+            });
+        }
         let stores = used == STATE_UNORDERED_ACCESS;
         let view = if stores { stored } else { sampled };
-        let view_of = |key: TextureKey| view(words, named, &key.1).map(|view| (key, view));
+        let view_of = |key: TextureKey| view(words, named, &key.1, texels).map(|view| (key, view));
         let target = inner.by_address.get(&named).map(|&key| view_of(key));
         let newest = self.viewed.lock().unwrap().newest.get(&named).copied();
         let (key, view) = match (target, newest) {
@@ -839,18 +1097,27 @@ impl DrawResolver {
             (Some(Err(why)), None) => return Err(refused(&why)),
             (None, None) => return Err(refused(&"the title made no view there")),
         };
+        of_shape(view.shape)?;
         if newest.is_some_and(|viewed| viewed.at_address() && viewed_key(&viewed) == key) {
             if stores {
                 return Err(refused(
                     &"the title views memory there, no resource to store to",
                 ));
             }
+            // A T# of a resource the title laid there may name its one slice
+            // so.
+            if shape != Shape::Plane {
+                return Err(refused(
+                    &"the title views memory there, and only a 2D image is loaded from it",
+                ));
+            }
             let views = self.viewed.lock().unwrap().at_address.get(&named).copied();
             return Ok(GivenImage {
                 words,
-                key,
+                key: Some(key),
                 view,
                 sampled: by_sample,
+                any_level,
                 texture: None,
                 views,
             });
@@ -875,9 +1142,10 @@ impl DrawResolver {
         };
         Ok(GivenImage {
             words,
-            key,
+            key: Some(key),
             view,
             sampled: by_sample,
+            any_level,
             texture,
             views: None,
         })
@@ -886,10 +1154,10 @@ impl DrawResolver {
     /// `image`, of the T# read at `at`, with its texture loaded from title
     /// memory where the title views it at an address, or why it cannot be.
     fn with_levels_loaded(&self, at: u64, image: GivenImage) -> Result<GivenImage, String> {
-        let Some(views) = image.views else {
+        let (Some(views), Some((_, desc, _))) = (image.views, image.key) else {
             return Ok(image);
         };
-        let (address, (_, desc, _)) = (image_base(image.words), image.key);
+        let address = image_base(image.words);
         let levels = (desc, image.view.mip, image.view.levels);
         let texture = self.loaded.lock().unwrap().levels(address, levels, views);
         let texture =
@@ -903,7 +1171,7 @@ impl DrawResolver {
     /// The table of `images`, one for each of `uses` in order, in the image
     /// heap until the next [`Resolve::ran`]: the GPU handle to bind it by,
     /// or `None` for a program that names none. One not given gets a null
-    /// view, which no lane reads.
+    /// view of the shape its use has, which no lane reads.
     // shortcut: every draw makes its views anew; keep each in a heap of its
     // own and copy it here once a run shows the calls cost a frame.
     fn image_table(
@@ -916,35 +1184,192 @@ impl DrawResolver {
         if uses.is_empty() {
             return Ok(None);
         }
-        let stored = uses.iter().filter(|image| image.stored).count();
-        let (read, stored) = images.split_at(images.len() - stored);
-        // Every writable view of a bound table must be one, null or not
-        // (D3D12's resource binding tier 2).
-        let views = if stored.is_empty() {
-            read.len()
-        } else {
-            TABLE_VIEWS
+        let views = match uses.iter().any(|image| image.stored) {
+            true => TABLE_VIEWS,
+            false => uses.len(),
         };
-        let first = inner.image_views;
-        if first + views > IMAGE_VIEWS {
-            return Err(inner.arguments_refused(what, ArgumentsRefusal::ImageHeap));
+        let first = inner.views_taken(what, views)?;
+        for (n, stored, texture, view) in table_views(uses, images) {
+            let handle = self.view_at(first + n);
+            // SAFETY: the texture, the description and the heap slot outlive
+            // the call; `sampled` and `stored` took only a format the
+            // texture's family views, a shape it has, and levels and slices
+            // inside it, and one stored to is in unordered access, which it
+            // then allows.
+            unsafe {
+                if stored {
+                    let desc = stored_desc(&view);
+                    (self.device).CreateUnorderedAccessView(texture, None, Some(&desc), handle);
+                } else {
+                    let desc = read_desc(&view);
+                    (self.device).CreateShaderResourceView(texture, Some(&desc), handle);
+                }
+            }
         }
-        inner.image_views += views;
+        Ok(Some(self.table_at(first)))
+    }
+
+    /// Where view `n` of the image heap is written.
+    fn view_at(&self, n: usize) -> D3D12_CPU_DESCRIPTOR_HANDLE {
         // SAFETY: a live heap.
         let start = unsafe { self.images.GetCPUDescriptorHandleForHeapStart() };
-        let place = |n: usize| D3D12_CPU_DESCRIPTOR_HANDLE {
-            ptr: start.ptr + (first + n) * self.image_step,
-        };
-        for (n, image) in read.iter().enumerate() {
-            read_view(&self.device, image.as_ref(), place(n));
+        D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: start.ptr + n * self.image_step,
         }
-        for n in read.len().max(IMAGES_READ)..views {
-            let image = stored.get(n - IMAGES_READ).and_then(Option::as_ref);
-            stored_view(&self.device, image, place(n));
-        }
-        // SAFETY: as above.
+    }
+
+    /// The GPU handle of a table from view `first` of the image heap on.
+    fn table_at(&self, first: usize) -> u64 {
+        // SAFETY: a live heap.
         let start = unsafe { self.images.GetGPUDescriptorHandleForHeapStart() };
-        Ok(Some(start.ptr + (first * self.image_step) as u64))
+        start.ptr + (first * self.image_step) as u64
+    }
+
+    /// The table learned commits are read through, from view `first` of the
+    /// image heap on: a raw view of the base and bytes of each of `views`,
+    /// which lie in its commit, in order, by its GPU handle. With none it
+    /// still gives a handle, as the root signature declares the table.
+    // shortcut: every dispatch makes its views anew; keep a program's for
+    // the execute once a run's `tables` time asks for it.
+    fn commit_table(&self, first: usize, views: &[(&Opened, (u64, u64))]) -> u64 {
+        for (n, &(commit, span)) in views.iter().enumerate() {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: commit.offset(span.0) / DWORD_BYTES,
+                        NumElements: commit_region(span).dwords,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            let handle = self.view_at(first + n);
+            // SAFETY: the buffer, the description and the heap slot outlive
+            // the call; the commit lies inside the buffer from `at`, which
+            // is a multiple of the 64 KiB a buffer or a pool page is placed
+            // at, so of a raw view's 16 bytes, and so does a view's start in
+            // it.
+            unsafe { (self.device).CreateShaderResourceView(&commit.buffer, Some(&desc), handle) };
+        }
+        self.table_at(first)
+    }
+
+    /// The learned `commits` `what`'s dispatch, given the regions `given`,
+    /// reads through its table ([`learned_table`]), each opened for reading
+    /// as a draw's regions are. One that shares a pool page with a region
+    /// given, or that does not open, is left out and said once: a wave that
+    /// loads from it stops. The execute holds the replay lock, which the
+    /// free of any held commit takes, so none of them changes from its
+    /// lookup to the GPU's read but as a region given may.
+    fn learned_opened(
+        &self,
+        what: Subject,
+        commits: Vec<HeldCommit>,
+        given: &[GivenRegion<WritableRegion>],
+    ) -> Vec<Opened> {
+        let regions: Vec<_> = {
+            let held = self.held.lock().unwrap();
+            let at = |g: &GivenRegion<WritableRegion>| held.commit_of(g.region.base);
+            given.iter().filter_map(at).collect()
+        };
+        let table = learned_table(commits, &regions);
+        for commit in table.aliased {
+            let mut inner = self.inner.lock().unwrap();
+            let said = inner.said.first(Said::LearnedCommit(commit.base), |key| {
+                format!(
+                    "{what}: {key}+{:#x} not given: a region its dispatch may write lies over the same pool pages {:?}",
+                    commit.len, commit.pages
+                )
+            });
+            if let Some(line) = said {
+                eprintln!("[graphics] resolve: {line}");
+            }
+        }
+        let commits = table.commits.iter();
+        commits.filter_map(|c| self.learned_commit(c)).collect()
+    }
+
+    /// A learned commit opened for reading; `None`, said once, for one that
+    /// does not open.
+    fn learned_commit(&self, commit: &HeldCommit) -> Option<Opened> {
+        let open = || self.read_opened(commit.base);
+        self.walked_region(
+            commit.base,
+            |i| &mut i.read_opens_refused,
+            Said::LearnedCommit,
+            open,
+        )
+        .ok()
+    }
+
+    /// The held commits that stops of draws named, for the entries of `what`
+    /// that learn (docs/shader-draw-form.md §12.4 step 134): one table for
+    /// the draws of an execute, whatever regions each is given, as draws
+    /// write no region but the one their vertices store to, whose reads
+    /// beside the store `Hatch::VertexStoreAssumed` counts. Made again once a
+    /// twin was let go of: work recorded since writes the title's memory under
+    /// it, where later draws must read. Takes the held lock, then `inner`,
+    /// never both.
+    fn draws_table(&self, what: Subject) -> Result<DrawsTable, Unresolved> {
+        // Before any commit opens, so a twin let go of meanwhile has the next
+        // draw make it again.
+        let twins_let_go = self.held.lock().unwrap().twins_let_go();
+        let learned = {
+            let inner = self.inner.lock().unwrap();
+            let made = inner.draws_table.as_ref();
+            if let Some(table) = made.filter(|table| table.twins_let_go == twins_let_go) {
+                return Ok(table.clone());
+            }
+            inner.learned_by(Learner::Draws)
+        };
+        let started = Instant::now();
+        let (commits, forgotten) = {
+            let held = self.held.lock().unwrap();
+            held_commits(&learned, |at| held.commit_of(at))
+        };
+        let opened: Vec<_> = (commits.iter())
+            .filter_map(|commit| self.learned_commit(commit))
+            .collect();
+        let spans: Vec<_> = opened.iter().map(Opened::span).collect();
+        let mut inner = self.inner.lock().unwrap();
+        for base in forgotten {
+            inner.learned.forget(Learner::Draws, base);
+        }
+        // With no room left a table leaves commits out and refuses no draw:
+        // most draws reach none of them.
+        let room = DRAWS_TABLE_VIEWS - inner.draws_views;
+        let DrawsViews { views, left_out } = draws_views(&spans, DRAWS_LEARNED.min(room));
+        let of: Vec<_> = views.iter().map(|&(n, span)| (&opened[n], span)).collect();
+        let table = self.commit_table(IMAGE_VIEWS + inner.draws_views, &of);
+        inner.draws_views += of.len();
+        let spans: Arc<[_]> = views.iter().map(|&(_, span)| span).collect();
+        let headers: Arc<[_]> = spans.iter().map(|&span| commit_region(span)).collect();
+        let at = inner
+            .launch
+            .write(&learned_list(&headers, DRAWS_LEARNED))
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::LaunchRing))?;
+        let list = inner.launch.address + at;
+        let commit_at = |(commit, _): &(&Opened, _)| commit.gpu_address(commit.base);
+        let mut read: Vec<_> = of.iter().map(commit_at).collect();
+        // Once a commit of several views.
+        read.dedup();
+        let counts = &mut inner.draws_learned;
+        counts.left_out += (commits.len() - opened.len() + left_out) as u64;
+        if !views.is_empty() {
+            counts.table(views.len(), started.elapsed(), Duration::ZERO);
+        }
+        let read = read.into();
+        let made = DrawsTable {
+            bound: DrawsLearned { table, list, read },
+            headers,
+            spans,
+            twins_let_go,
+        };
+        inner.draws_table = Some(made.clone());
+        Ok(made)
     }
 
     /// Logs, once per description, each table `draw` binds: the committed
@@ -1036,11 +1461,11 @@ impl DrawResolver {
         eprintln!("[graphics] resolve: {line}");
     }
 
-    /// Logs compute program `program`'s dispatch refused `Memory` for
+    /// Logs a dispatch or mesh draw of `subject` refused `Memory` for
     /// `why`, the first time it is refused for that reason.
-    fn memory_refused_once(&self, program: usize, why: RegionRefusal) {
+    fn memory_refused_once(&self, subject: Subject, why: RegionRefusal) {
         let mut inner = self.inner.lock().unwrap();
-        if let Some(line) = inner.said.memory_refused(program, why) {
+        if let Some(line) = inner.said.memory_refused(subject, why) {
             eprintln!("[graphics] resolve: {line}");
         }
     }
@@ -1092,10 +1517,12 @@ impl DrawResolver {
         }
     }
 
-    /// Logs, after the first made dispatch of a dumped `what` whose launch
-    /// names the view `heap`, the heap records its root `constants` may
+    /// Logs, after the first made draw of a description or dispatch of a
+    /// dumped compute program, `what`, whose launch names the view `heap`,
+    /// the heap records its root `constants` may
     /// index ([`heap_records`]): each one's raw dwords and whether the host
-    /// wrote it (docs/shader-draw-form.md §12.4 step 49). Read unordered with the
+    /// wrote it (docs/shader-draw-form.md §12.4 steps 49 and 104). Read
+    /// unordered with the
     /// title, evidence only. Takes the held lock, so not under `inner`.
     fn log_heap_records(&self, what: Subject, heap: ViewHeap, constants: &BTreeMap<u32, Vec<u32>>) {
         let records = heap.bytes / DESCRIPTOR_BYTES as u64;
@@ -1111,7 +1538,7 @@ impl DrawResolver {
             })
             .collect();
         eprintln!(
-            "[graphics] resolve: {what}: first made dispatch: view heap {} records by root constant: [{}], {more} more not read (evidence)",
+            "[graphics] resolve: {what}: first made: view heap {} records by root constant: [{}], {more} more not read (evidence)",
             heap_span(heap),
             said.join("; ")
         );
@@ -1141,11 +1568,7 @@ impl DrawResolver {
                     continue;
                 }
             };
-            let mut bytes = [0u8; DESCRIPTOR_BYTES];
-            for (to, dword) in bytes.chunks_exact_mut(4).zip(dwords) {
-                to.copy_from_slice(&dword.to_le_bytes());
-            }
-            match BufferView::from_descriptor(&bytes) {
+            match BufferView::from_descriptor(&descriptor_bytes(dwords)) {
                 Some(view) => buffers.push(HeapBuffer { index, view }),
                 None => not_taken.push(NotTaken::NoHostRecord(index, dwords)),
             }
@@ -1154,31 +1577,52 @@ impl DrawResolver {
     }
 
     /// [`DrawResolver::writable_region`] for a heap record's walk
-    /// (docs/shader-draw-form.md §12.4 step 52): a held commit that could
-    /// not be given is skipped for a while ([`RefusedOpens`]), as each try
-    /// checks every page of its allocation, and why is said once a
-    /// commit. Takes the held lock, then `inner`, never both.
-    fn heap_record_region(&self, at: u64) -> Result<WritableRegion, ()> {
-        let Some(commit) = self.held.lock().unwrap().region_of(at) else {
-            return Err(());
+    /// (docs/shader-draw-form.md §12.4 step 52), and for the region a draw's
+    /// vertices store to (step 130).
+    fn heap_record_region(&self, at: u64) -> Result<WritableRegion, RegionRefusal> {
+        let open = || self.writable_region(at);
+        self.walked_region(
+            at,
+            |i| &mut i.heap_opens_refused,
+            Said::HeapRecordCommit,
+            open,
+        )
+    }
+
+    /// The region `open` gives at `at`, for a walk over a buffer's span: a
+    /// held commit that could not be given is skipped for a while
+    /// (`refused`), as each try checks every page of its allocation, and
+    /// why is said once a commit, keyed by `key`. Takes the held lock,
+    /// then `inner`, never both.
+    fn walked_region<R>(
+        &self,
+        at: u64,
+        refused: fn(&mut Inner) -> &mut RefusedOpens,
+        key: fn(u64) -> Said,
+        open: impl FnOnce() -> Result<R, RegionRefusal>,
+    ) -> Result<R, RegionRefusal> {
+        let (commit, committed) = {
+            let held = self.held.lock().unwrap();
+            let commit = held.region_of(at).ok_or(RegionRefusal::NotHeld(at))?;
+            (commit, held.last_committed(commit.0))
         };
-        if !self
-            .inner
-            .lock()
-            .unwrap()
-            .heap_opens_refused
-            .try_now(commit)
-        {
-            return Err(());
+        if !refused(&mut self.inner.lock().unwrap()).try_now(commit, committed) {
+            return Err(RegionRefusal::NotOpened(format!(
+                "the commit {:#x}+{:#x} did not open before and is skipped for a while",
+                commit.0, commit.1
+            )));
         }
-        self.writable_region(at).map_err(|why| {
+        open().inspect_err(|why| {
             let mut inner = self.inner.lock().unwrap();
-            inner.heap_opens_refused.failed(commit);
-            if inner.said.first_time(Said::HeapRecordCommit(commit.0)) {
-                eprintln!(
-                    "[graphics] resolve: heap record commit {:#x}+{:#x} not given: {why}; skipped for its next {SKIPPED_TRIES} tries",
-                    commit.0, commit.1
-                );
+            refused(&mut inner).failed(commit, committed);
+            let said = inner.said.first(key(commit.0), |key| {
+                format!(
+                    "{key}+{:#x} not given: {why}; skipped for its next {SKIPPED_TRIES} tries",
+                    commit.1
+                )
+            });
+            if let Some(line) = said {
+                eprintln!("[graphics] resolve: {line}");
             }
         })
     }
@@ -1240,8 +1684,8 @@ impl DrawResolver {
         eprintln!("[graphics] resolve: {line}");
     }
 
-    /// The region of title memory at `address` opened for a dispatch to
-    /// write, or why not: no region holds it, it cannot be opened, it is
+    /// The region of title memory at `address` opened for a dispatch or a
+    /// draw's vertices to write, or why not: no region holds it, it cannot be opened, it is
     /// placed without unordered access, or it is over 4 GiB.
     fn writable_region(&self, address: u64) -> Result<WritableRegion, RegionRefusal> {
         let opened = self
@@ -1249,12 +1693,12 @@ impl DrawResolver {
             .opened_at(&self.device, address, Use::Write)
             .map_err(RegionRefusal::NotOpened)?
             .ok_or(RegionRefusal::NotHeld(address))?;
-        // A dispatch binds the whole buffer from its byte 0: a region that
+        // What writes binds the whole buffer from its byte 0: a region that
         // starts inside a buffer is refused, never written at a wrong place.
         if opened.at != 0 {
             return Err(RegionRefusal::NotOpened(format!(
                 "the region at {:#x} starts at byte {:#x} of its buffer, \
-                 and a dispatch writes from byte 0 only",
+                 and one is written from byte 0 only",
                 opened.base, opened.at
             )));
         }
@@ -1277,6 +1721,28 @@ impl DrawResolver {
         })
     }
 
+    /// The region of title memory at `address` opened for a draw's waves
+    /// to read, or why not: no region holds it, it cannot be opened, or it
+    /// is over 4 GiB.
+    fn read_region(&self, address: u64) -> Result<ReadRegion, RegionRefusal> {
+        let opened = self.read_opened(address)?;
+        let at = opened.gpu_address(opened.base);
+        Ok((at, commit_region(opened.span())))
+    }
+
+    /// As [`DrawResolver::read_region`], with its buffer.
+    fn read_opened(&self, address: u64) -> Result<Opened, RegionRefusal> {
+        let opened = self
+            .held
+            .opened_at(&self.device, address, Use::Read)
+            .map_err(RegionRefusal::NotOpened)?
+            .ok_or(RegionRefusal::NotHeld(address))?;
+        let (base, bytes) = (opened.base, opened.len);
+        region_dwords(bytes).ok_or(RegionRefusal::Over4GiB(Span { base, bytes }))?;
+        run_sections().access(address, 0, Access::GpuRead);
+        Ok(opened)
+    }
+
     /// The second region a draw of `description` is given (`memory1`):
     /// the GPU address of its dwords and its header, opened at the table
     /// handle `address` ([`table_address`]). `None` with no table, when
@@ -1290,46 +1756,184 @@ impl DrawResolver {
         description: usize,
         address: Option<u64>,
         first: Region,
-    ) -> Option<(u64, Region)> {
+    ) -> Option<ReadRegion> {
         let address = address?;
-        let opened = self.held.opened_at(&self.device, address, Use::Read);
-        match &opened {
-            Ok(Some(opened)) if opened.base == first.base => return None,
-            Ok(Some(opened)) => {
-                if let Some(dwords) = region_dwords(opened.len) {
-                    run_sections().access(address, 0, Access::GpuRead);
-                    return Some((
-                        opened.gpu_address(opened.base),
-                        Region {
-                            base: opened.base,
-                            dwords,
-                        },
-                    ));
-                }
-            }
-            _ => {}
+        let (base, len) = read_span(&(0, first));
+        if address.wrapping_sub(base) < len {
+            return None;
         }
-        // Keyed on the description, so another handle logs nothing more,
-        // and the reason is made only then.
-        if self
-            .inner
-            .lock()
-            .unwrap()
-            .said
-            .first_time(Said::SecondRegion(description))
-        {
-            let why = match opened {
-                Ok(Some(Opened { base, len, .. })) => {
-                    format!("the region {base:#x}+{len:#x} is over 4 GiB")
+        // Said once a description, so another handle logs nothing more.
+        self.read_region(address)
+            .inspect_err(|why| {
+                let key = Said::SecondRegion(description);
+                if self.inner.lock().unwrap().said.first_time(key) {
+                    eprintln!(
+                        "[graphics] resolve: description {description}: second memory region at the table {address:#x} not given: {why}"
+                    );
                 }
-                Ok(None) => "no region holds it".to_string(),
-                Err(e) => e,
-            };
+            })
+            .ok()
+    }
+
+    /// The memory the wide entries of `draw` are given to read
+    /// (docs/shader-draw-form.md §12.4 steps 86 and 93), at most
+    /// [`COMPUTE_REGIONS`] regions: its root view's (or fetched
+    /// vertex buffer's) and its first
+    /// table's, each of 0 dwords when it has none, then the view heap's when
+    /// its `launch` names the heap and neither holds its start (step 104),
+    /// then those of every
+    /// table the launch names ([`table_regions`]), then those of the
+    /// buffers the named `slots` hold ([`named_buffer_regions`]), the first
+    /// stage's before the pixel's own: past the most regions a pixel, or
+    /// its quad, stops and not a whole group. The heap's comes before any
+    /// buffer's, as its SGPR holds a low half, which a large buffer commit
+    /// could serve. The region the vertices store to, whose V# `written`
+    /// finds for waves launched with `sgprs`, comes after those of the
+    /// buffers based below 4 GiB and before every other buffer's. Refused as
+    /// [`Unresolved::Memory`], said once a description and reason.
+    /// Takes the held lock, then `inner`, never both.
+    fn given_regions(
+        &self,
+        draw: &Bindings,
+        launch: &Launch,
+        slots: &StageSlots,
+        written: Option<Stores<'_>>,
+        [root, table]: [ReadRegion; 2],
+    ) -> Result<WideGiven, Unresolved> {
+        let refused = |why| {
+            self.memory_refused_once(Subject::Description(draw.description), why);
+            Unresolved::Memory
+        };
+        let first = [(root, OpenedFor::RootView), (table, OpenedFor::Table)];
+        let first = first.map(|(region, opened_for)| GivenRegion { region, opened_for });
+        let tables = named_tables(&launch.sources, &slots.concat(), &draw.tables);
+        let given = table_regions(
+            first.to_vec(),
+            &tables,
+            named_view_heap(&launch.sources, draw.view_heap),
+            COMPUTE_REGIONS,
+            |at| self.read_region(at),
+            read_span,
+        )
+        .map_err(|refusal| refused(regions_refusal(refusal, read_span)))?;
+        // Read at replay, unordered with the title, as the GPU reads them.
+        let read = |at, descriptors| {
+            let words = self.title_words(at, descriptors * DESCRIPTOR_DWORDS);
+            words.map(|(_, words)| words)
+        };
+        let buffers = table_buffers(slots, &tables, read).map_err(|(table, why)| {
+            let why = TableRefusal::NotOpened(Box::new(RegionRefusal::NotOpened(why)));
+            refused(table_refusal(table, why))
+        })?;
+        // Before the walk opens its region to read, as a region written has
+        // no card copy to read instead ([`Use::Write`]). One given already,
+        // and the index buffer's, keep theirs for this draw, so its other
+        // stages read there what it held before: one of the two
+        // `Hatch::VertexStoreAssumed` counts.
+        let written = written.and_then(|site| {
+            let region = self.written_region(site, &given, &buffers);
+            region
+                .inspect_err(|why| self.written_not_given(draw.description, why))
+                .ok()
+        });
+        let (low, walked) = named_buffer_regions(
+            given,
+            (written.as_ref().map(|region| region.base), &buffers),
+            COMPUTE_REGIONS,
+            |at| self.held.lock().unwrap().region_of(at).is_some(),
+            |at| {
+                let open = || self.read_region(at);
+                self.walked_region(at, |i| &mut i.read_opens_refused, Said::SlotCommit, open)
+            },
+            read_span,
+        )
+        .map_err(|refusal| refused(regions_refusal(refusal, read_span)))?;
+        let written = written.and_then(|region| {
+            let mut given = walked.given.iter();
+            let place = given.position(|g| read_span(&g.region) == (region.base, region.len));
+            if place.is_none() {
+                let why = format!("the draw is given {COMPUTE_REGIONS} regions before it");
+                self.written_not_given(draw.description, &why);
+            }
+            place.map(|n| (n, region))
+        });
+        Ok(WideGiven {
+            walked,
+            low,
+            buffers,
+            written,
+        })
+    }
+
+    /// The region of title memory a draw's vertices store to
+    /// (docs/shader-draw-form.md §12.4 step 130): the held commit in which
+    /// the buffer starts whose V# `site` finds, for waves launched with
+    /// `sgprs` and given the regions `given`, then those of `buffers` and,
+    /// where their entry `learns`, the commits draws learned, opened to write.
+    /// Or why there is none, among them a V# in a descriptor whose last view
+    /// the host did not serve, which names another buffer than the title's.
+    /// Lanes that reach the store then stop, counted.
+    fn written_region(
+        &self,
+        (sgprs, site, learns): Stores<'_>,
+        given: &[GivenRegion<ReadRegion>],
+        buffers: &[SlotBuffer],
+    ) -> Result<WrittenRegion, String> {
+        let named: Vec<_> = {
+            let held = self.held.lock().unwrap();
+            let at = buffers.iter().map(|buffer| buffer.view.address);
+            at.filter_map(|at| held.region_of(at)).collect()
+        };
+        let learned = learns.then(|| self.draws_spans());
+        let named = named
+            .into_iter()
+            .chain(learned.iter().flat_map(|l| l.iter().copied()));
+        // A buffer's commit answers no 32-bit address here, which at worst
+        // finds no region.
+        let spans = given.iter().map(|g| read_span(&g.region)).chain(named);
+        let read = |at, count| self.title_words(at, count).map(|(_, dwords)| dwords);
+        let (base, from) = written_base(sgprs, site, spans, given.len(), read)?;
+        let mut from = from.into_iter();
+        if let Some(at) = from.find(|&at| self.descriptions.unserved(at)) {
+            return Err(format!(
+                "the host did not serve the last view made at {at:#x}"
+            ));
+        }
+        let region = self.heap_record_region(base);
+        let region = region.map_err(|why| why.to_string())?;
+        let (base, len) = written_span(&region);
+        let buffer = self.held.lock().unwrap().writer(&self.device, base)?;
+        Ok(WrittenRegion { buffer, base, len })
+    }
+
+    /// [`Inner::draws_spans`], found once an execute. Takes `inner`, then the
+    /// held lock, never both.
+    fn draws_spans(&self) -> Arc<[(u64, u64)]> {
+        let learned = {
+            let inner = self.inner.lock().unwrap();
+            if let Some(spans) = &inner.draws_spans {
+                return spans.clone();
+            }
+            inner.learned_by(Learner::Draws)
+        };
+        let spans: Arc<[_]> = {
+            let held = self.held.lock().unwrap();
+            let held = learned.iter().filter_map(|&at| held.region_of(at));
+            held.collect()
+        };
+        self.inner.lock().unwrap().draws_spans = Some(spans.clone());
+        spans
+    }
+
+    /// Says `why` the vertices of a draw of `description` are given no region
+    /// to store to, the first time.
+    fn written_not_given(&self, description: usize, why: &str) {
+        let key = Said::WrittenNotGiven(description);
+        if self.inner.lock().unwrap().said.first_time(key) {
             eprintln!(
-                "[graphics] resolve: description {description}: second memory region at the table {address:#x} not given: {why}"
+                "[graphics] resolve: description {description}: what its vertices store to is not given: {why}"
             );
         }
-        None
     }
 
     /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when
@@ -1384,7 +1988,7 @@ impl DrawResolver {
     }
 }
 
-/// A region of title memory a dispatch may write
+/// A region of title memory a dispatch or a draw's vertices may write
 /// ([`DrawResolver::writable_region`]).
 #[derive(Clone)]
 struct WritableRegion {
@@ -1397,14 +2001,16 @@ struct WritableRegion {
     dwords: u32,
 }
 
-impl WritableRegion {
-    /// Its title address and bytes, as a refusal names them.
-    fn span(&self) -> Span {
-        Span {
-            base: self.base,
-            bytes: self.len,
-        }
-    }
+/// Its title address and bytes.
+fn written_span(region: &WritableRegion) -> (u64, u64) {
+    (region.base, region.len)
+}
+
+/// The header of the commit at `base`, `len` bytes and not over 4 GiB
+/// ([`DrawResolver::read_opened`]).
+fn commit_region((base, len): (u64, u64)) -> Region {
+    let dwords = region_dwords(len).unwrap_or(0);
+    Region { base, dwords }
 }
 
 /// What the held commit at `at` is, as a table's or the view heap's
@@ -1429,9 +2035,16 @@ fn arena_said(held: &title_memory::Held, at: u64) -> String {
     format!("in commit {base:#x}+{len:#x}, {committed}, {open}")
 }
 
-/// The refusal a resolve line names for `refusal`, a [`heap_region`],
-/// [`table_regions`] or [`dispatch_regions`] one over writable regions.
-fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> RegionRefusal {
+/// The refusal a resolve line names for `refusal`, a [`table_regions`] or
+/// [`dispatch_regions`] one, of a dispatch or a draw.
+fn regions_refusal<R>(
+    refusal: RegionsRefusal<R, RegionRefusal>,
+    span: impl Fn(&R) -> (u64, u64),
+) -> RegionRefusal {
+    let span = |region: &R| {
+        let (base, bytes) = span(region);
+        Span { base, bytes }
+    };
     let named = |b: SlotBuffer| {
         let span = Span {
             base: b.view.address,
@@ -1441,27 +2054,32 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
     };
     match refusal {
         RegionsRefusal::Open(why) => why,
+        RegionsRefusal::HeapNotOpened { heap, why } => RegionRefusal::Heap {
+            heap: heap_span(heap),
+            why: Box::new(why),
+        },
         RegionsRefusal::PastMost { buffer, regions } => {
             let (buffer, parameter, slot) = named(buffer);
             RegionRefusal::PastMost {
                 buffer,
                 parameter,
                 slot,
-                regions: regions.iter().map(WritableRegion::span).collect(),
+                regions: regions.iter().map(span).collect(),
             }
         }
-        RegionsRefusal::Straddles { buffer, region } => {
+        RegionsRefusal::Straddles { buffer, at, why } => {
             let (buffer, parameter, slot) = named(buffer);
             RegionRefusal::Straddles {
                 buffer,
                 parameter,
                 slot,
-                region: region.span(),
+                at,
+                why: Box::new(why),
             }
         }
         RegionsRefusal::Shadowed { heap, region } => RegionRefusal::Shadowed {
             heap: heap_span(heap),
-            region: region.span(),
+            region: span(&region),
         },
         RegionsRefusal::HeapCarries { heap } => RegionRefusal::HeapCarries(heap_span(heap)),
         RegionsRefusal::TableNotOpened { table, why } => {
@@ -1469,10 +2087,10 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
         }
         RegionsRefusal::TablePastMost { table, regions } => table_refusal(
             table,
-            TableRefusal::PastMost(regions.iter().map(WritableRegion::span).collect()),
+            TableRefusal::PastMost(regions.iter().map(span).collect()),
         ),
         RegionsRefusal::TableShadowed { table, region } => {
-            table_refusal(table, TableRefusal::Shadowed(region.span()))
+            table_refusal(table, TableRefusal::Shadowed(span(&region)))
         }
         RegionsRefusal::TableCarries { table } => table_refusal(table, TableRefusal::Carries),
         RegionsRefusal::BufferShadowed { buffer, region } => {
@@ -1481,7 +2099,7 @@ fn regions_refusal(refusal: RegionsRefusal<WritableRegion, RegionRefusal>) -> Re
                 buffer,
                 parameter,
                 slot,
-                region: region.span(),
+                region: span(&region),
             }
         }
     }
@@ -1496,21 +2114,6 @@ fn table_refusal(table: NamedTable, why: TableRefusal) -> RegionRefusal {
         },
         parameter: table.parameter,
         why,
-    }
-}
-
-/// The refusal a resolve line names for a [`heap_region`] one: a region
-/// not opened at the view `heap`'s start says it was the heap's.
-fn heap_refusal(
-    heap: ViewHeap,
-    refusal: RegionsRefusal<WritableRegion, RegionRefusal>,
-) -> RegionRefusal {
-    match refusal {
-        RegionsRefusal::Open(why) => RegionRefusal::Heap {
-            heap: heap_span(heap),
-            why: Box::new(why),
-        },
-        other => regions_refusal(other),
     }
 }
 
@@ -1550,27 +2153,35 @@ fn heap_span(heap: ViewHeap) -> Span {
     }
 }
 
-/// The dwords a wave may read in a region of `len` bytes, or `None` when
-/// it is over 4 GiB: a 32-bit address names one byte only in a region of
-/// under 4 GiB (`anaconda_wave::memory::widened`).
-/// Where the vertex, pixel and geometry stop slots start in the piece at
-/// `stops` holding `slots` of each, in that order. A stage with no slots
-/// (no pixel entry, §12.4 step 27, or no geometry entry) gets the base:
-/// one past the slots before it may lie past the piece, and a root UAV
-/// must lie inside its buffer. Nothing reads it then.
-fn stage_stops(stops: u64, [vertex, pixel, geometry]: [usize; 3]) -> [u64; 3] {
-    let at = |before: usize, slots: usize| {
-        if slots == 0 {
-            stops
-        } else {
-            stops + before as u64 * DWORD_BYTES
-        }
-    };
-    [stops, at(vertex, pixel), at(vertex + pixel, geometry)]
+/// The dword each stage's `stops` buffer starts at in their piece, and the
+/// piece's dwords: each stage's `slots` in order, followed by
+/// [`MISS_DWORDS`] where the stage `reports` the address of a load it was not
+/// given.
+fn piece_parts(slots: [usize; 3], reports: [bool; 3]) -> ([usize; 3], usize) {
+    let mut end = 0;
+    let starts = std::array::from_fn(|stage| {
+        let start = end;
+        end += slots[stage] + if reports[stage] { MISS_DWORDS } else { 0 };
+        start
+    });
+    (starts, end)
+}
+
+/// The address of each stage's `stops` buffer in the piece at `stops`, where
+/// those of `slots` start at the dwords `starts` ([`piece_parts`]). A stage
+/// with no slots (no pixel entry, §12.4 step 27, or no geometry entry) gets
+/// the base: one past the slots before it may lie past the piece, and a root
+/// UAV must lie inside its buffer. Nothing reads it then.
+fn stage_stops(stops: u64, slots: [usize; 3], starts: [usize; 3]) -> [u64; 3] {
+    std::array::from_fn(|stage| match slots[stage] {
+        0 => stops,
+        _ => stops + starts[stage] as u64 * DWORD_BYTES,
+    })
 }
 
 /// The dwords of a region of `len` bytes as a dispatch is given them, or
-/// `None` over 4 GiB.
+/// `None` over 4 GiB: a 32-bit address names one byte only in a region of no
+/// more (`anaconda_wave::memory::widened`).
 pub(super) fn region_dwords(len: u64) -> Option<u32> {
     (len <= 1 << u32::BITS).then_some((len / DWORD_BYTES) as u32)
 }
@@ -1653,8 +2264,9 @@ impl Inner {
         texture
     }
 
-    /// Whether the program may read a mip level of one of `images` that
-    /// nothing made has written, nor was loaded from title memory.
+    /// Whether the program may read a mip level or slice of one of `images`
+    /// that nothing made has written, nor was loaded from title memory. A view
+    /// of no resource has none.
     fn any_unwritten<'a>(&self, images: impl IntoIterator<Item = &'a GivenImage>) -> bool {
         let mut made = images.into_iter().filter(|image| image.views.is_none());
         made.any(|image| image.levels_read().any(|l| !self.written.contains(&l)))
@@ -1667,8 +2279,33 @@ impl Inner {
     // it binds as written, though it writes none; depth-only passes bind
     // none, so fix this when one with targets is seen.
     fn drew(&mut self, targets: &[Target]) {
-        let drawn = targets.iter().map(|t| (texture_key(t), t.view.mip));
+        // A colour target is of one slice.
+        let drawn = targets
+            .iter()
+            .map(|t| (texture_key(t), t.view.mip, t.view.first_slice));
         self.written.extend(drawn);
+    }
+
+    /// Notes what a made draw or dispatch stored to `images`, those of its
+    /// stores it was given, and gives their textures. As [`Inner::drew`],
+    /// without `all` the images it names its lanes may stop before they
+    /// store, so none of it counts as written.
+    fn stored<'a>(
+        &mut self,
+        images: impl IntoIterator<Item = &'a GivenImage>,
+        all: bool,
+    ) -> Vec<ID3D12Resource> {
+        let mut textures = Vec::new();
+        for image in images {
+            if all {
+                self.written.extend(image.levels(1));
+            }
+            if let Some(key) = image.key {
+                self.by_address.insert(image_base(image.words), key);
+            }
+            textures.extend(image.texture.clone());
+        }
+        textures
     }
 
     /// Drops every texture and view made for the title's
@@ -1683,7 +2320,7 @@ impl Inner {
         self.textures.retain(|key, _| !of(key));
         self.views.retain(|(key, _), _| !of(key));
         self.filled.retain(|key| !of(key));
-        self.written.retain(|(key, _)| !of(key));
+        self.written.retain(|(key, ..)| !of(key));
         self.by_address.retain(|_, key| !of(key));
         if self.shown.is_some_and(|key| of(&key)) {
             self.shown = None;
@@ -1722,6 +2359,27 @@ impl Inner {
         Unresolved::Arguments
     }
 
+    /// The first of `views` views of the image heap, `what`'s until the
+    /// next [`Resolve::ran`], or refused: one taken before is never
+    /// written over, as the execute's lists may still read it.
+    fn views_taken(&mut self, what: Subject, views: usize) -> Result<usize, Unresolved> {
+        let first = self.image_views;
+        if first + views > IMAGE_VIEWS {
+            return Err(self.arguments_refused(what, ArgumentsRefusal::ImageHeap));
+        }
+        self.image_views += views;
+        Ok(first)
+    }
+
+    /// The bases of the commits kept for `learner`, none while
+    /// [`Inner::no_learned`].
+    fn learned_by(&self, learner: Learner) -> Vec<u64> {
+        match self.no_learned {
+            true => Vec::new(),
+            false => self.learned.of(learner).to_vec(),
+        }
+    }
+
     /// `made`'s value, or `None` with its error logged the first time.
     fn logged_ok<T>(&mut self, made: Result<T, String>) -> Option<T> {
         made.map_err(|e| self.log_once(e)).ok()
@@ -1758,12 +2416,13 @@ struct Pending {
     what: Subject,
     /// The stage of each of its `stops` buffers, in their order.
     stages: [&'static str; 3],
-    /// Dwords of each `stops` buffer, in that order in the piece: a
+    /// The slots of each `stops` buffer, in that order in the piece: a
     /// draw's vertex, pixel and geometry ones, a dispatch's one.
     stop_slots: [usize; 3],
     /// What the first two buffers' slots count.
     stop_names: Arc<[Vec<String>; 2]>,
-    /// A dispatch's: what its piece says of loads not given.
+    /// A dispatch's, and that of a draw with an entry that learns: what its
+    /// piece says of loads not given.
     report: Option<StopReport>,
     /// What it runs, for the lines that name a failed list's last pieces
     /// ([`Resolve::pending_lines`], §12.4 step 61).
@@ -1790,22 +2449,23 @@ fn piece_name(piece: &Pending) -> String {
     }
 }
 
-/// What a made dispatch's stop piece says of loads it was not given
-/// (docs/shader-draw-form.md §12.4 step 56).
+/// What a made dispatch's or draw's stop piece says of loads it was not
+/// given (docs/shader-draw-form.md §12.4 steps 56 and 134).
 struct StopReport {
-    program: usize,
-    /// The slots that count a load not given.
-    not_given: Arc<[usize]>,
-    /// Whether its entry is wide, so the piece holds [`MISS_DWORDS`] after
-    /// its slots: the flag, then the address's low and high halves.
-    wide: bool,
-    /// The regions it was given, base and bytes, when wide; else none.
-    given: Vec<(u64, u64)>,
+    /// Whom it teaches.
+    learner: Learner,
+    /// The slots of each of the first two `stops` buffers that count a load
+    /// not given; `None` for a draw's entry that does not learn.
+    not_given: [Option<Arc<[usize]>>; 2],
+    /// What it was given, when its entries learn, so that each such buffer
+    /// holds [`MISS_DWORDS`] after its slots: the flag, then the address's
+    /// low and high halves; else `None`.
+    given: Option<Given>,
 }
 
-/// A reported address: its program, the address, and the regions its
-/// dispatch was given, base and bytes.
-type Reported = (usize, u64, Vec<(u64, u64)>);
+/// A reported address: whom it teaches, whose stop it was, the address, and
+/// what that dispatch or draw was given.
+type Reported = (Learner, Subject, u64, Given);
 
 /// The address a report's [`MISS_DWORDS`] hold, if a wave wrote one.
 fn reported_address(miss: &[u32]) -> Option<u64> {
@@ -1816,7 +2476,56 @@ fn reported_address(miss: &[u32]) -> Option<u64> {
 }
 
 impl Pending {
-    /// One line for each stop reason `counts`, the piece read back, says
+    /// Whether each stage's buffer ends with an address it reports.
+    fn reports(&self) -> [bool; 3] {
+        match &self.report {
+            Some(report) if report.given.is_some() => {
+                let [first, second] = report.not_given.each_ref().map(Option::is_some);
+                [first, second, false]
+            }
+            _ => [false; 3],
+        }
+    }
+
+    /// The count of every slot, each stage's after the one before's, and the
+    /// address each stage's waves reported, from the `piece` read back.
+    fn split(&self, piece: &[u32]) -> (Vec<u32>, [Option<u64>; 3]) {
+        let reports = self.reports();
+        let (starts, _) = piece_parts(self.stop_slots, reports);
+        let mut counts = Vec::with_capacity(piece.len());
+        let reported = std::array::from_fn(|stage| {
+            let (slots, rest) = piece[starts[stage]..].split_at(self.stop_slots[stage]);
+            counts.extend_from_slice(slots);
+            let miss = reports[stage].then(|| &rest[..MISS_DWORDS])?;
+            reported_address(miss)
+        });
+        (counts, reported)
+    }
+
+    /// As [`Pending::split`], from its piece of `stops`.
+    fn read_back(&self, stops: &Ring) -> (Vec<u32>, [Option<u64>; 3]) {
+        let (_, dwords) = piece_parts(self.stop_slots, self.reports());
+        self.split(&stops.read(self.at, dwords))
+    }
+
+    /// The address each stage `reported` whose lanes stopped for a load not
+    /// given, by `counts`, the count of every slot. Of no other: a wave that
+    /// stopped for another reason may have missed a load the compiler asked
+    /// for anyway.
+    fn missed(&self, counts: &[u32], reported: [Option<u64>; 3]) -> Vec<Option<u64>> {
+        let (mut missed, mut from) = (Vec::new(), 0);
+        let not_given = self.report.iter().flat_map(|report| &report.not_given);
+        for ((not_given, slots), address) in not_given.zip(self.stop_slots).zip(reported) {
+            let stopped = |&slot: &usize| counts.get(from + slot).is_some_and(|&n| n != 0);
+            if not_given.iter().flat_map(|n| n.iter()).any(stopped) {
+                missed.push(address);
+            }
+            from += slots;
+        }
+        missed
+    }
+
+    /// One line for each stop reason `counts`, the count of every slot, says
     /// lanes reached, by stage, so a run ranks what waves hit first, with
     /// that reason's lane count; none when no stop was reached.
     fn reached(&self, counts: &[u32]) -> Vec<(String, u32)> {
@@ -1851,16 +2560,17 @@ fn texture_key(target: &Target) -> TextureKey {
 }
 
 /// The resources the title made texture views over and has not released,
-/// and the addresses it made views of no resource at, kept for the run.
+/// and the addresses it made views at with no resource object, kept for the
+/// run.
 #[derive(Debug, Default)]
 struct ViewedTextures {
     /// Each, by its title object.
     resources: HashMap<u64, Viewed>,
     /// The one viewed last at each title address, of a resource or not.
     newest: HashMap<u64, Viewed>,
-    /// How many views of no resource the title made at each address. It
-    /// makes one again once it read other bytes there, so a texture loaded
-    /// before the last of them is out of date.
+    /// How many views with no resource object the title made at each
+    /// address. It makes one again once it read other bytes there, so a
+    /// texture loaded before the last of them is out of date.
     at_address: HashMap<u64, u64>,
 }
 
@@ -1935,6 +2645,11 @@ fn texture(
         "target resource {resource:#x}: {}x{}, {} slices, {} mips, format {:#x}, for {kind:?} views",
         d.width, d.height, d.depth_or_array, d.mips, d.format
     );
+    if d.is_3d() && kind == TargetKind::Depth {
+        return Err(format!(
+            "{line}: no host texture: D3D12 has no 3D depth one"
+        ));
+    }
     let make = |flags| {
         let desc = D3D12_RESOURCE_DESC {
             Flags: flags,
@@ -2033,66 +2748,169 @@ fn view(
     Ok((heap, handle))
 }
 
-/// A view of an image as `list::shader_view`'s `sampled` takes one: its
-/// texture, DXGI format, first mip level and how many; of no texture, one
-/// level in a format every device views, where it is null or not given.
-fn host_view(image: Option<&GivenImage>) -> (Option<&ID3D12Resource>, DXGI_FORMAT, [u32; 2]) {
+/// The texture of a view of an image, and what the view is of, as
+/// `list::shader_view`'s `sampled` gives it; of no texture, the
+/// [`null_view`] of the program's `shape`, where the image is null or not
+/// given.
+fn host_view(image: Option<&GivenImage>, shape: Shape) -> (Option<&ID3D12Resource>, HostView) {
     match image.and_then(|image| Some((image.texture.as_ref()?, image))) {
-        Some((texture, image)) => (
-            Some(texture),
-            DXGI_FORMAT(host_format(image.view.format) as i32),
-            [image.views.map_or(image.view.mip, |_| 0), image.view.levels],
-        ),
-        None => (None, DXGI_FORMAT_R8G8B8A8_UNORM, [0, 1]),
+        Some((texture, image)) => {
+            let mip = image.views.map_or(image.view.mip, |_| 0);
+            (Some(texture), HostView { mip, ..image.view })
+        }
+        None => (None, null_view(shape)),
     }
 }
 
-/// The view at `handle` a program reads `image` by, a 2D texture view of
-/// the levels it is given and of plane 0 with the identity mapping; null for
-/// one not given.
-fn read_view(
-    device: &ID3D12Device,
-    image: Option<&GivenImage>,
-    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
-    let (texture, format, [mip, levels]) = host_view(image);
-    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_SRV {
-                MostDetailedMip: mip,
-                MipLevels: levels,
-                PlaneSlice: 0,
-                ResourceMinLODClamp: 0.0,
-            },
-        },
-    };
-    // SAFETY: the texture, the description and the heap slot outlive the
-    // call; `sampled` took only a format the texture's family views.
-    unsafe { device.CreateShaderResourceView(texture, Some(&desc), handle) };
+/// What a null view of `shape` is of: one level and slice in a format every
+/// device views.
+fn null_view(shape: Shape) -> HostView {
+    HostView {
+        format: R8G8B8A8_UNORM,
+        mip: 0,
+        levels: 1,
+        shape,
+        first_slice: 0,
+        slices: 1,
+    }
 }
 
-/// As [`read_view`], the view a program stores to `image` by.
-fn stored_view(
-    device: &ID3D12Device,
-    image: Option<&GivenImage>,
-    handle: D3D12_CPU_DESCRIPTOR_HANDLE,
-) {
-    let (texture, format, [mip, _]) = host_view(image);
-    let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: format,
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-            Texture2D: D3D12_TEX2D_UAV {
-                MipSlice: mip,
-                PlaneSlice: 0,
+/// The views of the table of `images`, one for each of `uses` in order, those
+/// read first: each one's place in the table, whether the program stores
+/// through it, its texture (`None` for a null view) and what it is of. The
+/// shape is the one the program declares, of a null view too. Every writable
+/// view of a bound table must be one, null or not (D3D12's resource binding
+/// tier 2), so a table that has any has them all.
+fn table_views<'a>(
+    uses: &'a [ImageUse],
+    images: &'a [Option<GivenImage>],
+) -> impl Iterator<Item = (usize, bool, Option<&'a ID3D12Resource>, HostView)> + 'a {
+    let reads = images_read(uses);
+    let stores = uses.len() - reads;
+    let past = if stores == 0 { 0 } else { IMAGES_STORED };
+    let given = uses.iter().zip(images).enumerate();
+    let given = given.map(move |(n, (used, image))| {
+        let (texture, view) = host_view(image.as_ref(), used.shape);
+        let n = if used.stored {
+            IMAGES_READ + n - reads
+        } else {
+            n
+        };
+        (n, used.stored, texture, view)
+    });
+    // The program declares nothing at these, so they may be of any shape.
+    let unused = (stores..past).map(|n| {
+        let (texture, view) = host_view(None, Shape::Plane);
+        (IMAGES_READ + n, true, texture, view)
+    });
+    given.chain(unused)
+}
+
+/// The shader resource view that reads `view`, of plane 0 with the identity
+/// mapping.
+fn read_desc(view: &HostView) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    let (mip, levels) = (view.mip, view.levels);
+    let (dimension, part) = match view.shape {
+        Shape::Line => (
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_SRV {
+                    MostDetailedMip: mip,
+                    MipLevels: levels,
+                    ResourceMinLODClamp: 0.0,
+                },
             },
-        },
+        ),
+        Shape::Plane => (
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: mip,
+                    MipLevels: levels,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        Shape::Volume => (
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_SRV {
+                    MostDetailedMip: mip,
+                    MipLevels: levels,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
+        Shape::Layers => (
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MostDetailedMip: mip,
+                    MipLevels: levels,
+                    FirstArraySlice: view.first_slice,
+                    ArraySize: view.slices,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+        ),
     };
-    // SAFETY: as in `read_view`; a texture in unordered access allows it.
-    unsafe { device.CreateUnorderedAccessView(texture, None, Some(&desc), handle) };
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT(host_format(view.format) as i32),
+        ViewDimension: dimension,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: part,
+    }
+}
+
+/// As [`read_desc`], the unordered access view that stores to `view`'s first
+/// mip level.
+fn stored_desc(view: &HostView) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    let mip = view.mip;
+    let (dimension, part) = match view.shape {
+        Shape::Line => (
+            D3D12_UAV_DIMENSION_TEXTURE1D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture1D: D3D12_TEX1D_UAV { MipSlice: mip },
+            },
+        ),
+        Shape::Plane => (
+            D3D12_UAV_DIMENSION_TEXTURE2D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV {
+                    MipSlice: mip,
+                    PlaneSlice: 0,
+                },
+            },
+        ),
+        Shape::Volume => (
+            D3D12_UAV_DIMENSION_TEXTURE3D,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture3D: D3D12_TEX3D_UAV {
+                    MipSlice: mip,
+                    FirstWSlice: 0,
+                    WSize: view.slices,
+                },
+            },
+        ),
+        Shape::Layers => (
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+            D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                    MipSlice: mip,
+                    FirstArraySlice: view.first_slice,
+                    ArraySize: view.slices,
+                    PlaneSlice: 0,
+                },
+            },
+        ),
+    };
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT(host_format(view.format) as i32),
+        ViewDimension: dimension,
+        Anonymous: part,
+    }
 }
 
 impl Resolve for DrawResolver {
@@ -2180,7 +2998,7 @@ impl Resolve for DrawResolver {
             .get(&resource)
             .copied();
         let mut inner = self.inner.lock().unwrap();
-        inner.written.retain(|(key, _)| key.0 != resource);
+        inner.written.retain(|(key, ..)| key.0 != resource);
         // Of the textures at its address, which have equal T#s, the one the
         // title means from here on.
         if let Some(viewed) = viewed {
@@ -2301,19 +3119,24 @@ impl Resolve for DrawResolver {
                 );
             }
         })?;
-        let named_heap = named_view_heap(launch, dispatch);
+        let named_heap = named_view_heap(&launch.sources, dispatch.view_heap);
         let tables = named_tables(&launch.sources, &facts.table_slots, &dispatch.tables);
         // At most LEARNED_COMMITS_MOST bases, copied under the lock the
-        // flags take.
+        // flags take; then the commits there now, under one held lock.
         let (refuse_unheld, no_heap_records, learned) = {
             let inner = self.inner.lock().unwrap();
-            let learned = if inner.no_learned {
-                Vec::new()
-            } else {
-                inner.learned.of(program).to_vec()
-            };
+            let learned = inner.learned_by(Learner::Program(program));
             (inner.refuse_unheld, inner.no_heap_records, learned)
         };
+        let (learned, forgotten) = {
+            let held = self.held.lock().unwrap();
+            held_commits(&learned, |at| held.commit_of(at))
+        };
+        // A program learns only once its wide entry is made, so here the
+        // entry that will read them is known.
+        let reads_learned =
+            |wide: &Option<Pipeline>| wide.as_ref().is_some_and(|w| w.reads_learned);
+        let in_table = reads_learned(&wide);
         // The heap records at the root constants' indexes, read once a
         // dispatch, before any attempt (docs/shader-draw-form.md §12.4
         // step 52).
@@ -2359,80 +3182,73 @@ impl Resolve for DrawResolver {
                 .map_err(|why| Refused::Table(why, false))?;
             // The view heap's region next, when the launch names the heap
             // and the table's region does not hold it; `dispatch_sgprs`
-            // refused a launch naming an unbound heap. Not liftable: the
-            // slot survey cannot help.
-            let heap = named_heap
-                .map(|heap| {
-                    heap_region(
-                        &first,
-                        heap,
-                        |at| self.writable_region(at),
-                        |r| (r.base, r.len),
-                    )
-                    .map_err(|refusal| Refused::Table(heap_refusal(heap, refusal), false))
-                })
-                .transpose()?
-                .flatten();
-            let mut given = vec![GivenRegion {
-                region: first,
-                opened_for: OpenedFor::Table,
-            }];
-            given.extend(heap.map(|region| GivenRegion {
-                region,
-                opened_for: OpenedFor::ViewHeap,
-            }));
-            // Then each other table's, before any buffer's could serve its
-            // low half. Not liftable by the survey either.
+            // refused a launch naming an unbound heap. Then each other
+            // table's, before any buffer's could serve its low half. Not
+            // liftable: the slot survey cannot help.
             let given = table_regions(
-                given,
+                vec![GivenRegion {
+                    region: first,
+                    opened_for: OpenedFor::Table,
+                }],
                 &tables,
                 named_heap,
                 most,
                 |at| self.writable_region(at),
-                |r| (r.base, r.len),
+                written_span,
             )
             .map_err(|refusal| {
                 let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
-                Refused::Table(regions_refusal(refusal), wider)
+                Refused::Table(regions_refusal(refusal, written_span), wider)
             })?;
-            // Each named buffer no region given holds is given the region
-            // at its address, up to the regions the launch block holds.
+            // Each named buffer is given the regions of the commits it runs
+            // through that none given holds, up to those the launch block
+            // holds.
             let given = dispatch_regions(
                 given,
                 &buffers,
                 most,
                 |at| self.writable_region(at),
-                |r| (r.base, r.len),
+                written_span,
             )
             .map_err(|refusal| {
                 let wider = wants_wider(&refusal, most, COMPUTE_REGIONS);
-                Refused::Regions(regions_refusal(refusal), wider)
+                Refused::Regions(regions_refusal(refusal, written_span), wider)
             })?;
-            // Then the commits the program's stops named, then the held
+            // Then those of the commits the program's stops named that
+            // its table cannot hold, then the held
             // commits each heap record's buffer runs through, never
             // refused; each lookup takes the held lock alone, as each open
-            // does (docs/shader-draw-form.md §12.4 steps 56 and 52). Both
-            // are timed as the walk.
+            // does (docs/shader-draw-form.md §12.4 steps 56, 123 and 52).
+            // All are timed as the walk.
             let walking = Instant::now();
-            let mut taught = learned_regions(
-                given,
-                &learned,
-                most,
-                |at| self.held.lock().unwrap().region_of(at).is_some(),
-                |at| self.heap_record_region(at),
-                |r| (r.base, r.len),
-            );
-            let given = std::mem::take(&mut taught.given);
-            let given = heap_record_regions(
-                given,
+            let learned_given = |given| {
+                learned_regions(
+                    given,
+                    &learned,
+                    in_table,
+                    most,
+                    |at| self.held.lock().unwrap().commit_of(at),
+                    |at| self.heap_record_region(at),
+                    written_span,
+                )
+            };
+            let mut taught = learned_given(given);
+            let mut walk = heap_record_regions(
+                std::mem::take(&mut taught.given),
                 &heap_buffers,
                 most,
                 |at| self.held.lock().unwrap().region_of(at).is_some(),
                 |at| self.heap_record_region(at),
-                |r| (r.base, r.len),
+                written_span,
             );
+            // Once more, for those that share a pool page with a region the
+            // walk gave, which the table cannot hold either.
+            let after_walk = learned_given(std::mem::take(&mut walk.given));
+            walk.given = after_walk.given;
+            taught.regions += after_walk.regions;
+            taught.wants_more |= after_walk.wants_more;
             heap_walked.set(heap_walked.get() + walking.elapsed());
-            Ok((buffers, address, given, passed_over, taught))
+            Ok((buffers, address, walk, passed_over, taught))
         };
         // The slots read as no buffer lift a slot read that holds no buffer
         // view, or a region opened for a buffer view in one; not a table
@@ -2468,7 +3284,7 @@ impl Resolve for DrawResolver {
         // entry is made (aside, on a compile worker) and used once made.
         let mut wide = wide;
         if let Err(Refused::Regions(why, true) | Refused::Table(why, true)) = made {
-            self.memory_refused_once(program, why);
+            self.memory_refused_once(Subject::Program(program), why);
             let widened = self.draws.lock().unwrap().widen(program, &facts);
             match widened {
                 Ok(pipeline) => {
@@ -2511,7 +3327,7 @@ impl Resolve for DrawResolver {
                     Unresolved::ComputeDescriptor
                 }
                 Refused::Table(why, _) | Refused::Regions(why, _) => {
-                    self.memory_refused_once(program, why);
+                    self.memory_refused_once(Subject::Program(program), why);
                     Unresolved::Memory
                 }
             })?;
@@ -2524,12 +3340,23 @@ impl Resolve for DrawResolver {
             partly: walk.ended(WalkEnd::partly) as u64,
             not_given: (not_taken.len() + unheld + past_cap) as u64,
         };
-        let HeapRecordsGiven { given, ends, .. } = walk;
+        let WalkedRegions { given, ends, .. } = walk;
         let (base, len) = (given[0].region.base, given[0].region.len);
-        // A dispatch that fits in three regions runs on the default entry,
-        // also once the wide one is made.
+        // Once, after the last region is given: a commit in both would be
+        // bound for writing and for reading in one dispatch.
+        let in_table = reads_learned(&wide);
+        let tabling = Instant::now();
+        let table = if in_table && !learned.is_empty() {
+            self.learned_opened(Subject::Program(program), learned, &given)
+        } else {
+            Vec::new()
+        };
+        let mut tabled = tabling.elapsed();
+        // A dispatch that fits in three regions and reads no learned commit
+        // runs on the default entry, also once the wide one is made.
         let count = entry_regions(
             given.len(),
+            !table.is_empty(),
             wide.is_some(),
             COMPUTE_REGIONS_FIRST,
             COMPUTE_REGIONS,
@@ -2549,11 +3376,22 @@ impl Resolve for DrawResolver {
             .collect();
         let groups = groups_in_all(dispatch.groups).ok_or(Unresolved::ComputeGroups)?;
         let what = Subject::Program(program);
+        // The headers the waves search are made from what a stop's report
+        // is judged against, so neither holds a commit the other does not.
+        let told = Given {
+            regions: given.iter().map(|g| written_span(&g.region)).collect(),
+            table: in_table.then(|| table.iter().map(Opened::span).collect()),
+        };
+        let read: Vec<_> = (told.table.iter().flat_map(|table| table.iter()))
+            .map(|&span| commit_region(span))
+            .collect();
+        // The waves load a T#'s address through the table too, where no
+        // region gives it; only a region answers a 32-bit address.
         let images = self.images(
             what,
             &facts.images,
             &sgprs,
-            &regions,
+            ([&regions[..], &read[..]], regions.len()),
             STATE_NON_PIXEL_SHADER_RESOURCE,
         );
         let mut inner = self.inner.lock().unwrap();
@@ -2568,12 +3406,23 @@ impl Resolve for DrawResolver {
         let bytes = compute_waves_bytes(waves, facts.wave_dwords)
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::WavesBytes))?;
         let waves = self.waves(&mut inner, what, bytes)?;
-        let table = self.image_table(&mut inner, what, &facts.images, &images)?;
+        let image_table = self.image_table(&mut inner, what, &facts.images, &images)?;
+        let wide = count == COMPUTE_REGIONS;
+        let tabling = Instant::now();
+        let learned = match wide {
+            true => {
+                let views: Vec<_> = table.iter().map(|commit| (commit, commit.span())).collect();
+                let first = inner.views_taken(what, views.len())?;
+                Some(self.commit_table(first, &views))
+            }
+            false => None,
+        };
+        tabled += tabling.elapsed();
         // One piece for all its passes, so a dispatch refused for room
         // takes none.
         let firsts = compute_passes(groups).map(|(first, _)| first);
         let (mut blocks, block_dwords) =
-            compute_pass_launches(&sgprs, &regions, firsts, group_sgpr, dispatch.groups);
+            compute_pass_launches(&sgprs, &regions, firsts, group_sgpr, dispatch.groups, &read);
         let passes = blocks.len() / block_dwords;
         give_images(&mut blocks, passes, &image_words(&images), &[]);
         let at = inner
@@ -2589,42 +3438,27 @@ impl Resolve for DrawResolver {
         let slots = facts.stop_names[0].len();
         // A wide entry reports a missed address after its slots (§12.4
         // step 56).
-        let wide = count == COMPUTE_REGIONS;
         let miss = if wide { MISS_DWORDS } else { 0 };
         let stops_at = inner
             .stops
             .write(&vec![0; slots + miss])
             .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::StopsRing))?;
         inner.learned_counts.given += taught.regions as u64;
-        for base in taught.forgotten {
-            inner.learned.forget(program, base);
+        if !table.is_empty() {
+            let walked = heap_walked.get();
+            inner.learned_counts.table(table.len(), tabled, walked);
+        }
+        for base in forgotten {
+            inner.learned.forget(Learner::Program(program), base);
         }
         if inner.said.first_time(Said::Made(program)) {
             let more: Vec<_> = given
                 .iter()
                 .enumerate()
-                .filter_map(|(n, g)| {
-                    let span = g.region.span();
-                    match g.opened_for {
-                        OpenedFor::Table => None,
-                        OpenedFor::LaterTable(parameter) => {
-                            Some(format!("region {n} {span} for root table {parameter}"))
-                        }
-                        OpenedFor::ViewHeap => {
-                            Some(format!("region {n} {span} from the view heap"))
-                        }
-                        OpenedFor::Buffer(from) => Some(format!(
-                            "region {n} {span} from root table {} slot {}",
-                            from.parameter, from.slot
-                        )),
-                        OpenedFor::HeapRecord(index) => Some(format!(
-                            "region {n} {span} from the heap record {} (root constant {}[{}])",
-                            index.record, index.parameter, index.word
-                        )),
-                        OpenedFor::Learned => {
-                            Some(format!("region {n} {span} learned from a stop"))
-                        }
-                    }
+                .skip(1)
+                .map(|(n, g)| {
+                    let (base, len) = written_span(&g.region);
+                    format!("region {n} {base:#x}+{len:#x} {}", g.opened_for)
                 })
                 .collect();
             // A heap the table's region holds: said so, as region 0's.
@@ -2707,35 +3541,20 @@ impl Resolve for DrawResolver {
             stop_slots: [slots, 0, 0],
             stop_names: facts.stop_names.clone(),
             report: Some(StopReport {
-                program,
-                not_given: facts.not_given_stops.clone(),
-                wide,
-                given: match wide {
-                    true => given
-                        .iter()
-                        .map(|g| (g.region.base, g.region.len))
-                        .collect(),
-                    false => Vec::new(),
-                },
+                learner: Learner::Program(program),
+                not_given: [Some(facts.not_given_stops.clone()), None],
+                given: wide.then_some(told),
             }),
             targets: None,
             first_made: false,
         });
         let stops = inner.stops.address + stops_at;
-        let reads = facts.images.iter().filter(|image| !image.stored).count();
-        let (read, images) = images.split_at(reads);
-        let placeholder = inner.any_unwritten(read.iter().flatten());
+        let placeholder = inner.any_unwritten(texels_read(&facts.images, &images));
+        let all = images.iter().all(Option::is_some);
+        let (read, stored) = images.split_at(images_read(&facts.images));
         let loaded = any_loaded(read.iter().flatten());
-        let mut stored = Vec::new();
-        // As `Inner::drew`: with one not given, the lanes may stop first.
-        let all = read.iter().chain(images).all(Option::is_some);
-        for image in images.iter().flatten() {
-            if all {
-                inner.written.insert(image.level());
-            }
-            inner.by_address.insert(image_base(image.words), image.key);
-            stored.extend(image.texture.clone());
-        }
+        let footprint_assumed = any_sampled(read.iter().flatten());
+        let stored = inner.stored(stored.iter().flatten(), all);
         // Once a program, at its first made dispatch that found a heap
         // record's buffer: the regions opened for each.
         let say_heap =
@@ -2812,13 +3631,16 @@ impl Resolve for DrawResolver {
             waves,
             stops,
             passes,
-            images: table,
+            images: image_table,
+            learned,
+            learned_read: table.iter().map(|c| c.gpu_address(c.base)).collect(),
             stored,
             slots_passed_over: passed_over.len() as u64,
             heap_records,
             assumes: MadeDispatch {
                 placeholder,
                 loaded,
+                footprint_assumed,
                 ..facts.assumes
             },
         })
@@ -2860,6 +3682,8 @@ impl Resolve for DrawResolver {
         let mut inner = self.inner.lock().unwrap();
         let mut textures = Vec::new();
         for target in &draw.targets {
+            // A target of one slice, so its level's number is the
+            // subresource's.
             let (resource, mip) = (target.view.resource, target.view.mip);
             let what = format!("target {resource:#x} mip level {mip}");
             match inner.texture_in(texture_key(target)) {
@@ -2875,9 +3699,10 @@ impl Resolve for DrawResolver {
                 // Loaded: its texels are the title's own bytes.
                 return image;
             }
-            let what = format!("sampled {:#x} mip level {}", image.base, image.mip);
+            let what = format!("sampled {:#x} {}", image.base, image.level());
+            let number = subresource((key, image.mip, image.slice));
             match inner.texture_in(key) {
-                Some((texture, state)) => textures.push((what, texture, image.mip, state)),
+                Some((texture, state)) => textures.push((what, texture, number, state)),
                 None => eprintln!(
                     "[graphics] resolve: description {}: probe {n}: {what}: no texture in a known state",
                     draw.description
@@ -2897,7 +3722,7 @@ impl Resolve for DrawResolver {
             .map(|&n| &inner.pending[n]);
         // A piece not pending is not known to have run: taken as stopped.
         piece.map_or(true, |p| {
-            let counts = inner.stops.read(p.at, p.stop_slots.iter().sum());
+            let (counts, _) = p.read_back(&inner.stops);
             stops_reached(&counts) != 0
         })
     }
@@ -2925,28 +3750,19 @@ impl Resolve for DrawResolver {
         let pending = std::mem::take(&mut inner.pending);
         inner.pending_at.clear();
         let mut read = StopsRead::default();
-        // The addresses wide dispatches reported, looked up with `inner`
-        // let go (§12.4 step 56).
+        // The addresses wide dispatches and draws that learn reported, looked
+        // up with `inner` let go (§12.4 steps 56 and 134).
         let mut misses = Vec::new();
         for draw in &pending {
-            let slots: usize = draw.stop_slots.iter().sum();
-            let counts = inner.stops.read(draw.at, slots);
+            let (counts, reported) = draw.read_back(&inner.stops);
             read += StopsRead::of(&counts, draw.stop_slots);
-            // Taken only when a slot of a load not given counted: a wave
-            // that stopped for another reason may have missed a load the
-            // compiler asked for anyway.
-            let report = draw.report.as_ref().filter(|report| {
-                (report.not_given.iter()).any(|&slot| counts.get(slot).is_some_and(|&c| c != 0))
-            });
-            match report {
-                Some(report) if report.wide => {
-                    let at = draw.at + slots as u64 * DWORD_BYTES;
-                    if let Some(address) = reported_address(&inner.stops.read(at, MISS_DWORDS)) {
-                        misses.push((report.program, address, report.given.clone()));
-                    }
+            for address in draw.missed(&counts, reported) {
+                match draw.report.as_ref().map(|r| (r.learner, &r.given)) {
+                    Some((learner, Some(given))) => misses.extend(
+                        address.map(|address| (learner, draw.what, address, given.clone())),
+                    ),
+                    _ => inner.learned_counts.default_stopped += 1,
                 }
-                Some(_) => inner.learned_counts.default_stopped += 1,
-                None => {}
             }
             let lines = draw.reached(&counts);
             // Made only the first time: most draws and dispatches stop
@@ -2972,7 +3788,8 @@ impl Resolve for DrawResolver {
         // capture of any frame shows what that frame's draws wrote.
         inner.filled.clear();
         let execute = inner.executes;
-        inner.image_views = 0;
+        (inner.image_views, inner.draws_views) = (0, 0);
+        (inner.draws_table, inner.draws_spans) = (None, None);
         inner.launch.free(execute);
         inner.compute_launch.free(execute);
         inner.stops.free(execute);
@@ -2992,8 +3809,14 @@ impl Resolve for DrawResolver {
             inner.learned_logged = counts.total();
             eprintln!("[graphics] replay: {counts}");
         }
+        let counts = inner.draws_learned;
+        if passed_log_mark(inner.draws_learned_logged, counts.total()) {
+            inner.draws_learned_logged = counts.total();
+            eprintln!("[graphics] replay: {}", counts.draws_line());
+        }
         drop(inner);
-        // Once an execute, at most one graphics create (§12.4 step 59).
+        // Once an execute, so at most one graphics create here (§12.4 step
+        // 59).
         self.draws
             .lock()
             .unwrap()
@@ -3017,10 +3840,10 @@ impl Resolve for DrawResolver {
 
 impl DrawResolver {
     /// Learns the held commit at each address `misses` reported, by its
-    /// program and the regions its dispatch was given
-    /// (docs/shader-draw-form.md §12.4 step 56): one held lookup each,
-    /// with `inner` let go; a line once a program and outcome. Takes the
-    /// held lock, then `inner`, never both.
+    /// learner and what its dispatch or draw was given
+    /// (docs/shader-draw-form.md §12.4 steps 56 and 134): one held lookup
+    /// each, with `inner` let go; a line once a program or description and
+    /// outcome. Takes the held lock, then `inner`, never both.
     fn learn(&self, misses: Vec<Reported>) {
         if misses.is_empty() {
             return;
@@ -3029,24 +3852,26 @@ impl DrawResolver {
             let held = self.held.lock().unwrap();
             misses
                 .iter()
-                .map(|(_, at, _)| held.region_of(*at))
+                .map(|(_, _, at, _)| held.region_of(*at))
                 .collect()
         };
         let mut inner = self.inner.lock().unwrap();
-        for ((program, address, given), commit) in misses.into_iter().zip(commits) {
-            let miss = inner.learned.missed(program, address, &given, |_| commit);
-            inner.learned_counts.add(miss);
-            // Counted only when later dispatches are given it.
+        for ((learner, what, address, given), commit) in misses.into_iter().zip(commits) {
+            let miss = inner.learned.missed(learner, address, &given, |_| commit);
+            match learner {
+                Learner::Program(_) => inner.learned_counts.add(miss),
+                Learner::Draws => inner.draws_learned.add(miss),
+            }
+            // Counted only when later dispatches or draws are given it.
             inner.learned_unreported += u64::from(miss.taught() && !inner.no_learned);
             if inner
                 .said
-                .first_time(Said::Miss(program, std::mem::discriminant(&miss)))
+                .first_time(Said::Miss(what, std::mem::discriminant(&miss)))
             {
-                let kept = inner.learned.of(program).len();
+                let kept = inner.learned.of(learner).len();
                 eprintln!(
-                    "[graphics] resolve: {}: {}",
-                    Subject::Program(program),
-                    miss_line(address, miss, kept)
+                    "[graphics] resolve: {what}: {}",
+                    miss_line(address, miss, kept, given.most_kept(learner))
                 );
             }
         }
@@ -3095,7 +3920,7 @@ impl DrawResolver {
         // nothing.
         let wave_dwords = match work {
             Work::Draw(_) => None,
-            Work::Mesh(_) => Some(facts.mesh.ok_or(Unresolved::MeshDispatch)?),
+            Work::Mesh(_) => Some(facts.wave_dwords.ok_or(Unresolved::MeshDispatch)?),
         };
         let fetched = match work {
             Work::Draw(drawn) => fetch_buffer(&facts, drawn).inspect_err(|_| {
@@ -3113,11 +3938,12 @@ impl DrawResolver {
         };
         let (sgprs, view) = launch_sgprs(launch, draw).inspect_err(|_| {
             let line = format!(
-                "description {}: launch {launch} not filled from root views {:?}, constants {:?} and tables {:?}",
+                "description {}: launch {launch} not filled from root views {:?}, constants {:?} and tables {:?}, {} view heap bound",
                 draw.description,
                 draw.views.keys().collect::<Vec<_>>(),
                 draw.constants.keys().collect::<Vec<_>>(),
-                draw.tables.keys().collect::<Vec<_>>()
+                draw.tables.keys().collect::<Vec<_>>(),
+                if draw.view_heap.is_some() { "a" } else { "no" }
             );
             self.inner.lock().unwrap().log_once(line);
         })?;
@@ -3214,6 +4040,25 @@ impl DrawResolver {
             .map_or((None, Region::NONE), |(memory1, region1)| {
                 (Some(memory1), region1)
             });
+        let first_two = [
+            (memory.unwrap_or_default(), region),
+            (memory1.unwrap_or_default(), region1),
+        ];
+        // Before any ring space or `waves` buffer is taken, as it can
+        // refuse the draw.
+        let given = facts
+            .wide_slots
+            .as_deref()
+            .map(|slots| {
+                let started = Instant::now();
+                let site = facts.written.as_ref();
+                let stores = site.map(|site| (&sgprs[..], site, facts.learns[0].is_some()));
+                let given = self.given_regions(draw, launch, slots, stores, first_two);
+                let took = started.elapsed();
+                self.inner.lock().unwrap().draw_regions.add(took);
+                given
+            })
+            .transpose()?;
         let made = format!("made {}", draw.description);
         let first = !self.inner.lock().unwrap().logged.contains(&made);
         let fetch_lines = match (&facts.fetch, &fetched, work) {
@@ -3230,32 +4075,56 @@ impl DrawResolver {
         };
         let buffer = fetched.as_ref().map(|(_, buffer)| buffer);
         let regions = [region, region1];
+        // What its wide entries read, or with none every entry; the other
+        // entry of a draw with one reads the first two, which are `regions`.
+        let (read, low) = match &given {
+            Some(WideGiven { walked, low, .. }) => {
+                (walked.given.iter().map(|g| g.region.1).collect(), *low)
+            }
+            None => (regions.to_vec(), regions.len()),
+        };
         let subject = Subject::Description(draw.description);
+        // After its regions: opening the one its vertices store to may let go
+        // of a twin this would read.
+        let learns = facts.learns.each_ref().map(Option::is_some);
+        let learned = match learns {
+            [false, false] => None,
+            _ => Some(self.draws_table(subject)?),
+        };
         let images = {
-            let of = |uses, read| self.images(subject, uses, &sgprs, &regions, read);
+            let of = |stage: usize, state| {
+                let learned = learned.as_ref().filter(|_| learns[stage]);
+                let headers = learned.map_or(&[][..], |learned| &learned.headers);
+                let (uses, given) = (&facts.images[stage], [&read[..], headers]);
+                self.images(subject, uses, &sgprs, (given, low), state)
+            };
             [
-                of(&facts.images[0], STATE_NON_PIXEL_SHADER_RESOURCE),
-                of(&facts.images[1], STATE_PIXEL_SHADER_RESOURCE),
+                of(0, STATE_NON_PIXEL_SHADER_RESOURCE),
+                of(1, STATE_PIXEL_SHADER_RESOURCE),
             ]
         };
         let [vertex_words, pixel_words] = [0, 1].map(|stage: usize| image_words(&images[stage]));
         // One block for a draw; one for each pass of a mesh draw.
-        let mut blocks: Vec<(Vec<u32>, u32)> = match work {
-            Work::Draw(_) => {
-                let block = draw_launch(&sgprs, launch.prim_mask_sgpr, regions, buffer);
-                vec![(block, 0)]
+        let mask = launch.prim_mask_sgpr;
+        let written = given.as_ref().and_then(|given| given.written.as_ref());
+        let wide = |first| {
+            let mut block = wide_draw_launch(&sgprs, mask, &read, low, buffer, first);
+            if facts.written.is_some() {
+                give_written(&mut block, written.map(|&(n, _)| n));
             }
+            block
+        };
+        let mut blocks: Vec<(Vec<u32>, u32)> = match work {
+            Work::Draw(_) if given.is_some() => vec![(wide(0), 0)],
+            Work::Draw(_) => vec![(draw_launch(&sgprs, mask, regions, buffer), 0)],
             Work::Mesh(mesh) => mesh_passes(mesh.groups)
-                .map(|(first, groups)| {
-                    let block = mesh_pass_launch(&sgprs, launch.prim_mask_sgpr, regions, first);
-                    (block, groups)
-                })
+                .map(|(first, groups)| (wide(first), groups))
                 .collect(),
         };
         for (block, _) in &mut blocks {
             give_images(block, 1, &vertex_words, &pixel_words);
         }
-        let slots = facts.stop_slots.iter().sum();
+        let (starts, stop_dwords) = piece_parts(facts.stop_slots, [learns[0], learns[1], false]);
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail.
         let waves = match (work, wave_dwords) {
@@ -3288,7 +4157,7 @@ impl DrawResolver {
         }
         let stops_at = inner
             .stops
-            .write(&vec![0; slots])
+            .write(&vec![0; stop_dwords])
             .ok_or_else(|| inner.arguments_refused(subject, ArgumentsRefusal::StopsRing))?;
         let first_made = inner.logged.insert(made);
         if first_made {
@@ -3299,6 +4168,26 @@ impl DrawResolver {
             eprintln!("[graphics] resolve: {}", made_line(draw, &what));
             for line in fetch_lines {
                 eprintln!("[graphics] resolve: {line}");
+            }
+            if let Some(WideGiven {
+                walked,
+                low,
+                buffers,
+                written,
+            }) = &given
+            {
+                let line = regions_line(*low, buffers, walked, read_span);
+                eprintln!("[graphics] resolve: {subject}: {line}");
+                if let Some((n, _)) = written {
+                    eprintln!("[graphics] resolve: {subject}: its vertices store to region {n}");
+                }
+            }
+            // One line a description: what its root constants index shows
+            // whether they are indexes and the heap is the base (§12.4
+            // step 104).
+            if let Some(heap) = named_view_heap(&launch.sources, draw.view_heap) {
+                let read = (subject, heap, draw.constants.clone());
+                inner.heap_reads.push(read);
             }
         }
         inner.push_pending(Pending {
@@ -3317,26 +4206,39 @@ impl DrawResolver {
             stages: DRAW_STAGES,
             stop_slots: facts.stop_slots,
             stop_names: facts.stop_names.clone(),
-            report: None,
+            report: learned.as_ref().map(|learned| StopReport {
+                learner: Learner::Draws,
+                not_given: facts.learns.clone(),
+                given: Some(Given {
+                    regions: read.iter().map(|&region| read_span(&(0, region))).collect(),
+                    table: Some(learned.spans.clone()),
+                }),
+            }),
             targets: Some(draw.targets.len()),
             first_made,
         });
         // A mip level nothing made has written holds none of the title's
         // texels.
-        let unwritten = inner.any_unwritten(images.iter().flatten().flatten());
+        let named = facts.images.iter().zip(&images);
+        let unwritten = named.flat_map(|(uses, images)| texels_read(uses, images));
+        let unwritten = inner.any_unwritten(unwritten);
+        // The pixel entry alone stores to images.
+        let (pixel_read, stored) = images[1].split_at(images_read(&facts.images[1]));
         if inner.probes_left != 0 {
             // shortcut: of several images the pixel entry reads, the first
-            // given one is probed.
-            let image = images[1].iter().flatten().next();
-            let image = image.map(|image| {
+            // given one of a resource is probed.
+            let image = pixel_read.iter().flatten().find_map(|image| {
+                let key = image.key?;
                 let loaded = image.views.is_some();
+                let (mip, slice) = (image.view.mip, image.view.first_slice);
                 let probed = ProbedImage {
                     base: image_base(image.words),
-                    resource: image.key.0,
-                    mip: image.view.mip,
-                    written: loaded || inner.written.contains(&image.level()),
+                    resource: key.0,
+                    mip,
+                    slice,
+                    written: loaded || inner.written.contains(&(key, mip, slice)),
                 };
-                (image.key, probed)
+                Some((key, probed))
             });
             inner.last_image = image;
         }
@@ -3346,25 +4248,33 @@ impl DrawResolver {
         if first.is_some() {
             inner.shown = first;
         }
-        if images.iter().flatten().all(Option::is_some) {
+        let all = images.iter().flatten().all(Option::is_some);
+        if all {
             inner.drew(&draw.targets);
         }
+        let stored = inner.stored(stored.iter().flatten(), all);
         let placeholder = placeholder(&facts, draw);
         // The target replay fills is this draw's first, not the one shown.
         let fill = inner.fill && placeholder && first.is_some_and(|key| inner.filled.insert(key));
         let [vertex_stops, pixel_stops, geometry_stops] =
-            stage_stops(inner.stops.address + stops_at, facts.stop_slots);
+            stage_stops(inner.stops.address + stops_at, facts.stop_slots, starts);
         // A mesh draw of 0 groups has no pass, so no block: the ring's base
         // stands in, as nothing reads it.
         let launch = launches
             .first()
             .map_or(inner.launch.address, |pass| pass.launch);
         let memory = memory.unwrap_or(launch);
+        let bound = |n: usize| match &given {
+            Some(given) => given.walked.given.get(n).map(|g| g.region),
+            None => first_two.get(n).copied(),
+        };
         let arguments = Arguments {
-            memory,
-            // With no second region its header gives 0 dwords, so the
+            // The header of a region not given says 0 dwords, so the
             // first's buffer stands in (a root SRV cannot be null).
-            memory1: memory1.unwrap_or(memory),
+            memory: std::array::from_fn(|n| match bound(n) {
+                Some((at, region)) if region.dwords != 0 => at,
+                _ => memory,
+            }),
             launch,
             vertex_stops,
             pixel_stops,
@@ -3374,9 +4284,16 @@ impl DrawResolver {
             interpolation_assumed: facts.interpolates,
             placeholder: placeholder || unwritten,
             loaded: any_loaded(images.iter().flatten().flatten()),
-            footprint_assumed: images[1].iter().flatten().any(|image| image.sampled),
+            footprint_assumed: any_sampled(images.iter().flatten().flatten()),
             fill,
+            store_depth_assumed: facts.store_depth_assumed,
             images: tables,
+            stored,
+            slots_passed_over: given.as_ref().map_or(0, |given| {
+                given.walked.ended(|end| end != WalkEnd::Whole) as u64
+            }),
+            written: given.and_then(|given| Some(given.written?.1)),
+            learned: learned.map(|learned| learned.bound),
         };
         Ok((arguments, waves.map(|waves| (waves, launches))))
     }
@@ -3419,21 +4336,29 @@ impl DrawResolver {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::gpu::blit::blob_bytes;
+    use crate::gpu::blit::{blob_bytes, transition};
     use crate::gpu::draw::{
         compile, compute_pipeline, compute_root_signature, COMPUTE_IMAGE_ROOT, COMPUTE_WAVES_ROOT,
     };
-    use crate::gpu::tiles::{read_back, run_once, HostPages};
+    use crate::gpu::tiles::{read_back, run_once, HostPages, TILE_BYTES};
     use crate::gpu::timeline::tests::warp;
+    use crate::gpu::title_memory::TitleHeaps;
     use anaconda_harness::require_gpu;
     use anaconda_memory::list::barrier::{HostBarrier, STATE_TEXTURE_READ};
     use anaconda_memory::list::shader_view::fixture::{
-        texture_view_desc, texture_view_desc_at, unordered_texture_desc, MIP_LEVELS,
-        MOST_DETAILED_MIP,
+        shaped_desc, shaped_unordered_desc, shaped_view_desc, texture_view_desc,
+        texture_view_desc_at, unordered_texture_desc, DIMENSION, MIP_LEVELS, MOST_DETAILED_MIP,
     };
     use anaconda_memory::list::shader_view::TextureView;
     use anaconda_memory::list::target::{fixture, READ_ONLY_DEPTH};
-    use anaconda_shader::{IMAGE_REGISTER, PROFILE};
+    use anaconda_memory::GpuMemory;
+    use anaconda_shader::{
+        IMAGE_REGISTER, INTEGER_IMAGE_REGISTER, PROFILE, WRITABLE_IMAGE_REGISTER,
+        WRITABLE_INTEGER_IMAGE_REGISTER,
+    };
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
+    };
 
     pub(in crate::gpu) struct NoDescriptions;
 
@@ -3494,7 +4419,8 @@ pub(super) mod tests {
         let (resource, desc) = (viewed.resource, &viewed.desc);
         let view = TextureView::unordered(resource, viewed.address, &view, desc).unwrap();
         let mut inner = resolver.inner.lock().unwrap();
-        resolver.image_named(&mut inner, 0, view.texture.words(), (used, false))
+        let used = (used, [false; 2], Shape::Plane, Texels::Either);
+        resolver.image_named(&mut inner, 0, view.texture.words(), used)
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 83): a T# of one
@@ -3533,7 +4459,8 @@ pub(super) mod tests {
         assert!(level(1).is_err());
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         resolver.inner.lock().unwrap().drew(&[target]);
-        let named = [0, 1].map(|mip| level(mip).unwrap().level());
+        let named = [0, 1].map(|mip| level(mip).unwrap());
+        let named = named.map(|image| (image.key.unwrap(), image.view.mip));
         assert_eq!(named, [0, 1].map(|mip| (viewed_key(&viewed), mip)));
         assert_eq!([0, 1].map(written), [false, true]);
         resolver.opened_unordered(2);
@@ -3542,40 +4469,52 @@ pub(super) mod tests {
         assert!(!written(1));
     }
 
-    /// The texels across and down of the first level of the view a compute
-    /// program reads `image` by, and the levels of that view.
-    fn seen(gpu: &GpuContext, resolver: &DrawResolver, image: GivenImage) -> [u32; 3] {
-        const BYTES: u64 = 12;
-        let uses = [ImageUse {
-            site: anaconda_shader::ImageSite {
-                sgpr: 0,
-                paired: true,
-                offset: 0,
-            },
-            stored: false,
-            sampled: image.sampled,
-        }];
+    /// An image a program declares as one of `shape`.
+    fn image_use(shape: Shape, stored: bool, any_level: bool) -> ImageUse {
+        ImageUse {
+            site: ImageSite::through(0, true, 0),
+            shape,
+            stored,
+            texels: Texels::Either,
+            sampled: any_level,
+            levels: any_level,
+        }
+    }
+
+    /// The first `N` dwords of the buffer `seen` after the compute program of
+    /// the declarations and the body `hlsl`, given `images` for `uses`; the
+    /// barriers `first` are recorded before it.
+    fn ran<const N: usize>(
+        gpu: &GpuContext,
+        resolver: &DrawResolver,
+        (uses, images): (&[ImageUse], &[Option<GivenImage>]),
+        first: &[D3D12_RESOURCE_BARRIER],
+        [declared, body]: [&str; 2],
+    ) -> [u32; N] {
+        let bytes = 4 * N;
         let inner = &mut resolver.inner.lock().unwrap();
-        let table = resolver.image_table(inner, Subject::Program(0), &uses, &[Some(image)]);
+        let table = resolver.image_table(inner, Subject::Program(0), uses, images);
         let table = D3D12_GPU_DESCRIPTOR_HANDLE {
             ptr: table.unwrap().unwrap(),
         };
         let hlsl = format!(
-            "Texture2D<float4> read : register(t{IMAGE_REGISTER}); \
-             RWByteAddressBuffer seen : register(u0); \
-             [numthreads(1, 1, 1)] void main() {{ \
-             uint3 size; read.GetDimensions(0, size.x, size.y, size.z); seen.Store3(0, size); }}"
+            "{declared} RWByteAddressBuffer seen : register(u0); \
+             [numthreads(1, 1, 1)] void main() {{ {body} }}"
         );
         let device = gpu.device();
         let code = compile(&hlsl, "main", PROFILE).unwrap();
-        let root = compute_root_signature(device, COMPUTE_REGIONS_FIRST, false).unwrap();
+        let stores = uses.iter().any(|image| image.stored);
+        let root = compute_root_signature(device, COMPUTE_REGIONS_FIRST, stores).unwrap();
         let pipeline = compute_pipeline(device, &root, blob_bytes(&code)).unwrap();
-        let mut desc = buffer_desc(BYTES);
+        let mut desc = buffer_desc(bytes as u64);
         desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let (heap, state) = (D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON);
         let buffer = committed(device, heap, &desc, state, None).unwrap();
         // SAFETY: all it names outlives the call, which waits for the list.
         run_once(gpu, |list| unsafe {
+            if !first.is_empty() {
+                list.ResourceBarrier(first);
+            }
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pipeline);
             list.SetDescriptorHeaps(&[Some(resolver.images.clone())]);
@@ -3585,16 +4524,32 @@ pub(super) mod tests {
             list.Dispatch(1, 1, 1);
         })
         .unwrap();
-        let read = read_back(gpu, &buffer, 0, BYTES as usize).unwrap();
+        let read = read_back(gpu, &buffer, 0, bytes).unwrap();
         std::array::from_fn(|n| u32::from_le_bytes(read[n * 4..][..4].try_into().unwrap()))
+    }
+
+    /// The texels across and down of the first level of the view a compute
+    /// program reads `image` by, and the levels of that view.
+    fn seen(gpu: &GpuContext, resolver: &DrawResolver, image: GivenImage) -> [u32; 3] {
+        let uses = [image_use(Shape::Plane, false, image.any_level)];
+        let declared = format!("Texture2D<float4> read : register(t{IMAGE_REGISTER});");
+        let body = "uint3 size; read.GetDimensions(0, size.x, size.y, size.z); \
+                    seen.Store3(0, size);";
+        ran(
+            gpu,
+            resolver,
+            (&uses, &[Some(image)]),
+            &[],
+            [&declared, body],
+        )
     }
 
     /// What this proves (docs/shader-draw-form.md §11.10): a program reads a
     /// T# of several mip levels by a view of them all, of the title's
     /// texture from its base level on, of a loaded one from that texture's
     /// first; and a level nothing wrote counts as a placeholder's where the
-    /// program may read it: the base level, and for an `image_sample` every
-    /// one.
+    /// program may read it: the base level, and for an access of them all
+    /// every one, which is a sample's assumed footprint only for a sample.
     #[test]
     fn a_t_sharp_of_several_levels_is_given_a_view_of_them_all() {
         let gpu = Arc::new(require_gpu!(warp()));
@@ -3602,7 +4557,7 @@ pub(super) mod tests {
         let memory = HostPages::new(1).unwrap();
         let address = memory.at() as u64;
         let desc = fixture::with_flags(fixture::texture_desc(RGBA8, 1, 4), UNORDERED);
-        let given = |resource, (first, count), by_sample| {
+        let given = |resource, (first, count), of_levels: [bool; 2]| {
             resolver.texture_viewed(&Viewed {
                 resource,
                 address,
@@ -3611,12 +4566,13 @@ pub(super) mod tests {
             let view = fixture::with(texture_view_desc(RGBA8), MOST_DETAILED_MIP, first);
             let view = fixture::with(view, MIP_LEVELS, count);
             let view = TextureView::checked(1, address, &view, &desc).unwrap();
-            let used = (STATE_PIXEL_SHADER_RESOURCE, by_sample);
+            let texels = Texels::Floats;
+            let used = (STATE_PIXEL_SHADER_RESOURCE, of_levels, Shape::Plane, texels);
             let words = view.texture.words();
             let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
             resolver.with_levels_loaded(0, named.unwrap()).unwrap()
         };
-        let loaded = given(0, (1, 3), true);
+        let loaded = given(0, (1, 3), [true; 2]);
         // SAFETY: the texture is live.
         let texture = unsafe { loaded.texture.as_ref().unwrap().GetDesc() };
         let of_level_1 = (u64::from(fixture::SIDE / 2), 3);
@@ -3635,17 +4591,430 @@ pub(super) mod tests {
         assert!(resolver.render_target(&target).is_some());
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         resolver.inner.lock().unwrap().drew(&[target]);
-        assert_eq!(seen(&gpu, &resolver, given(1, (1, 3), true)), want);
-        for (levels, by_sample, unwritten) in [
-            ((1, 1), true, false),
-            ((1, 3), false, false),
-            ((1, 3), true, true),
-            ((0, 2), false, true),
+        assert_eq!(seen(&gpu, &resolver, given(1, (1, 3), [true; 2])), want);
+        // By a sample that picks its levels, by a load of one, by an access
+        // of the base level.
+        let [sample, load, base] = [[true, true], [false, true], [false, false]];
+        for (levels, of_levels, unwritten) in [
+            ((1, 1), sample, false),
+            ((1, 3), base, false),
+            ((1, 3), sample, true),
+            ((1, 3), load, true),
+            ((0, 2), base, true),
         ] {
-            let image = given(1, levels, by_sample);
+            let image = given(1, levels, of_levels);
             let said = resolver.inner.lock().unwrap().any_unwritten([&image]);
-            assert_eq!(said, unwritten, "{levels:?}, by a sample: {by_sample}");
+            assert_eq!(said, unwritten, "{levels:?}, of its levels: {of_levels:?}");
+            assert_eq!(any_sampled([&image]), of_levels == sample);
         }
+    }
+
+    /// The shapes a T# may have.
+    const SHAPES: [Shape; 4] = [Shape::Line, Shape::Plane, Shape::Volume, Shape::Layers];
+
+    /// The resource `n` at the title address of resource `n`, a texture in
+    /// `format` of three mip levels that allows unordered access, for views
+    /// of `shape`: of 6 slices, or as deep, and a 1D one of one.
+    fn shaped(n: u64, shape: Shape, format: u32) -> Viewed {
+        let slices = if shape == Shape::Line { 1 } else { 6 };
+        let desc = shaped_desc(format, shape, slices, 3);
+        Viewed {
+            resource: n,
+            address: address_of(n),
+            desc: fixture::with_flags(desc, UNORDERED).try_into().unwrap(),
+        }
+    }
+
+    /// What `resolver` gives a program for the T# of `view` of `viewed`,
+    /// used in the state `used` as an image of `shape`.
+    fn given_as(
+        resolver: &DrawResolver,
+        view: &TextureView,
+        (used, shape): (u32, Shape),
+    ) -> Result<GivenImage, String> {
+        given_of(resolver, view, (used, shape, Texels::Either))
+    }
+
+    /// As [`given_as`], of an image of `texels`.
+    fn given_of(
+        resolver: &DrawResolver,
+        view: &TextureView,
+        (used, shape, texels): (u32, Shape, Texels),
+    ) -> Result<GivenImage, String> {
+        let words = view.texture.words();
+        let mut inner = resolver.inner.lock().unwrap();
+        resolver.image_named(&mut inner, 0, words, (used, [false; 2], shape, texels))
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 102): a program
+    /// stores to the mip level and the slices of a texture of each shape a
+    /// T# names, and a later one reads them there, each by a view of that
+    /// shape; and a slice of an array no made dispatch stored to counts as a
+    /// placeholder's, as a level does.
+    #[test]
+    fn an_image_of_each_shape_is_stored_to_and_read_by_views_of_it() {
+        const R32_FLOAT: u32 = 41;
+        // Of level 1; each texel is the last of its row, and but for a 1D
+        // image not of the last row.
+        let half = fixture::SIDE / 2;
+        for (n, shape, stored, read, texels, size) in [
+            (1, Shape::Line, [0, 1], [0, 1], ["31", "31"], [half, 0, 0]),
+            (
+                2,
+                Shape::Plane,
+                [0, 1],
+                [0, 1],
+                ["uint2(31, 30)", "uint2(31, 30)"],
+                [half, half, 0],
+            ),
+            (
+                3,
+                Shape::Volume,
+                [0, 3],
+                [0, 1],
+                ["uint3(31, 30, 2)", "uint3(31, 30, 2)"],
+                [half, half, 3],
+            ),
+            // The one texel is of slice 4 of the texture.
+            (
+                4,
+                Shape::Layers,
+                [2, 3],
+                [3, 2],
+                ["uint3(31, 30, 2)", "uint3(31, 30, 1)"],
+                [half, half, 2],
+            ),
+        ] {
+            let gpu = Arc::new(require_gpu!(warp()));
+            let resolver = resolver(&gpu);
+            let viewed = shaped(n, shape, R32_FLOAT);
+            resolver.texture_viewed(&viewed);
+            let (address, desc) = (viewed.address, &viewed.desc);
+            let to_store = shaped_unordered_desc(R32_FLOAT, shape, 1, stored);
+            let to_store = TextureView::unordered(n, address, &to_store, desc).unwrap();
+            let to_read = |slices| {
+                let view = shaped_view_desc(R32_FLOAT, shape, [1, 2], slices);
+                let view = TextureView::checked(n, address, &view, desc).unwrap();
+                given_as(&resolver, &view, (STATE_PIXEL_SHADER_RESOURCE, shape)).unwrap()
+            };
+            let image = given_as(&resolver, &to_store, (STATE_UNORDERED_ACCESS, shape)).unwrap();
+            let unwritten =
+                |image: &GivenImage| resolver.inner.lock().unwrap().any_unwritten([image]);
+
+            let (kind, size_of) = match shape {
+                Shape::Line => ("1D", "size.x"),
+                Shape::Plane => ("2D", "size.x, size.y"),
+                Shape::Volume => ("3D", "size.x, size.y, size.z"),
+                Shape::Layers => ("2DArray", "size.x, size.y, size.z"),
+            };
+            let texture = image.texture.clone().unwrap();
+            let levels: Vec<_> = image.levels(1).collect();
+            let declared =
+                format!("RWTexture{kind}<float> image : register(u{WRITABLE_IMAGE_REGISTER});");
+            let body = format!("image[{}] = 7.5; seen.Store(0, 1);", texels[0]);
+            let uses = [image_use(shape, true, false)];
+            let images = [Some(image)];
+            let hlsl = [declared.as_str(), &body];
+            let [done] = ran(&gpu, &resolver, (&uses, &images), &[], hlsl);
+            assert_eq!(done, 1, "{shape:?}");
+
+            assert!(made(barrier(&resolver, n, STATE_TEXTURE_READ)));
+            let image = to_read(read);
+            assert!(unwritten(&image), "{shape:?}");
+            resolver.inner.lock().unwrap().written.extend(levels);
+            assert!(!unwritten(&image), "{shape:?}");
+            if shape == Shape::Layers {
+                assert!(unwritten(&to_read([4, 2])), "slice 5 is not stored to");
+            }
+            let to_read_state = transition(
+                &texture,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            let declared = format!("Texture{kind}<float> image : register(t{IMAGE_REGISTER});");
+            let body = format!(
+                "uint4 size = 0; image.GetDimensions(0, {size_of}, size.w); \
+                 seen.Store4(0, size); seen.Store(16, asuint(image[{}]));",
+                texels[1]
+            );
+            let uses = [image_use(shape, false, false)];
+            let images = [Some(image)];
+            let hlsl = [declared.as_str(), &body];
+            let seen: [u32; 5] = ran(&gpu, &resolver, (&uses, &images), &[to_read_state], hlsl);
+            let [across, down, slices] = size;
+            let want = [across, down, slices, 2, 7.5f32.to_bits()];
+            assert_eq!(seen, want, "{shape:?}");
+        }
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 114): a program that
+    /// stores to, counts in and loads from an image of whole numbers finds the
+    /// view of it at the registers it declares for those; and an image declared
+    /// one of floats alone is not given such a one.
+    #[test]
+    fn an_image_of_whole_numbers_is_written_and_read_through_the_same_views() {
+        const R32_UINT: u32 = 42;
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        let viewed = shaped(1, Shape::Plane, R32_UINT);
+        resolver.texture_viewed(&viewed);
+        let view = unordered_texture_desc(R32_UINT, 1);
+        let view = TextureView::unordered(1, viewed.address, &view, &viewed.desc).unwrap();
+        for state in [STATE_UNORDERED_ACCESS, STATE_PIXEL_SHADER_RESOURCE] {
+            let refused = given_of(&resolver, &view, (state, Shape::Plane, Texels::Floats));
+            let refused = refused.unwrap_err();
+            let why = "no served view format matches the T# and the resource";
+            assert!(refused.ends_with(why), "{refused}");
+        }
+        assert!(resolver.host_target(1).is_none());
+
+        let used = (STATE_UNORDERED_ACCESS, Shape::Plane, Texels::Counted);
+        let image = given_of(&resolver, &view, used).unwrap();
+        let texture = image.texture.clone().unwrap();
+        let declared =
+            format!("RWTexture2D<uint> numbers : register(u{WRITABLE_INTEGER_IMAGE_REGISTER});");
+        let body = "numbers[uint2(31, 30)] = 0x80000005; uint old; \
+                    InterlockedAdd(numbers[uint2(31, 30)], 2, old); seen.Store(0, old);";
+        let uses = [image_use(Shape::Plane, true, false)];
+        let hlsl = [declared.as_str(), body];
+        let old: [u32; 1] = ran(&gpu, &resolver, (&uses, &[Some(image)]), &[], hlsl);
+        assert_eq!(old, [0x8000_0005]);
+
+        assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
+        let as_read = (STATE_PIXEL_SHADER_RESOURCE, Shape::Plane);
+        let image = given_as(&resolver, &view, as_read).unwrap();
+        let to_read = transition(
+            &texture,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+        let declared = format!("Texture2D<uint4> numbers : register(t{INTEGER_IMAGE_REGISTER});");
+        let body = "seen.Store4(0, numbers[uint2(31, 30)]);";
+        let uses = [image_use(Shape::Plane, false, false)];
+        let hlsl = [declared.as_str(), body];
+        let seen: [u32; 4] = ran(&gpu, &resolver, (&uses, &[Some(image)]), &[to_read], hlsl);
+        assert_eq!(seen, [0x8000_0007, 0, 0, 1]);
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 102): a T# is given
+    /// to a program only as an image of its own shape, and one stored to as
+    /// another makes no texture.
+    #[test]
+    fn a_t_sharp_of_another_shape_than_the_program_s_image_is_not_given() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        for (n, of) in (1..).zip(SHAPES) {
+            let viewed = shaped(n, of, RGBA8);
+            resolver.texture_viewed(&viewed);
+            let view = shaped_unordered_desc(RGBA8, of, 1, [0, 3]);
+            let view = TextureView::unordered(n, viewed.address, &view, &viewed.desc).unwrap();
+            for shape in SHAPES {
+                let as_read = given_as(&resolver, &view, (STATE_PIXEL_SHADER_RESOURCE, shape));
+                if shape == of {
+                    let view = as_read.unwrap().view;
+                    assert_eq!((view.shape, view.mip), (of, 1));
+                    continue;
+                }
+                let as_stored = given_as(&resolver, &view, (STATE_UNORDERED_ACCESS, shape));
+                let want =
+                    format!("the T# is of shape {of:?}, and the shader's image of shape {shape:?}");
+                for refused in [as_read, as_stored] {
+                    let refused = refused.unwrap_err();
+                    assert!(refused.ends_with(&want), "{refused}");
+                }
+                assert!(resolver.host_target(n).is_none(), "{want}");
+            }
+        }
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 131): the T# of
+    /// a cube's view gives a program the view of the array of its faces, where
+    /// it declares an array it reads, and nowhere else.
+    #[test]
+    fn a_cube_s_t_sharp_gives_the_array_of_its_faces() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        let viewed = shaped(1, Shape::Layers, RGBA8);
+        resolver.texture_viewed(&viewed);
+        // A cube's view has its clamp where an array's has its first slice, and
+        // names no slices.
+        let [cube, array] = [(9, [0, 0]), (5, [0, 6])].map(|(dimension, slices)| {
+            let view = shaped_view_desc(RGBA8, Shape::Layers, [0, 3], slices);
+            let view = fixture::with(view, DIMENSION, dimension);
+            TextureView::checked(1, viewed.address, &view, &viewed.desc).unwrap()
+        });
+        for shape in SHAPES {
+            let read = |view| given_as(&resolver, view, (STATE_PIXEL_SHADER_RESOURCE, shape));
+            let (of_cube, of_array) = (read(&cube), read(&array));
+            assert_eq!(of_cube.is_ok(), shape == Shape::Layers);
+            assert_eq!(of_cube.map(|of| of.view), of_array.map(|of| of.view));
+            let stored = given_as(&resolver, &cube, (STATE_UNORDERED_ACCESS, shape));
+            assert!(stored.is_err(), "{shape:?}");
+        }
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 102): an image not
+    /// given gets a null view of the shape the program declares it as, in
+    /// the place the program reads it or stores to it by, and a table that
+    /// has a writable view has all of them; and a program that uses null
+    /// views of every shape reads zeros. So does one given the views of no
+    /// resource the title made (§12.4, 122).
+    #[test]
+    fn an_image_not_given_gets_a_null_view_of_the_shape_declared() {
+        let uses: Vec<_> = [false, true]
+            .into_iter()
+            .flat_map(|stored| SHAPES.map(|shape| image_use(shape, stored, false)))
+            .collect();
+        let images: Vec<Option<GivenImage>> = uses.iter().map(|_| None).collect();
+        let views: Vec<_> = table_views(&uses, &images).collect();
+        assert!(views.iter().all(|(_, _, texture, _)| texture.is_none()));
+        let of = |stores| {
+            views
+                .iter()
+                .filter(move |(_, stored, ..)| *stored == stores)
+        };
+        let read: Vec<_> = of(false)
+            .map(|(n, _, _, view)| (*n, read_desc(view).ViewDimension))
+            .collect();
+        let want = [
+            D3D12_SRV_DIMENSION_TEXTURE1D,
+            D3D12_SRV_DIMENSION_TEXTURE2D,
+            D3D12_SRV_DIMENSION_TEXTURE3D,
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+        ];
+        assert_eq!(read, Vec::from_iter((0..).zip(want)));
+        let stored: Vec<_> = of(true)
+            .map(|(n, _, _, view)| (*n, stored_desc(view).ViewDimension))
+            .collect();
+        let want = [
+            D3D12_UAV_DIMENSION_TEXTURE1D,
+            D3D12_UAV_DIMENSION_TEXTURE2D,
+            D3D12_UAV_DIMENSION_TEXTURE3D,
+            D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+        ];
+        assert_eq!(stored[..4], Vec::from_iter((IMAGES_READ..).zip(want)));
+        let places = Vec::from_iter(stored.iter().map(|(n, _)| *n));
+        assert_eq!(places, Vec::from_iter(IMAGES_READ..TABLE_VIEWS));
+
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        let mut declared = String::new();
+        let mut body = "float4 sum = 0;".to_string();
+        for (n, kind, at) in [
+            (0, "1D", "0"),
+            (1, "2D", "uint2(0, 0)"),
+            (2, "3D", "uint3(0, 0, 0)"),
+            (3, "2DArray", "uint3(0, 0, 0)"),
+        ] {
+            let (read, write) = (IMAGE_REGISTER + n, WRITABLE_IMAGE_REGISTER + n);
+            declared += &format!(
+                "Texture{kind}<float4> read{n} : register(t{read}); \
+                 RWTexture{kind}<float4> write{n} : register(u{write});"
+            );
+            body += &format!("write{n}[{at}] = 1; sum += read{n}[{at}];");
+        }
+        body += "seen.Store(0, 1); seen.Store4(4, asuint(sum));";
+        let hlsl = [declared.as_str(), &body];
+        let null = |used: &ImageUse| {
+            let state = match used.stored {
+                true => STATE_UNORDERED_ACCESS,
+                false => STATE_PIXEL_SHADER_RESOURCE,
+            };
+            let used = (state, used.shape, used.texels);
+            sampled_as(&resolver, used.1.null(), used).unwrap()
+        };
+        let made_null: Vec<_> = uses.iter().map(|used| Some(null(used))).collect();
+        assert!(table_views(&uses, &made_null).eq(table_views(&uses, &images)));
+        for images in [images, made_null] {
+            let seen: [u32; 5] = ran(&gpu, &resolver, (&uses, &images), &[], hlsl);
+            assert_eq!(seen, [1, 0, 0, 0, 0]);
+        }
+    }
+
+    /// What `resolver` gives a program for the T# `words`, used in the state
+    /// `used` by a sample that picks among every level, as an image of `shape`
+    /// and of `texels`.
+    fn sampled_as(
+        resolver: &DrawResolver,
+        words: [u32; T_DWORDS],
+        (used, shape, texels): (u32, Shape, Texels),
+    ) -> Result<GivenImage, String> {
+        let used = (used, [true; 2], shape, texels);
+        let mut inner = resolver.inner.lock().unwrap();
+        resolver.image_named(&mut inner, 0, words, used)
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 122): a view of no
+    /// resource is given to a program that declares an image of its shape, in
+    /// each state and of each kind of texels, and to no other; it has no
+    /// texture, and nothing says of it that it is a placeholder, loaded, or
+    /// sampled by an assumed footprint. A T# of zeros, and a null one without
+    /// its mark, are T#s of no view, as before.
+    #[test]
+    fn a_view_of_no_resource_is_given_as_an_image_of_its_shape_and_no_placeholder() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        for of in SHAPES {
+            for (used, shape) in [STATE_UNORDERED_ACCESS, STATE_PIXEL_SHADER_RESOURCE]
+                .into_iter()
+                .flat_map(|used| SHAPES.map(|shape| (used, shape)))
+            {
+                for texels in [Texels::Floats, Texels::Either, Texels::Counted] {
+                    let image = sampled_as(&resolver, of.null(), (used, shape, texels));
+                    if shape != of {
+                        let want = format!(
+                            "the T# is of shape {of:?}, and the shader's image of shape {shape:?}"
+                        );
+                        let refused = image.unwrap_err();
+                        assert!(refused.ends_with(&want), "{refused}");
+                        continue;
+                    }
+                    let image = resolver.with_levels_loaded(0, image.unwrap()).unwrap();
+                    assert_eq!(image.words, of.null());
+                    assert!(image.texture.is_none());
+                    assert!(!resolver.inner.lock().unwrap().any_unwritten([&image]));
+                    assert!(!any_loaded([&image]) && !any_sampled([&image]));
+                    assert_eq!(image.levels(1).count(), 0);
+                    assert_eq!(host_view(Some(&image), shape), (None, null_view(of)));
+                }
+            }
+        }
+        let mut unmarked = Shape::Plane.null();
+        unmarked[7] = 0;
+        for words in [[0; T_DWORDS], unmarked] {
+            let used = (STATE_PIXEL_SHADER_RESOURCE, Shape::Plane, Texels::Floats);
+            let refused = sampled_as(&resolver, words, used).unwrap_err();
+            assert!(
+                refused.ends_with("the title made no view there"),
+                "{refused}"
+            );
+        }
+    }
+
+    /// What this proves: D3D12 numbers a texture's levels slice by slice.
+    #[test]
+    fn a_level_of_a_slice_is_numbered_after_the_slices_before_it() {
+        let array = viewed_key(&shaped(1, Shape::Layers, RGBA8));
+        assert_eq!([0, 2].map(|slice| subresource((array, 1, slice))), [1, 7]);
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 102): a 3D texture
+    /// the title may bind as a depth target, which D3D12 has none of, is
+    /// refused by name.
+    #[test]
+    fn a_3d_depth_texture_is_refused() {
+        const R32_TYPELESS: u32 = 39;
+        let gpu = Arc::new(require_gpu!(warp()));
+        let desc = shaped_desc(R32_TYPELESS, Shape::Volume, 4, 1);
+        let depth = Viewed {
+            desc: fixture::with_flags(desc, DEPTH).try_into().unwrap(),
+            ..shaped(1, Shape::Volume, RGBA8)
+        };
+        let made = texture(gpu.device(), viewed_key(&depth), true, |_| {
+            STATE_DEPTH_WRITE
+        });
+        let refused = made.unwrap_err();
+        assert!(refused.ends_with("D3D12 has no 3D depth one"), "{refused}");
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4, 83): of two
@@ -3666,7 +5035,7 @@ pub(super) mod tests {
             let resource = target.view.resource;
             assert!(made(barrier(&resolver, resource, STATE_TEXTURE_READ)));
             let given = given(&resolver, &viewed, (RGBA8, 0), STATE_PIXEL_SHADER_RESOURCE);
-            assert_eq!(given.unwrap().key.0, resource);
+            assert_eq!(given.unwrap().key.unwrap().0, resource);
         }
     }
 
@@ -3701,7 +5070,7 @@ pub(super) mod tests {
                 .unwrap()
                 .texture
                 .words();
-            let used = (used, false);
+            let used = (used, [false; 2], Shape::Plane, Texels::Either);
             let named = resolver.image_named(&mut resolver.inner.lock().unwrap(), 0, words, used);
             resolver.with_levels_loaded(0, named?)
         };
@@ -3717,7 +5086,8 @@ pub(super) mod tests {
         let level = unsafe { first.texture.as_ref().unwrap().GetDesc() };
         let of_level_1 = (u64::from(fixture::SIDE / 2), 1);
         assert_eq!((level.Width, level.MipLevels), of_level_1);
-        assert_eq!(host_view(Some(&first)).2, [0, 1]);
+        let (_, seen) = host_view(Some(&first), Shape::Plane);
+        assert_eq!((seen.mip, seen.levels), (0, 1));
         assert_eq!(read(1).unwrap().texture, first.texture);
         view(0);
         assert_ne!(read(1).unwrap().texture, first.texture);
@@ -3733,6 +5103,14 @@ pub(super) mod tests {
 
         let stored = given(0, STATE_UNORDERED_ACCESS).err().unwrap();
         assert!(stored.contains("no resource to store to"), "{stored}");
+        // The one slice as an array's: no view at an address is, but the T#
+        // of an older resource there may be.
+        let layers = shaped_view_desc(RGBA8, Shape::Layers, [0, 1], [0, 1]);
+        let layers = TextureView::checked(2, address, &layers, &desc).unwrap();
+        let used = (STATE_PIXEL_SHADER_RESOURCE, Shape::Layers);
+        let refused = given_as(&resolver, &layers, used).unwrap_err();
+        let want = "only a 2D image is loaded from it";
+        assert!(refused.ends_with(want), "{refused}");
 
         view(2);
         assert!(!any_loaded([&read(1).unwrap()]));
@@ -3748,7 +5126,7 @@ pub(super) mod tests {
         assert!(resolver.render_target(&target).is_some());
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         let drawn = read(0).unwrap();
-        assert_eq!((drawn.key.0, any_loaded([&drawn])), (1, false));
+        assert_eq!((drawn.key.unwrap().0, any_loaded([&drawn])), (1, false));
     }
 
     /// `DXGI_FORMAT_R8G8B8A8_UNORM` and its sRGB form.
@@ -3797,7 +5175,8 @@ pub(super) mod tests {
         format: u32,
         used: u32,
     ) -> Result<(u64, Option<ID3D12Resource>), String> {
-        given(resolver, viewed, (format, 0), used).map(|image| (image.key.0, image.texture))
+        given(resolver, viewed, (format, 0), used)
+            .map(|image| (image.key.unwrap().0, image.texture))
     }
 
     /// What this proves: a table past the image heap's end is refused, one
@@ -3807,16 +5186,7 @@ pub(super) mod tests {
     fn a_full_image_heap_refuses_tables_until_the_execute_has_run() {
         let gpu = Arc::new(require_gpu!(warp()));
         let resolver = resolver(&gpu);
-        let site = anaconda_shader::ImageSite {
-            sgpr: 0,
-            paired: true,
-            offset: 0,
-        };
-        let image = |stored| ImageUse {
-            site,
-            stored,
-            sampled: false,
-        };
+        let image = |stored| image_use(Shape::Plane, stored, false);
         let table = |uses: &[ImageUse]| {
             let images: Vec<_> = uses.iter().map(|_| None).collect();
             let inner = &mut resolver.inner.lock().unwrap();
@@ -3828,8 +5198,162 @@ pub(super) mod tests {
         assert!(table(&[image(false), image(true)]).is_ok());
         assert!(matches!(table(&[image(false)]), Err(Unresolved::Arguments)));
         assert!(matches!(table(&[]), Ok(None)));
+        // Learned commits take their views from the same room (step 123):
+        // full, a table of one is refused, and an empty one, which the root
+        // signature declares all the same, starts at the heap's extra room.
+        let commit = Opened {
+            buffer: committed(
+                gpu.device(),
+                D3D12_HEAP_TYPE_DEFAULT,
+                &buffer_desc(0x100),
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+            )
+            .unwrap(),
+            at: 0,
+            base: 0x7d_0000_0000,
+            len: 0x100,
+        };
+        let commits = |views: &[(&Opened, (u64, u64))]| {
+            let inner = &mut resolver.inner.lock().unwrap();
+            let first = inner.views_taken(Subject::Program(0), views.len())?;
+            Ok::<_, Unresolved>(resolver.commit_table(first, views))
+        };
+        let commit = &[(&commit, commit.span())];
+        assert!(matches!(commits(commit), Err(Unresolved::Arguments)));
+        assert_eq!(commits(&[]), Ok(resolver.table_at(IMAGE_VIEWS)));
+        resolver.ran();
+        assert_eq!(commits(commit), Ok(resolver.table_at(0)));
+        assert_eq!(resolver.inner.lock().unwrap().image_views, 1);
         resolver.ran();
         assert_eq!(table(&[image(false)]).unwrap(), first);
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 134): with no
+    /// view left for it a draw that learns gets a table of no commit, each one
+    /// left out counted, and is not refused; the next execute's gets the one
+    /// held and takes no view of the images, and is given the same again,
+    /// while the base of one no longer held is forgotten; and a twin let go of
+    /// has the next draw make it again.
+    #[test]
+    fn draws_share_one_table_with_views_of_its_own() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let pages = HostPages::new(1).unwrap();
+        let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), BTreeSet::new())
+            .unwrap();
+        let held = (pages.at() as u64, TILE_BYTES);
+        heaps.commit(held.0, held.1).unwrap();
+        let resolver = heaps.resolver().unwrap();
+        // Two dwords of it, and one in a commit the title freed since.
+        let freed = (0x7d_0000_0000, TILE_BYTES);
+        for (at, commit) in [(held.0 + 8, held), (freed.0, freed)] {
+            let given = Given::default();
+            let mut inner = resolver.inner.lock().unwrap();
+            let learned = &mut inner.learned;
+            let miss = learned.missed(Learner::Draws, at, &given, |_| Some(commit));
+            assert!(miss.taught());
+        }
+        let table = || resolver.draws_table(Subject::Description(0)).unwrap();
+        let counts = || {
+            let counts = resolver.draws_learned_counts().unwrap();
+            (counts.tables.count, counts.views, counts.left_out)
+        };
+        let end = IMAGE_VIEWS + DRAWS_TABLE_VIEWS;
+        resolver.inner.lock().unwrap().draws_views = DRAWS_TABLE_VIEWS;
+        let empty = table();
+        assert_eq!(empty.bound.table, resolver.table_at(end));
+        assert!(empty.spans.is_empty() && empty.bound.read.is_empty());
+        assert_eq!(counts(), (0, 0, 1));
+        let learned = |resolver: &DrawResolver| {
+            let inner = resolver.inner.lock().unwrap();
+            inner.learned.of(Learner::Draws).to_vec()
+        };
+        assert_eq!(learned(resolver), [held.0], "the freed one is forgotten");
+        assert_eq!(resolver.draws_spans()[..], [held]);
+        resolver.ran();
+        // Whose last view an image takes.
+        resolver.inner.lock().unwrap().image_views = IMAGE_VIEWS - 1;
+        let first = table();
+        assert_eq!(first.bound.table, resolver.table_at(IMAGE_VIEWS));
+        let image = [image_use(Shape::Plane, false, false)];
+        let images = {
+            let inner = &mut resolver.inner.lock().unwrap();
+            resolver.image_table(inner, Subject::Program(0), &image, &[None])
+        };
+        assert!(images.is_ok());
+        assert_eq!(first.spans[..], [held]);
+        assert_eq!(first.headers[..], [commit_region(held)]);
+        assert_eq!(first.bound.read.len(), 1);
+        assert_eq!(counts(), (1, 1, 1));
+        assert_eq!(table().bound, first.bound, "the same one");
+        assert_eq!(counts(), (1, 1, 1));
+        let mut inner = resolver.inner.lock().unwrap();
+        inner.draws_table.as_mut().unwrap().twins_let_go += 1;
+        drop(inner);
+        let second = table().bound;
+        assert_ne!(second.list, first.bound.list);
+        assert_eq!(second.table, resolver.table_at(IMAGE_VIEWS + 1));
+        assert_eq!(counts(), (2, 2, 1));
+        resolver.give_no_learned_regions();
+        resolver.ran();
+        assert!(table().spans.is_empty());
+        assert_eq!(counts(), (2, 2, 1));
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 steps 52 and 134): a
+    /// learned commit that did not open, as half of its allocation was only
+    /// reserved, is left out of the draws' table, and is in the first one made
+    /// after the title committed the rest, not skipped for the tries left; nor
+    /// is the commit of another reserve made where that one was, later.
+    #[test]
+    fn a_learned_commit_is_tried_again_once_more_of_it_is_committed() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), BTreeSet::new())
+            .unwrap();
+        let half = TILE_BYTES as usize;
+        let reserve = |at: Option<*const std::ffi::c_void>| {
+            // SAFETY: a reserve of this test's own, freed below.
+            unsafe { VirtualAlloc(at, 2 * half, MEM_RESERVE, PAGE_READWRITE) }
+        };
+        let room = reserve(None);
+        let held = (room as u64, 2 * TILE_BYTES);
+        let commit = |bytes| {
+            // SAFETY: pages of that reserve.
+            let at = unsafe { VirtualAlloc(Some(room), bytes, MEM_COMMIT, PAGE_READWRITE) };
+            assert_eq!(at, room);
+            heaps.commit(held.0, bytes as u64).unwrap();
+        };
+        commit(half);
+        let resolver = heaps.resolver().unwrap();
+        {
+            let learned = &mut resolver.inner.lock().unwrap().learned;
+            let given = Given::default();
+            let miss = learned.missed(Learner::Draws, held.0, &given, |_| Some(held));
+            assert!(miss.taught());
+        }
+        let spans = || {
+            resolver.ran();
+            resolver.draws_table(Subject::Description(0)).unwrap().spans
+        };
+        // SAFETY: that reserve, over which a release leaves no heap open.
+        let free = || unsafe { VirtualFree(room, 0, MEM_RELEASE) }.is_ok();
+        let another = || {
+            assert!(heaps.release(held.0, 0, &mut &free));
+            assert_eq!(reserve(Some(room)), room);
+        };
+        assert!(spans().is_empty());
+        commit(2 * half);
+        assert_eq!(spans()[..], [held]);
+        another();
+        commit(half);
+        assert!(spans().is_empty());
+        another();
+        commit(2 * half);
+        assert_eq!(spans()[..], [held]);
+        drop(heaps);
+        assert!(free());
     }
 
     /// What this proves: a T# of a resource never bound as a target finds
@@ -4069,12 +5593,73 @@ pub(super) mod tests {
     #[test]
     fn a_stage_with_no_stop_slots_points_inside_the_piece() {
         let s = 0x1000;
-        assert_eq!(stage_stops(s, [3, 2, 1]), [s, s + 12, s + 20]);
+        let at = |slots, reports| stage_stops(s, slots, piece_parts(slots, reports).0);
+        let none = [false; 3];
+        assert_eq!(at([3, 2, 1], none), [s, s + 12, s + 20]);
         // No pixel entry: its slots and the geometry's would start one
         // past the vertex slots, past a piece of 3.
-        assert_eq!(stage_stops(s, [3, 0, 0]), [s, s, s]);
-        assert_eq!(stage_stops(s, [3, 0, 1]), [s, s, s + 12]);
-        assert_eq!(stage_stops(s, [3, 2, 0]), [s, s + 12, s]);
+        assert_eq!(at([3, 0, 0], none), [s, s, s]);
+        assert_eq!(at([3, 0, 1], none), [s, s, s + 12]);
+        assert_eq!(at([3, 2, 0], none), [s, s + 12, s]);
+        // The three dwords of an address after the slots of each stage that
+        // reports one.
+        assert_eq!(piece_parts([3, 2, 1], none), ([0, 3, 5], 6));
+        let vertex = [true, false, false];
+        assert_eq!(piece_parts([3, 2, 1], vertex), ([0, 6, 8], 9));
+        assert_eq!(at([3, 2, 1], vertex), [s, s + 24, s + 32]);
+        assert_eq!(at([3, 0, 0], vertex), [s, s, s]);
+        let both = [true, true, false];
+        assert_eq!(piece_parts([3, 2, 1], both), ([0, 6, 11], 12));
+    }
+
+    #[test]
+    fn a_stage_reports_its_address_only_where_a_load_not_given_stopped_it() {
+        let learns = |slots: &[usize]| Some(Arc::from(slots));
+        let pending = |not_given, given| Pending {
+            at: 0,
+            what: Subject::Description(7),
+            work: PieceWork::Draw {
+                vertices: 3,
+                instances: 1,
+            },
+            stages: DRAW_STAGES,
+            stop_slots: [3, 2, 1],
+            stop_names: Arc::default(),
+            report: Some(StopReport {
+                learner: Learner::Draws,
+                not_given,
+                given,
+            }),
+            targets: Some(1),
+            first_made: false,
+        };
+        let given = Some(Given::default());
+        // Vertex slots, its address, pixel slots, its address, geometry slot.
+        let both = pending([learns(&[2]), learns(&[0, 1])], given.clone());
+        let piece = [0, 0, 5, 1, 0x40, 0x2, 0, 7, 1, 0x80, 0x3, 9];
+        let (counts, reported) = both.split(&piece);
+        assert_eq!(counts, [0, 0, 5, 0, 7, 9]);
+        assert_eq!(reported, [Some(0x2_0000_0040), Some(0x3_0000_0080), None]);
+        assert_eq!(
+            both.missed(&counts, reported),
+            [Some(0x2_0000_0040), Some(0x3_0000_0080)]
+        );
+        // The vertex entry stopped for another reason, and the pixel's only
+        // stopped in the slot of the same number of the stage before it.
+        let counts = [0, 5, 0, 0, 0, 9];
+        assert!(both.missed(&counts, reported).is_empty());
+        let counts = [1, 1, 0, 0, 0, 0];
+        assert!(both.missed(&counts, reported).is_empty());
+        // Only the pixel entry learns: the vertex buffer has no address.
+        let pixel = pending([None, learns(&[1])], given);
+        let (counts, reported) = pixel.split(&[0, 0, 5, 0, 7, 1, 0x80, 0x3, 9]);
+        assert_eq!(counts, [0, 0, 5, 0, 7, 9]);
+        assert_eq!(reported, [None, Some(0x3_0000_0080), None]);
+        assert_eq!(pixel.missed(&counts, reported), [Some(0x3_0000_0080)]);
+        // A dispatch's default entry has no address, and is counted.
+        let default = pending([learns(&[2]), None], None);
+        let (counts, reported) = default.split(&[0, 0, 5, 0, 7, 9]);
+        assert_eq!(default.missed(&counts, reported), [None]);
     }
 
     #[test]

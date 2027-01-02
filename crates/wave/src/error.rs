@@ -9,7 +9,7 @@ use std::fmt;
 pub enum Refusal {
     /// An opcode the interpreter does not run.
     Opcode,
-    /// A modifier it does not apply (SDWA, a VOP3 omod or op_sel bit, a
+    /// A modifier it does not apply (SDWA, a VOP3 op_sel bit, an omod,
     /// clamp, abs or neg bit where the opcode is not a float one or has
     /// no such modifier, a source modifier, GDS), named.
     Modifier(&'static str),

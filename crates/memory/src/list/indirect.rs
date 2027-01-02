@@ -19,7 +19,8 @@
 //! dispatch with no stop leaves it fresh, and the host
 //! waits for it before the read. A buffer no record opened, or one marked
 //! by a list copy (which the queue makes on the CPU before replay, out of
-//! order), is not ordered at all.
+//! order) or by a query resolve (which it writes once the GPU has run), is
+//! not ordered at all.
 //!
 //! A refused dispatch stales only what it may write ([`Writes`],
 //! docs/shader-draw-form.md §12.4 step 18): the open buffers its root
@@ -80,7 +81,8 @@ pub enum Writer {
     Cpu,
     /// Only buffer barrier records that gave it unordered access.
     Barrier,
-    /// A list copy from a GPU-written buffer, with or without a barrier.
+    /// A list copy from a GPU-written buffer or a query resolve (list slot
+    /// 30), with or without a barrier.
     Copy,
     /// Only buffer barrier records, but no writable view read from a
     /// dispatch's root table overlaps the argument's bytes
@@ -121,8 +123,8 @@ pub enum Freshness {
     /// A dispatch replay refused while its buffer was open: what it would
     /// have written never landed.
     Stale,
-    /// Its writes are not ordered with replay: a copy marked it, or no
-    /// buffer barrier replay followed opened it.
+    /// Its writes are not ordered with replay: a copy or a query resolve
+    /// marked it, or no buffer barrier replay followed opened it.
     Unordered,
 }
 

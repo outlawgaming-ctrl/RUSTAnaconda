@@ -9,8 +9,8 @@ use super::blit::{blob_bytes, blob_text, uploaded};
 use super::dxc;
 use super::replay::{Pipeline, WavesPipeline};
 use crate::compile_queue::{
-    next_ready, reply, try_again, workers, Class, CompileQueue, JobOver, OncePerText, Stage,
-    TextSlot, Tier, Urgent, WorkerTimes,
+    next_ready, reply, state_at_once, try_again, workers, Class, CompileQueue, JobOver,
+    OncePerText, Stage, TextSlot, Tier, Urgent, WorkerTimes,
 };
 use crate::host_heap::{
     mib_bound, CodeStore, PipelinesKept, COMPILED_CODE_MIB_DEFAULT, COMPILED_CODE_SWITCH,
@@ -28,11 +28,13 @@ use anaconda_pipeline::{Carried, StencilOps, TargetBlend};
 use anaconda_shader::container::compute_entry_wide;
 use anaconda_shader::{
     declared_parameters, fxc_takes, shape_table_entries, tables_in_buffers, GroupForm, ImageUse,
-    COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS,
-    IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
-    PROFILE, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE, VERTEX_STOPS,
-    WAVES_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, COMPUTE_STOPS, DRAWS_LEARNED, ENTRY,
+    GEOMETRY_PROFILE, GEOMETRY_STOPS, IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER,
+    INTEGER_IMAGES_READ, INTEGER_IMAGE_REGISTER, MEMORY1_REGISTER, PIXEL_PROFILE, PIXEL_STOPS,
+    PROFILE, READ_MEMORY_REGISTERS, SHAPE_ARGS_REGISTER, SHAPE_ROWS_REGISTER, VERTEX_PROFILE,
+    VERTEX_STOPS, WAVES_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
+    WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER,
+    WRITABLE_MEMORY_REGISTERS, WRITTEN_REGISTER,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_void, CString};
@@ -61,9 +63,10 @@ pub const PIXEL_STOPS_ROOT: u32 = 3;
 /// The geometry entry's `stops` (design/rect-list.md §5,
 /// docs/shader-draw-form.md §11.5).
 pub const GEOMETRY_STOPS_ROOT: u32 = 4;
-/// The images the pixel entry reads, a table of [`IMAGES_READ`] SRVs from
-/// [`IMAGE_REGISTER`] in a shader-visible heap; bound only for a draw
-/// whose pixel entry reads one.
+/// The images the pixel entry names, a table laid out as
+/// [`COMPUTE_IMAGE_ROOT`]'s: the [`IMAGES_READ`] it may read, then, of a
+/// signature that stores, the [`IMAGES_STORED`]; bound only for a draw whose
+/// pixel entry names one.
 pub const IMAGE_ROOT: u32 = 5;
 /// `memory1` ([`MEMORY1_REGISTER`]), the draw's second region of title
 /// memory: a descriptor table's, read where the first region gives
@@ -76,6 +79,32 @@ pub const WAVES_ROOT: u32 = 7;
 /// The images the vertex entry reads, as [`IMAGE_ROOT`]'s are the pixel
 /// entry's.
 pub const VERTEX_IMAGE_ROOT: u32 = 8;
+/// The root parameter of each region a draw's entries read, in region
+/// order ([`READ_MEMORY_REGISTERS`]), of a wide [`root_signature`]:
+/// [`MEMORY_ROOT`], [`MEMORY1_ROOT`], then one each after all the others;
+/// every other signature has the first two alone.
+pub const DRAW_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = [
+    MEMORY_ROOT,
+    MEMORY1_ROOT,
+    VERTEX_IMAGE_ROOT + 1,
+    VERTEX_IMAGE_ROOT + 2,
+    VERTEX_IMAGE_ROOT + 3,
+    VERTEX_IMAGE_ROOT + 4,
+    VERTEX_IMAGE_ROOT + 5,
+    VERTEX_IMAGE_ROOT + 6,
+];
+
+/// The region of title memory a draw's vertices may write
+/// ([`WRITTEN_REGISTER`]), after those of [`DRAW_MEMORY_ROOTS`] in a wide
+/// [`root_signature`]. The vertex entry's `stops` stand in for a draw that
+/// is given none, as a root UAV cannot be null: no store reaches them.
+pub const WRITTEN_ROOT: u32 = DRAW_MEMORY_ROOTS[COMPUTE_REGIONS - 1] + 1;
+/// The commits draws' stops named, as a wide [`root_signature`]'s entries
+/// that learn read them (docs/shader-draw-form.md §12.4 step 134): the table
+/// of their views, then the list the waves search for the one to read
+/// (`anaconda_shader::learned_list`). Bound only for a draw one of whose
+/// entries learns.
+pub const DRAW_LEARNED_ROOTS: [u32; 2] = [WRITTEN_ROOT + 1, WRITTEN_ROOT + 2];
 
 /// The root parameters of [`compute_root_signature`], by index: the
 /// wave form's bindings (`anaconda_shader::Lowered::hlsl`).
@@ -131,6 +160,16 @@ pub const COMPUTE_WRITABLE_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = {
     roots
 };
 
+/// The table of a wide compute entry's learned commits
+/// (docs/shader-draw-form.md §12.4 step 123), after its last region. Its
+/// root signature declares it whatever the entry was compiled by.
+pub const COMPUTE_LEARNED_ROOT: u32 = COMPUTE_WRITABLE_MEMORY_ROOTS[COMPUTE_REGIONS - 1] + 1;
+/// The register space of that table's views, and of a draw's, from register 0
+/// on: the entry's other bindings are in space 0.
+const LEARNED_SPACE: u32 = 1;
+/// The register space of the list a draw's waves search, at register 0.
+const LEARNED_LIST_SPACE: u32 = 2;
+
 // Each region's root as `compute_root_signature` lists its parameters:
 // the first three among the others, then 11 on, appended.
 const _: () = {
@@ -141,6 +180,30 @@ const _: () = {
         n += 1;
     }
 };
+
+/// The root parameter of each region a mesh draw's waves read, in region
+/// order ([`READ_MEMORY_REGISTERS`]), of [`mesh_root_signature`]:
+/// [`COMPUTE_MEMORY_ROOT`], [`COMPUTE_MEMORY1_ROOT`], then one each after
+/// those.
+pub const MESH_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = [
+    COMPUTE_MEMORY_ROOT,
+    COMPUTE_MEMORY1_ROOT,
+    COMPUTE_MEMORY1_ROOT + 1,
+    COMPUTE_MEMORY1_ROOT + 2,
+    COMPUTE_MEMORY1_ROOT + 3,
+    COMPUTE_MEMORY1_ROOT + 4,
+    COMPUTE_MEMORY1_ROOT + 5,
+    COMPUTE_MEMORY1_ROOT + 6,
+];
+/// What [`mesh_root_signature`]'s entry binds only where it learns: the draw's
+/// learned commits, as [`DRAW_LEARNED_ROOTS`].
+pub const MESH_LEARNED_ROOTS: [u32; 2] = {
+    let last = MESH_MEMORY_ROOTS[COMPUTE_REGIONS - 1];
+    [last + 1, last + 2]
+};
+/// And the `stops` of the draw's assembly entry ([`COMPUTE_STOPS`]), where a
+/// wave that stops reports the address it was not given.
+pub const MESH_STOPS_ROOT: u32 = MESH_LEARNED_ROOTS[1] + 1;
 
 /// The lowest feature level the entries run at: a vertex entry writes its
 /// `stops` buffer, and UAVs outside the pixel and compute stages need
@@ -250,12 +313,24 @@ fn shader_model_6(device: &ID3D12Device) -> bool {
 /// for every stage; and each stage's `stops`, a UAV in the root seen by
 /// that stage alone, the geometry entry's bound only for a pipeline with a
 /// geometry entry: a rectangle list, or a triangle list whose pixel
-/// interpolates; the pixel entry's images, a table of SRVs
-/// ([`IMAGE_ROOT`]); `memory1` ([`MEMORY1_ROOT`]), a second region's
+/// interpolates; the pixel entry's images, a table ([`IMAGE_ROOT`]) of SRVs
+/// and, only when that entry `stores` to one, of UAVs after them, as
+/// [`compute_root_signature`] has them; `memory1` ([`MEMORY1_ROOT`]), a second region's
 /// dwords raw, as `memory`; a mesh draw's `waves` ([`WAVES_ROOT`]),
 /// for the vertex stage; and the vertex entry's images
-/// ([`VERTEX_IMAGE_ROOT`]).
-pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+/// ([`VERTEX_IMAGE_ROOT`]): 16 of the 64 dwords a root signature holds.
+/// A `wide` one, of a pipeline given a list of regions
+/// (`anaconda_memory::DrawPipeline::wide`, docs/shader-draw-form.md §12.4
+/// step 93), then has each later region's buffer, `memory2` to `memory7`
+/// (t71 to t76, [`DRAW_MEMORY_ROOTS`]), for every stage, and for the vertex
+/// stage the one of them it may write, a UAV (u1, [`WRITTEN_ROOT`]), and the
+/// commits draws' stops named, for every stage ([`DRAW_LEARNED_ROOTS`]): 33
+/// dwords.
+pub fn root_signature(
+    device: &ID3D12Device,
+    wide: bool,
+    stores: bool,
+) -> Result<ID3D12RootSignature, String> {
     let parameter = |kind, register, visibility| D3D12_ROOT_PARAMETER {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
@@ -267,35 +342,44 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
         ShaderVisibility: visibility,
     };
     let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let images = &[image_range()];
+    let images = &[image_ranges(), writable_image_ranges()];
+    let learned = [learned_views(DRAWS_LEARNED)];
     // In the order of MEMORY_ROOT, LAUNCH_ROOT, VERTEX_STOPS_ROOT,
     // PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, MEMORY1_ROOT,
     // WAVES_ROOT and VERTEX_IMAGE_ROOT.
-    let parameters = [
+    let mut parameters = vec![
         parameter(srv, 0, D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, 1, D3D12_SHADER_VISIBILITY_ALL),
         parameter(uav, VERTEX_STOPS.into(), D3D12_SHADER_VISIBILITY_VERTEX),
         parameter(uav, PIXEL_STOPS.into(), D3D12_SHADER_VISIBILITY_PIXEL),
         parameter(uav, GEOMETRY_STOPS.into(), D3D12_SHADER_VISIBILITY_GEOMETRY),
-        image_table(images, D3D12_SHADER_VISIBILITY_PIXEL),
+        image_table(
+            images[..1 + usize::from(stores)].as_flattened(),
+            D3D12_SHADER_VISIBILITY_PIXEL,
+        ),
         parameter(srv, MEMORY1_REGISTER.into(), D3D12_SHADER_VISIBILITY_ALL),
         parameter(srv, WAVES_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX),
-        image_table(images, D3D12_SHADER_VISIBILITY_VERTEX),
+        image_table(&images[0], D3D12_SHADER_VISIBILITY_VERTEX),
     ];
-    let desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: parameters.len() as u32,
-        pParameters: parameters.as_ptr(),
-        NumStaticSamplers: 0,
-        pStaticSamplers: std::ptr::null(),
-        Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
-    };
-    created_root_signature(device, &desc, "draw root signature")
+    if wide {
+        for (n, &register) in READ_MEMORY_REGISTERS.iter().enumerate().skip(2) {
+            assert_eq!(parameters.len(), DRAW_MEMORY_ROOTS[n] as usize);
+            parameters.push(descriptor_parameter(srv, register));
+        }
+        assert_eq!(parameters.len(), WRITTEN_ROOT as usize);
+        let (written, vertex) = (WRITTEN_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX);
+        parameters.push(parameter(uav, written, vertex));
+        assert_eq!(parameters.len(), DRAW_LEARNED_ROOTS[0] as usize);
+        parameters.extend(learned_parameters(&learned));
+    }
+    root_signature_of(device, &parameters, "draw root signature")
 }
 
 /// The root signature of the wave form's compute entries
-/// (`anaconda_shader::Lowered::hlsl`), a mesh pass's included: `waves`
-/// (u0, [`COMPUTE_WAVES_ROOT`]), `memory` (t0) and `launch` (t1), the
-/// images' table ([`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
+/// (`anaconda_shader::Lowered::hlsl`) but a mesh pass's
+/// ([`mesh_root_signature`]): `waves` (u0, [`COMPUTE_WAVES_ROOT`]),
+/// `memory` (t0) and `launch` (t1), the images' table
+/// ([`COMPUTE_IMAGE_ROOT`]) and `memory1` (t3),
 /// then a compute program's writable `memory` and `memory1` (u1, u2),
 /// `stops` (u3) and writable `memory2` (u4), a compute entry's
 /// `shape_rows` and `shape_args` (t5, t6) when its shape tables are read
@@ -304,7 +388,9 @@ pub fn root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, Stri
 /// given more than three of its `regions` (a wide one,
 /// `anaconda_shader::lower_compute_wide`), then each later region's
 /// writable buffer, `memory3` to `memory7` (u5 to u9,
-/// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]): 31 dwords with eight.
+/// [`COMPUTE_WRITABLE_MEMORY_ROOTS`]), and with all eight the table of its
+/// learned commits ([`COMPUTE_LEARNED_ROOT`]), of which only those a
+/// dispatch is given are views: 32 dwords.
 ///
 /// The table holds the images an entry reads, and after them, only when
 /// it `stores`, those it stores to: binding tier 2 wants every
@@ -322,7 +408,113 @@ pub fn compute_root_signature(
         (COMPUTE_REGIONS_FIRST..=COMPUTE_REGIONS).contains(&regions),
         "a compute entry of {regions} regions"
     );
-    let parameter = |kind, register: u8| D3D12_ROOT_PARAMETER {
+    let parameter = descriptor_parameter;
+    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
+    let ranges = [image_ranges(), writable_image_ranges()];
+    // Then in the order of COMPUTE_WRITABLE_MEMORY_ROOT,
+    // COMPUTE_WRITABLE_MEMORY1_ROOT, COMPUTE_STOPS_ROOT,
+    // COMPUTE_WRITABLE_MEMORY2_ROOT, COMPUTE_SHAPE_ROWS_ROOT and
+    // COMPUTE_SHAPE_ARGS_ROOT, then the later regions' a wide entry is
+    // given (COMPUTE_WRITABLE_MEMORY_ROOTS).
+    let mut parameters = wave_parameters(ranges[..1 + usize::from(stores)].as_flattened());
+    parameters.extend([
+        parameter(uav, WRITABLE_MEMORY_REGISTER),
+        parameter(uav, WRITABLE_MEMORY1_REGISTER),
+        parameter(uav, COMPUTE_STOPS),
+        parameter(uav, WRITABLE_MEMORY2_REGISTER),
+        parameter(srv, SHAPE_ROWS_REGISTER),
+        parameter(srv, SHAPE_ARGS_REGISTER),
+    ]);
+    let later = WRITABLE_MEMORY_REGISTERS.iter().enumerate().take(regions);
+    for (n, &register) in later.skip(COMPUTE_REGIONS_FIRST) {
+        assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
+        parameters.push(parameter(uav, register));
+    }
+    let learned = [learned_views(COMPUTE_LEARNED)];
+    if regions == COMPUTE_REGIONS {
+        assert_eq!(parameters.len(), COMPUTE_LEARNED_ROOT as usize);
+        parameters.push(image_table(&learned, D3D12_SHADER_VISIBILITY_ALL));
+    }
+    root_signature_of(device, &parameters, "compute root signature")
+}
+
+/// The root signature of a mesh pass's compute entry
+/// (`anaconda_shader::Lowered::mesh_waves` of
+/// `anaconda_shader::lower_mesh`): the first five parameters of
+/// [`compute_root_signature`], then the buffer of each region after the
+/// second, `memory2` to `memory7` (t71 to t76, after the images',
+/// [`MESH_MEMORY_ROOTS`]), all read only (docs/shader-draw-form.md §12.4
+/// step 86), and what an entry that learns reads and writes besides
+/// ([`MESH_LEARNED_ROOTS`], [`MESH_STOPS_ROOT`], step 134): 26 of the 64 dwords
+/// a root signature holds.
+pub fn mesh_root_signature(device: &ID3D12Device) -> Result<ID3D12RootSignature, String> {
+    let images = image_ranges();
+    let learned = [learned_views(DRAWS_LEARNED)];
+    let mut parameters = wave_parameters(&images);
+    for (n, &register) in READ_MEMORY_REGISTERS.iter().enumerate().skip(2) {
+        assert_eq!(parameters.len(), MESH_MEMORY_ROOTS[n] as usize);
+        parameters.push(descriptor_parameter(
+            D3D12_ROOT_PARAMETER_TYPE_SRV,
+            register,
+        ));
+    }
+    assert_eq!(parameters.len(), MESH_LEARNED_ROOTS[0] as usize);
+    parameters.extend(learned_parameters(&learned));
+    assert_eq!(parameters.len(), MESH_STOPS_ROOT as usize);
+    parameters.push(descriptor_parameter(
+        D3D12_ROOT_PARAMETER_TYPE_UAV,
+        COMPUTE_STOPS,
+    ));
+    root_signature_of(device, &parameters, "mesh waves root signature")
+}
+
+/// The views, `most` of them, of a table of learned commits.
+fn learned_views(most: usize) -> D3D12_DESCRIPTOR_RANGE {
+    D3D12_DESCRIPTOR_RANGE {
+        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+        NumDescriptors: most as u32,
+        BaseShaderRegister: 0,
+        RegisterSpace: LEARNED_SPACE,
+        OffsetInDescriptorsFromTableStart: 0,
+    }
+}
+
+/// The parameters of the commits draws' stops named, in the order of
+/// [`DRAW_LEARNED_ROOTS`], seen by every stage; `views` are the table's and
+/// must outlive their use.
+fn learned_parameters(views: &[D3D12_DESCRIPTOR_RANGE]) -> [D3D12_ROOT_PARAMETER; 2] {
+    let list = D3D12_ROOT_PARAMETER {
+        ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+        Anonymous: D3D12_ROOT_PARAMETER_0 {
+            Descriptor: D3D12_ROOT_DESCRIPTOR {
+                ShaderRegister: 0,
+                RegisterSpace: LEARNED_LIST_SPACE,
+            },
+        },
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    };
+    [image_table(views, D3D12_SHADER_VISIBILITY_ALL), list]
+}
+
+/// The parameters every root signature of the wave form starts with, in
+/// the order of [`COMPUTE_WAVES_ROOT`], [`COMPUTE_MEMORY_ROOT`],
+/// [`COMPUTE_LAUNCH_ROOT`], [`COMPUTE_IMAGE_ROOT`] and
+/// [`COMPUTE_MEMORY1_ROOT`]; `images` are the ranges of the images' table
+/// and must outlive their use.
+fn wave_parameters(images: &[D3D12_DESCRIPTOR_RANGE]) -> Vec<D3D12_ROOT_PARAMETER> {
+    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
+    vec![
+        descriptor_parameter(uav, 0),
+        descriptor_parameter(srv, 0),
+        descriptor_parameter(srv, 1),
+        image_table(images, D3D12_SHADER_VISIBILITY_ALL),
+        descriptor_parameter(srv, MEMORY1_REGISTER),
+    ]
+}
+
+/// A root descriptor of `kind` at `register`, seen by every stage.
+fn descriptor_parameter(kind: D3D12_ROOT_PARAMETER_TYPE, register: u8) -> D3D12_ROOT_PARAMETER {
+    D3D12_ROOT_PARAMETER {
         ParameterType: kind,
         Anonymous: D3D12_ROOT_PARAMETER_0 {
             Descriptor: D3D12_ROOT_DESCRIPTOR {
@@ -331,34 +523,15 @@ pub fn compute_root_signature(
             },
         },
         ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
-    };
-    let (srv, uav) = (D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
-    let ranges = [image_range(), writable_image_range()];
-    let ranges = &ranges[..1 + usize::from(stores)];
-    // In the order of COMPUTE_WAVES_ROOT, COMPUTE_MEMORY_ROOT,
-    // COMPUTE_LAUNCH_ROOT, COMPUTE_IMAGE_ROOT, COMPUTE_MEMORY1_ROOT,
-    // COMPUTE_WRITABLE_MEMORY_ROOT, COMPUTE_WRITABLE_MEMORY1_ROOT,
-    // COMPUTE_STOPS_ROOT, COMPUTE_WRITABLE_MEMORY2_ROOT,
-    // COMPUTE_SHAPE_ROWS_ROOT and COMPUTE_SHAPE_ARGS_ROOT, then the later
-    // regions' a wide entry is given (COMPUTE_WRITABLE_MEMORY_ROOTS).
-    let mut parameters = vec![
-        parameter(uav, 0),
-        parameter(srv, 0),
-        parameter(srv, 1),
-        image_table(ranges, D3D12_SHADER_VISIBILITY_ALL),
-        parameter(srv, MEMORY1_REGISTER),
-        parameter(uav, WRITABLE_MEMORY_REGISTER),
-        parameter(uav, WRITABLE_MEMORY1_REGISTER),
-        parameter(uav, COMPUTE_STOPS),
-        parameter(uav, WRITABLE_MEMORY2_REGISTER),
-        parameter(srv, SHAPE_ROWS_REGISTER),
-        parameter(srv, SHAPE_ARGS_REGISTER),
-    ];
-    let later = WRITABLE_MEMORY_REGISTERS.iter().enumerate().take(regions);
-    for (n, &register) in later.skip(COMPUTE_REGIONS_FIRST) {
-        assert_eq!(parameters.len(), COMPUTE_WRITABLE_MEMORY_ROOTS[n] as usize);
-        parameters.push(parameter(uav, register));
     }
+}
+
+/// The root signature of `parameters` alone; errors name it as `what`.
+fn root_signature_of(
+    device: &ID3D12Device,
+    parameters: &[D3D12_ROOT_PARAMETER],
+    what: &str,
+) -> Result<ID3D12RootSignature, String> {
     let desc = D3D12_ROOT_SIGNATURE_DESC {
         NumParameters: parameters.len() as u32,
         pParameters: parameters.as_ptr(),
@@ -366,7 +539,7 @@ pub fn compute_root_signature(
         pStaticSamplers: std::ptr::null(),
         Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
     };
-    created_root_signature(device, &desc, "compute root signature")
+    created_root_signature(device, &desc, what)
 }
 
 /// The compute pipeline of the compiled `cs` entry over `root`.
@@ -390,27 +563,37 @@ pub fn compute_pipeline(
         .map_err(|e| refused(device, "compute pipeline", &e))
 }
 
-/// The SRVs from [`IMAGE_REGISTER`] on of the images an entry reads.
-fn image_range() -> D3D12_DESCRIPTOR_RANGE {
-    D3D12_DESCRIPTOR_RANGE {
+/// The SRVs from [`IMAGE_REGISTER`] on of the images an entry reads, and the
+/// first of the same descriptors again from [`INTEGER_IMAGE_REGISTER`] on,
+/// where it reads one as an image of whole numbers.
+fn image_ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    [
+        (IMAGE_REGISTER, IMAGES_READ),
+        (INTEGER_IMAGE_REGISTER, INTEGER_IMAGES_READ),
+    ]
+    .map(|(register, images)| D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        NumDescriptors: IMAGES_READ as u32,
-        BaseShaderRegister: IMAGE_REGISTER.into(),
+        NumDescriptors: images as u32,
+        BaseShaderRegister: register.into(),
         RegisterSpace: 0,
         OffsetInDescriptorsFromTableStart: 0,
-    }
+    })
 }
 
-/// The UAVs from [`WRITABLE_IMAGE_REGISTER`] on of the images a compute
-/// entry stores to: the descriptors after [`image_range`]'s in the table.
-fn writable_image_range() -> D3D12_DESCRIPTOR_RANGE {
-    D3D12_DESCRIPTOR_RANGE {
-        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-        NumDescriptors: IMAGES_STORED as u32,
-        BaseShaderRegister: WRITABLE_IMAGE_REGISTER.into(),
-        RegisterSpace: 0,
-        OffsetInDescriptorsFromTableStart: IMAGES_READ as u32,
-    }
+/// The UAVs from [`WRITABLE_IMAGE_REGISTER`] on of the images a compute or
+/// pixel entry stores to, and the same descriptors again from
+/// [`WRITABLE_INTEGER_IMAGE_REGISTER`] on: those after [`image_ranges`]' in
+/// the table.
+fn writable_image_ranges() -> [D3D12_DESCRIPTOR_RANGE; 2] {
+    [WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER].map(|register| {
+        D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            NumDescriptors: IMAGES_STORED as u32,
+            BaseShaderRegister: register.into(),
+            RegisterSpace: 0,
+            OffsetInDescriptorsFromTableStart: IMAGES_READ as u32,
+        }
+    })
 }
 
 /// A table parameter of `ranges`, which must outlive the parameter's use,
@@ -780,8 +963,8 @@ type Blob = Result<Arc<[u8]>, String>;
 type EntryKey = (TextId, &'static str);
 
 /// An entry being compiled aside (and, for a mesh pipeline's waves, made
-/// a compute state), with whether its job is over and its urgent mark, or
-/// done.
+/// a compute state), or a graphics state being made aside, with whether
+/// its job is over and its urgent mark, or done.
 enum Compile<T = Code> {
     Aside(Receiver<T>, JobOver, Urgent),
     Done(T),
@@ -831,9 +1014,10 @@ impl<U: Clone> Compile<Result<U, String>> {
 
 /// What a description's pipeline came to: its number here or why it has
 /// none, or the key it is made from once its entries are compiled aside,
-/// with whether each entry it waits on is over. It is tried again only
-/// once one of its own entries is over, so its draws are refused without
-/// copying or hashing its entries' text at every other entry's finish.
+/// with whether each job it waits on is over: its entries', then its
+/// state's when a worker makes that too. It is tried again only once one of
+/// its own jobs is over, so its draws are refused without copying or
+/// hashing its entries' text at every other job's finish.
 enum Described {
     Made(Result<usize, String>),
     Aside(Box<(PipelineKey, Texts)>, Vec<JobOver>),
@@ -844,13 +1028,17 @@ enum Described {
 const WANTED_LOOKED_AT: usize = 8;
 
 /// The refusal a [`Descriptions::make`] callback gives for a pipeline
-/// whose entries are still compiling aside: never a compiler's message.
+/// whose entries are still compiling aside, or its state being made there:
+/// never a compiler's message.
 const COMPILING: &str = "\0compiling aside";
 
 /// What a draw pipeline is made from: the vertex, geometry and pixel
 /// entries' HLSL (no pixel entry for a pipeline with no pixel shader), the
 /// target formats, the depth format, topology and samples, the title's
-/// state, and a mesh pipeline's compute entry's HLSL. Each text by its id:
+/// state, a mesh pipeline's compute entry's HLSL, and of its root signature,
+/// whether it is the wide one (`anaconda_memory::DrawPipeline::wide`) and
+/// whether its pixel entry stores to an image, which the texts decide. Each
+/// text by its id:
 /// the key holds no text (docs/shader-draw-form.md §12.4 step 66).
 type PipelineKey = (
     TextId,
@@ -860,6 +1048,7 @@ type PipelineKey = (
     [u32; 3],
     Carried,
     Option<TextId>,
+    [bool; 2],
 );
 
 /// The texts of a [`PipelineKey`], held beside it while its entries
@@ -908,23 +1097,33 @@ impl Source<'_> {
 /// pipeline of its waves.
 type Made = (ID3D12PipelineState, Option<ID3D12PipelineState>);
 
-/// The compute root signatures of one number of regions: of an entry that
-/// stores to no image, then of one that does ([`compute_root_signature`]).
-type ComputeRoots = [ID3D12RootSignature; 2];
+/// What making a pipeline's graphics state came to: it, with the waves'
+/// that was made before, and the driver's time; or the driver's refusal.
+type StateMade = Result<(Made, Duration), String>;
+
+/// The root signatures of one number of regions: of an entry that stores to
+/// no image, then of one that does ([`compute_root_signature`],
+/// [`root_signature`]).
+type Roots = [ID3D12RootSignature; 2];
 
 /// The draw pipelines a run has made, each made once: the entries compiled
-/// once each, over one root signature.
+/// once each, over one of four root signatures.
 pub struct DrawPipelines {
     device: ID3D12Device,
-    /// The root signature, or why the device makes no draw pipelines.
-    root: Result<ID3D12RootSignature, String>,
-    /// The compute root signatures of mesh pipelines' waves and of compute
-    /// entries of three regions, or why the device makes no mesh
-    /// pipelines.
-    compute_roots: Result<ComputeRoots, String>,
+    /// The root signatures of a pipeline whose entries read two regions, or
+    /// why the device makes no draw pipelines.
+    roots: Result<Roots, String>,
+    /// Those of a pipeline given a list of regions ([`root_signature`]).
+    wide_roots: Result<Roots, String>,
+    /// The compute root signature of mesh pipelines' waves, or why the
+    /// device makes no mesh pipelines.
+    mesh_root: Result<ID3D12RootSignature, String>,
+    /// The compute root signatures of compute entries of three regions, or
+    /// why the device makes none.
+    compute_roots: Result<Roots, String>,
     /// The compute root signatures of wide compute entries
     /// ([`COMPUTE_REGIONS`] regions), or why the device has none.
-    compute_roots_wide: Result<ComputeRoots, String>,
+    compute_roots_wide: Result<Roots, String>,
     /// Each entry compiled, or the compiler's refusal, so a refused entry
     /// many pipelines share is compiled once; or being compiled aside.
     /// With each, whether DXC compiles it.
@@ -942,6 +1141,11 @@ pub struct DrawPipelines {
     /// or why it has none; or being compiled and made on a worker
     /// ([`waves`](DrawPipelines::waves), §12.4 step 55).
     waves: HashMap<TextId, Compile<ComputeState>>,
+    /// Each graphics state a worker makes or was refused
+    /// ([`finish_entries`](DrawPipelines::finish_entries), §12.4 step 105),
+    /// so the descriptions of one key wait for one job and are given its
+    /// one refusal; one made goes to `pipelines`.
+    states: HashMap<PipelineKey, Compile<StateMade>>,
     /// Whether [`described`](DrawPipelines::described) compiles new entries
     /// aside and refuses their draws until done, instead of waiting.
     aside: bool,
@@ -1009,12 +1213,13 @@ pub struct DrawPipelines {
     key_bytes: KeyBytes,
     /// Programs and descriptions logged with no host pipeline.
     not_made: u64,
-    /// The graphics pipeline states made on the calling thread, the
-    /// replay thread in a run ([`finish`](DrawPipelines::finish)); a mesh
-    /// pipeline's waves are made on a compile worker (§12.4 step 55).
+    /// The graphics pipeline states made, on the calling thread (the
+    /// replay thread in a run) or on a compile worker
+    /// ([`finish`](DrawPipelines::finish)).
     draw_driver: StageTime,
-    /// Each create on the calling thread: those graphics states, and a
-    /// waves state made in line (§12.4 step 53).
+    /// Each create on the calling thread: the graphics states made there,
+    /// and a waves state made in line (§12.4 step 53). After a slow one no
+    /// new state is made there unless it is waited for (§12.4 step 105).
     calling_creates: CallingCreates,
 }
 
@@ -1165,7 +1370,7 @@ const SHAPE_ROW_DWORDS: usize = 2;
 
 impl ComputeFacts {
     /// Its entry's one of `roots`.
-    fn root(&self, roots: &ComputeRoots) -> ID3D12RootSignature {
+    fn root(&self, roots: &Roots) -> ID3D12RootSignature {
         let stores = self.images.iter().any(|image| image.stored);
         roots[usize::from(stores)].clone()
     }
@@ -1186,6 +1391,7 @@ impl ComputeFacts {
         self.surveyed.get_or_init(|| {
             anaconda_shader::container::non_buffer_slots(
                 &self.program,
+                self.group.wave,
                 &self.launch,
                 &self.table_slots,
             )
@@ -1217,29 +1423,45 @@ enum Computed {
 /// A compute entry's pipeline state, or why it has none.
 type ComputeState = Result<ID3D12PipelineState, String>;
 
+/// A wide entry's pipeline state with whether DXC compiled it, so that it
+/// reads learned commits ([`Pipeline::reads_learned`]), or why it has none.
+type WideState = Result<(ID3D12PipelineState, bool), String>;
+
 /// A compute program's wide entry ([`DrawPipelines::widen`]).
 enum Wide {
     /// Being lowered, compiled and made on a worker, with its job's mark
     /// and when it was asked for.
-    Compiling(Receiver<ComputeState>, Urgent, Instant),
-    /// Its pipeline state, or none (logged once).
-    Made(Option<ID3D12PipelineState>),
+    Compiling(Receiver<WideState>, Urgent, Instant),
+    /// What it was made into, or none (logged once).
+    Made(Option<(ID3D12PipelineState, bool)>),
 }
 
 impl DrawPipelines {
     /// None yet, on `device`.
     pub fn new(device: ID3D12Device) -> DrawPipelines {
-        let root = highest_level(&device).and_then(|level| {
+        let roots_of = |wide| -> Result<Roots, String> {
+            let root = |stores| root_signature(&device, wide, stores);
+            Ok([root(false)?, root(true)?])
+        };
+        let roots = highest_level(&device).and_then(|level| {
             if level.0 < LEAST_LEVEL.0 {
                 return Err(format!(
                     "the device's highest feature level is {:#x}; the draw entries need {:#x}",
                     level.0, LEAST_LEVEL.0
                 ));
             }
-            root_signature(&device)
+            roots_of(false)
         });
-        let compute_roots_of = |regions| -> Result<ComputeRoots, String> {
-            root.as_ref().map_err(Clone::clone)?;
+        let wide_roots = match &roots {
+            Ok(_) => roots_of(true),
+            Err(e) => Err(e.clone()),
+        };
+        let mesh_root = match &roots {
+            Ok(_) => mesh_root_signature(&device),
+            Err(e) => Err(e.clone()),
+        };
+        let compute_roots_of = |regions| -> Result<Roots, String> {
+            roots.as_ref().map_err(Clone::clone)?;
             let root = |stores| compute_root_signature(&device, regions, stores);
             Ok([root(false)?, root(true)?])
         };
@@ -1258,7 +1480,9 @@ impl DrawPipelines {
         }
         DrawPipelines {
             device,
-            root,
+            roots,
+            wide_roots,
+            mesh_root,
             compute_roots,
             compute_roots_wide,
             compiled: HashMap::new(),
@@ -1268,6 +1492,7 @@ impl DrawPipelines {
             )),
             aside_draws: VecDeque::new(),
             waves: HashMap::new(),
+            states: HashMap::new(),
             aside: false,
             made: HashMap::new(),
             pipelines: Vec::new(),
@@ -1410,7 +1635,7 @@ impl DrawPipelines {
         let Some(Described::Aside(aside, _)) = self.described.get(&description) else {
             return;
         };
-        let (vertex, geometry, pixel, _, _, _, waves) = &aside.0;
+        let (vertex, geometry, pixel, _, _, _, waves, _) = &aside.0;
         let entries = [
             (Some(vertex), VERTEX_PROFILE),
             (geometry.as_ref(), GEOMETRY_PROFILE),
@@ -1444,12 +1669,14 @@ impl DrawPipelines {
         }
     }
 
-    /// Finishes at most one wanted mesh pipeline whose entries' jobs are
-    /// over, through [`described`](DrawPipelines::described), so it is
-    /// made (or refused) with no dispatch asking for it: a dispatch
-    /// refused before it reaches its pipeline never asks (§12.4 step 59).
-    /// Looks at up to [`WANTED_LOOKED_AT`] wanted descriptions a call,
-    /// rotating. Called once an execute; returns the description finished.
+    /// Tries at most one wanted mesh pipeline again, one a job of which is
+    /// over, through [`described`](DrawPipelines::described), so it is made
+    /// (or refused) with no dispatch asking for it: a dispatch refused
+    /// before it reaches its pipeline never asks (§12.4 step 59). A state
+    /// a worker makes (§12.4 step 105) is queued by one call, and a later
+    /// one takes its answer. Looks at up to [`WANTED_LOOKED_AT`] wanted
+    /// descriptions a call, rotating. Called once an execute; returns the
+    /// description tried.
     pub fn finish_wanted(&mut self, descriptions: &dyn Descriptions) -> Option<usize> {
         self.next_execute();
         let (wanted_at, described) = (&self.wanted_at, &self.described);
@@ -1461,7 +1688,8 @@ impl DrawPipelines {
             ready,
         )?;
         let _ = self.described(next, descriptions);
-        // Another of its entries still compiles: it stays wanted.
+        // Another of its entries still compiles, or its state is being
+        // made: it stays wanted.
         if self.wanted_at.contains_key(&next) {
             self.wanted_order.push_back(next);
         }
@@ -1541,9 +1769,10 @@ impl DrawPipelines {
     }
 
     /// These pipelines, with [`described`](DrawPipelines::described)
-    /// compiling new entries on worker threads: their draws are refused
-    /// as [`Unresolved::PipelineCompiling`] until the entries are done,
-    /// so a frame does not wait seconds for FXC (run 187: 135 s of 240).
+    /// compiling new entries on worker threads, and making there the states
+    /// the driver may take long over ([`state_at_once`]): their draws are
+    /// refused as [`Unresolved::PipelineCompiling`] until both are done, so
+    /// a frame does not wait seconds for them (run 187: 135 s of 240).
     pub fn compile_aside(&mut self) {
         self.aside = true;
     }
@@ -1642,30 +1871,29 @@ impl DrawPipelines {
             }
         }
         self.kept.asked(n, self.execute);
-        let (state, waves) = self.pipelines[n].0.clone().expect("made above");
-        let root = self
-            .root
-            .as_ref()
-            .map_err(|_| Unresolved::PipelineNotMade)?;
-        // A pipeline with waves was made over the compute root signature.
+        let (made, key) = &self.pipelines[n];
+        let (state, waves) = made.clone().expect("made above");
+        let (root, wide) = self.root_of(key).map_err(|_| Unresolved::PipelineNotMade)?;
+        // A pipeline with waves was made over the mesh root signature.
         let waves = match waves {
             None => None,
             Some(state) => Some(WavesPipeline {
                 state,
                 root: self
-                    .compute_roots
-                    .as_ref()
-                    .map_err(|_| Unresolved::PipelineNotMade)?[0]
-                    .clone(),
+                    .mesh_root
+                    .clone()
+                    .map_err(|_| Unresolved::PipelineNotMade)?,
             }),
         };
         Ok(Pipeline {
             state,
-            root: root.clone(),
+            root,
+            wide,
             // `make` gives a new pipeline the next number.
             waited: n >= made_before || let_go,
             waves,
             tables: None,
+            reads_learned: false,
         })
     }
 
@@ -1789,10 +2017,9 @@ impl DrawPipelines {
                 let lowered_at = took.clone();
                 let state = move |code: Code, hlsl: &str, worker: &Worker| {
                     let compiled = Instant::now();
-                    let (large, tables) = (goes_to_dxc(hlsl, PROFILE), tables_note(hlsl, counts));
                     let bytes = code.as_ref().map_or(0, Vec::len);
-                    let state =
-                        compute_state(&device, &root, program, code, large, &tables, Some(worker));
+                    let text = (hlsl, counts);
+                    let state = wide_state(&device, &root, program, code, text, Some(worker));
                     let (taken, lowered) =
                         lowered_at.get().copied().unwrap_or((compiled, compiled));
                     eprintln!(
@@ -1800,7 +2027,11 @@ impl DrawPipelines {
                         wide_entry_line(
                             state.is_ok(),
                             [asked, taken, lowered, compiled, Instant::now()],
-                            if large { "DXC" } else { "FXC" },
+                            if goes_to_dxc(hlsl, PROFILE) {
+                                "DXC"
+                            } else {
+                                "FXC"
+                            },
                             bytes
                         )
                     );
@@ -1824,11 +2055,9 @@ impl DrawPipelines {
                 Wide::Compiling(done, urgent, asked)
             } else {
                 let state = lowered(None).and_then(|hlsl| {
-                    let large = goes_to_dxc(&hlsl, PROFILE);
                     let code = self.code(Source::Here(&hlsl), PROFILE, true, &mut Vec::new());
                     let code = code.expect("waited for").map(|code| code.to_vec());
-                    let tables = tables_note(&hlsl, counts);
-                    compute_state(&self.device, &root, program, code, large, &tables, None)
+                    wide_state(&self.device, &root, program, code, (&hlsl, counts), None)
                 });
                 self.wide_made(program, state, asked)
             };
@@ -1865,9 +2094,12 @@ impl DrawPipelines {
             self.wide.insert(program, made);
         }
         match self.wide.get(&program)? {
-            Wide::Made(Some(state)) => {
+            Wide::Made(Some((state, reads_learned))) => {
                 let root = facts.root(self.compute_roots_wide.as_ref().ok()?);
-                Some(compute_pipeline_of(state, root, false, facts))
+                Some(Pipeline {
+                    reads_learned: *reads_learned,
+                    ..compute_pipeline_of(state, root, false, facts)
+                })
             }
             _ => None,
         }
@@ -1876,7 +2108,7 @@ impl DrawPipelines {
     /// What compute program `program`'s wide entry comes to from its
     /// pipeline `state`, a refusal logged; one made counted with its wait
     /// since it was `asked` for.
-    fn wide_made(&mut self, program: usize, state: ComputeState, asked: Instant) -> Wide {
+    fn wide_made(&mut self, program: usize, state: WideState, asked: Instant) -> Wide {
         if state.is_ok() {
             self.wide_made.add(asked.elapsed());
         }
@@ -1933,13 +2165,14 @@ impl DrawPipelines {
     }
 
     /// The number of the pipeline `key` makes, made now if it is new; None
-    /// while an entry is compiling aside, which `wait` false starts and
-    /// does not wait for, with whether each such entry's job is over added
-    /// to `waiting`. The made line names `description`, the one a draw
-    /// asked for, `None` for a pipeline made at creation. Once the
-    /// pipeline is made or refused for good, each of `texts` whose entry
-    /// is compiled is released (docs/shader-draw-form.md §12.4 step 66): a
-    /// later pipeline that shares it finds its entry by id.
+    /// while an entry is compiling aside or the state is being made there,
+    /// which `wait` false starts and does not wait for, with whether each
+    /// such job is over added to `waiting`. The made line names
+    /// `description`, the one a draw asked for, `None` for a pipeline made
+    /// at creation. Once the pipeline is made or refused for good, each of
+    /// `texts` whose entry is compiled is released
+    /// (docs/shader-draw-form.md §12.4 step 66): a later pipeline that
+    /// shares it finds its entry by id.
     fn finish(
         &mut self,
         key: &PipelineKey,
@@ -1959,7 +2192,7 @@ impl DrawPipelines {
     /// compiled: one still compiling aside, or never started, keeps its
     /// text for the compile.
     fn release_compiled(&self, key: &PipelineKey, texts: &Texts) {
-        let (vertex, geometry, pixel, _, _, _, waves) = key;
+        let (vertex, geometry, pixel, _, _, _, waves, _) = key;
         let done = |id: Option<&TextId>, profile| {
             id.and_then(|&id| self.compiled.get(&(id, profile)))
                 .is_some_and(|(compile, _)| matches!(compile, Compile::Done(_)))
@@ -1979,7 +2212,18 @@ impl DrawPipelines {
         }
     }
 
-    /// [`finish`](DrawPipelines::finish) before its texts are released.
+    /// The root signature of the pipeline `key` makes, and whether it is
+    /// the wide one; or why the device has none.
+    fn root_of(&self, key: &PipelineKey) -> Result<(ID3D12RootSignature, bool), String> {
+        let &(.., [wide, stores]) = key;
+        let roots = if wide { &self.wide_roots } else { &self.roots };
+        let roots = roots.as_ref().map_err(Clone::clone)?;
+        Ok((roots[usize::from(stores)].clone(), wide))
+    }
+
+    /// [`finish`](DrawPipelines::finish) before its texts are released. Once
+    /// the entries are compiled, the state is made here with `wait` or when
+    /// [`state_at_once`] says so, else on a compile worker (§12.4 step 105).
     fn finish_entries(
         &mut self,
         key: &PipelineKey,
@@ -1988,17 +2232,26 @@ impl DrawPipelines {
         wait: bool,
         waiting: &mut Vec<JobOver>,
     ) -> Result<Option<usize>, String> {
-        let root = self.root.as_ref().map_err(Clone::clone)?.clone();
+        let (root, _) = self.root_of(key)?;
         if let Some(&n) = self.made.get(key) {
             return Ok(Some(n));
         }
-        let (vertex, geometry, pixel, formats, [depth, topology, samples], state, waves) = key;
+        // On a worker, asked for by this description or another of its key.
+        if let (false, Some(state)) = (wait, self.states.get_mut(key)) {
+            let answer = state.answer(false, waiting, || unreachable!("not waited for"));
+            let Some(made) = answer else {
+                return Ok(None);
+            };
+            let place = " on a compile worker";
+            return self.state_made(key, texts, description, Duration::ZERO, made, place);
+        }
+        let (vertex, geometry, pixel, _, _, _, waves, [wide, _]) = key;
         let [vertex_text, geometry_text, pixel_text, waves_text] = texts;
         fn source(text: &Option<Arc<ShaderText>>) -> Source<'_> {
             Source::Shared(text.as_ref().expect("a text for each id of the key"))
         }
-        let compute_root = match waves {
-            Some(_) => Some(self.compute_roots.as_ref().map_err(Clone::clone)?[0].clone()),
+        let mesh_root = match waves {
+            Some(_) => Some(self.mesh_root.as_ref().map_err(Clone::clone)?.clone()),
             None => None,
         };
         let started = Instant::now();
@@ -2011,7 +2264,7 @@ impl DrawPipelines {
         let ps = pixel
             .as_ref()
             .map(|_| self.code(source(pixel_text), PIXEL_PROFILE, wait, waiting));
-        let cs = match (waves, &compute_root) {
+        let cs = match (waves, &mesh_root) {
             (Some(_), Some(root)) => {
                 let text = waves_text
                     .as_deref()
@@ -2041,58 +2294,86 @@ impl DrawPipelines {
         // The vertex entry's refusal first, then the pixel's, as before.
         let (vs, ps) = (vs?, ps.transpose()?);
         let compiled = started.elapsed();
-        let targets = targets_of(formats, [*depth, *topology, *samples]);
-        // The driver may take minutes over unoptimized DXIL: a line at the
-        // start shows a stall there, not after. The waves' state is made
-        // already, aside unless `wait`.
+        let code = [Some(&vs), gs.as_ref(), ps.as_ref()];
+        let bytes = code.into_iter().flatten().map(|code| code.len()).sum();
+        let wide_pixel = *wide && pixel.is_some();
+        let here = wait || state_at_once(wide_pixel, bytes, &self.calling_creates);
         let entries = [
             (Some(vertex), VERTEX_PROFILE),
             (geometry.as_ref(), GEOMETRY_PROFILE),
             (pixel.as_ref(), PIXEL_PROFILE),
         ];
-        if entries.into_iter().any(|(id, profile)| {
+        let dxc = entries.into_iter().any(|(id, profile)| {
             id.and_then(|&id| self.compiled.get(&(id, profile)))
                 .is_some_and(|&(_, dxc)| dxc)
-        }) {
-            eprintln!(
-                "[graphics] host pipeline {}: making it from entries DXC compiled",
-                self.pipelines.len()
-            );
+        });
+        let whose = description.map_or("a pipeline made at creation".to_string(), |d| {
+            format!("description {d}")
+        });
+        let asked = Instant::now();
+        // The waves' state is made already, aside unless `wait`.
+        let make = {
+            let (device, key, texts) = (self.device.clone(), key.clone(), texts.clone());
+            move |worker: Option<&Worker>| -> (StateMade, Duration) {
+                // The driver may take minutes over unoptimized DXIL: a line
+                // at the start shows a stall there, not after.
+                eprintln!(
+                    "[graphics] {whose}: making its graphics state from {bytes} bytes, {} ms after it was asked for",
+                    asked.elapsed().as_millis()
+                );
+                let code = (&vs[..], gs.as_deref(), ps.as_deref());
+                let (state, took) = graphics_state(&device, &root, code, &key, &texts, worker);
+                // A refusal's time too: a slow one counts as a slow create.
+                (state.map(|state| ((state, cs), took)), took)
+            }
+        };
+        if here {
+            let (made, took) = make(None);
+            self.calling_creates.add(took);
+            return self.state_made(key, texts, description, compiled, made, "");
         }
-        let creating = Instant::now();
-        let made = self::pipeline(
-            &self.device,
-            &root,
-            &vs,
-            gs.as_deref(),
-            ps.as_deref(),
-            &targets,
-            state,
-        );
-        let graphics = creating.elapsed();
-        self.calling_creates.add(graphics);
-        let bytes = [Some(&vs), gs.as_ref(), ps.as_ref()].map(|code| code.map_or(0, |c| c.len()));
-        let made = made.map_err(|e| {
-            format!(
-                "{e}; {}",
-                refusal_facts(texts, state, &targets, bytes, graphics)
-            )
-        })?;
+        let job = move |worker: &Worker| make(Some(worker)).0;
+        let (done, over, urgent) = queue_job((bytes, dxc), false, Class::Draw, job);
+        // Its description may have been raised already, for its entries, and
+        // is raised once: at `Rest` it would wait behind all compute entries.
+        urgent.raise(Tier::DrawRefused);
+        waiting.push(over.clone());
+        let state = Compile::Aside(done, over, urgent);
+        self.states.insert(key.clone(), state);
+        Ok(None)
+    }
+
+    /// The new number of the pipeline `key`, kept now that its state came to
+    /// `made`, or the driver's refusal, which stays in `states` if a worker
+    /// gave it. For the made line, `compiled` is the time this call waited
+    /// for the entries and `place` says where the state was made.
+    fn state_made(
+        &mut self,
+        key: &PipelineKey,
+        texts: &Texts,
+        description: Option<usize>,
+        compiled: Duration,
+        made: StateMade,
+        place: &str,
+    ) -> Result<Option<usize>, String> {
+        let (made, driver) = made?;
+        self.states.remove(key);
         let n = self.pipelines.len();
-        let driver = started.elapsed() - compiled;
         self.draw_driver.add(driver);
-        // A draw waits for both: a run tells a compile stall from GPU time.
+        let [vertex, _, pixel, _] = texts;
+        // A draw waits for both unless a worker makes them: a run tells a
+        // compile stall from GPU time.
         let asked = description.map_or("made at creation".to_string(), |d| {
             format!("for description {d}")
         });
         eprintln!(
-            "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms, {asked}",
+            "[graphics] host pipeline {n}: compiled in {} ms ({} + {} chars), made in {} ms{place}, {asked}",
             compiled.as_millis(),
-            vertex_text.as_ref().map_or(0, |t| t.len()),
-            pixel_text.as_ref().map_or(0, |t| t.len()),
-            graphics.as_millis()
+            vertex.as_ref().map_or(0, |t| t.len()),
+            pixel.as_ref().map_or(0, |t| t.len()),
+            driver.as_millis()
         );
-        self.pipelines.push((Some((made, cs)), key.clone()));
+        self.pipelines.push((Some(made), key.clone()));
         self.kept.asked(n, self.execute);
         self.made.insert(key.clone(), n);
         // The key is kept twice: in `made` and beside its pipeline.
@@ -2181,8 +2462,8 @@ impl DrawPipelines {
     /// waves state is kept by its text and found there.
     fn remade(&mut self, n: usize) -> Result<Made, String> {
         let key = self.pipelines[n].1.clone();
-        let (vertex, geometry, pixel, formats, sizes, state, waves) = &key;
-        let root = self.root.as_ref().map_err(Clone::clone)?.clone();
+        let (vertex, geometry, pixel, formats, sizes, state, waves, _) = &key;
+        let (root, _) = self.root_of(&key)?;
         let vs = self.kept_code(&(*vertex, VERTEX_PROFILE))?;
         let gs = geometry
             .map(|id| self.kept_code(&(id, GEOMETRY_PROFILE)))
@@ -2266,6 +2547,35 @@ impl DrawPipelines {
     }
 }
 
+/// The graphics state of pipeline `key` over `root`, from the code of its
+/// vertex, geometry and pixel entries, or the driver's refusal with what it
+/// refused, for which `texts` are read ([`refusal_facts`]); and the driver's
+/// time, without that read. On a `worker`, the time is its
+/// [`Stage::Driver`].
+fn graphics_state(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    (vs, gs, ps): (&[u8], Option<&[u8]>, Option<&[u8]>),
+    key: &PipelineKey,
+    texts: &Texts,
+    worker: Option<&Worker>,
+) -> (Result<ID3D12PipelineState, String>, Duration) {
+    if let Some(worker) = worker {
+        worker.enter(Stage::Driver);
+    }
+    let (_, _, _, formats, sizes, state, _, _) = key;
+    let targets = targets_of(formats, *sizes);
+    let started = Instant::now();
+    let made = pipeline(device, root, vs, gs, ps, &targets, state);
+    let took = started.elapsed();
+    let made = made.map_err(|e| {
+        let bytes = [Some(vs), gs, ps].map(|code| code.map_or(0, <[u8]>::len));
+        let facts = refusal_facts(texts, state, &targets, bytes, took);
+        format!("{e}; {facts}")
+    });
+    (made, took)
+}
+
 /// The compute state of a mesh pipeline's waves `code` over `root`,
 /// logged with its time and size and its `text`'s static shape table
 /// entries and chars: whether the pipelines that lose the device hold the
@@ -2311,7 +2621,7 @@ const WORKER_STOPPED: &str = "the compile worker stopped";
 /// is held between two jobs (docs/shader-draw-form.md §12.4 step 76); on
 /// the calling thread with no worker.
 fn compute_made(
-    (device, roots): (&ID3D12Device, &ComputeRoots),
+    (device, roots): (&ID3D12Device, &Roots),
     states: &OncePerText<ComputeState>,
     program: usize,
     lowering: ComputeLowering,
@@ -2403,6 +2713,21 @@ fn compute_state(
     Ok(state)
 }
 
+/// Compute program `program`'s wide entry of this text and its tables'
+/// counts ([`ComputeFacts::table_counts`]), made into a pipeline state from
+/// its `code` as [`compute_state`] makes one.
+fn wide_state(
+    device: &ID3D12Device,
+    root: &ID3D12RootSignature,
+    program: usize,
+    code: Code,
+    (hlsl, counts): (&str, [usize; 2]),
+    worker: Option<&Worker>,
+) -> WideState {
+    let (large, tables) = (goes_to_dxc(hlsl, PROFILE), tables_note(hlsl, counts));
+    compute_state(device, root, program, code, large, &tables, worker).map(|state| (state, large))
+}
+
 /// What a wide compute entry's job came to, for its worker's line
 /// (docs/shader-draw-form.md §12.4 step 56): made or not, then the time
 /// between each two of when it was asked for, taken by the worker,
@@ -2444,18 +2769,20 @@ fn compute_pipeline_of(
     Pipeline {
         state: state.clone(),
         root,
+        wide: false,
         waited,
         waves: None,
         tables: facts.tables.clone(),
+        reads_learned: false,
     }
 }
 
 /// What a graphics pipeline `key` the driver refused was, for its line
 /// (§12.4 step 53): `targets`, the carried state, the vertex, geometry and
-/// pixel code's bytes (`bytes`, 0 for none), the parameters each entry
-/// declares in its `Vertex` and `Linked` structures, in order (the host
-/// matches the stages register for register), and the create's time
-/// `took`. Made only for a refusal.
+/// pixel code's bytes (`bytes`, 0 for none), the parameters the vertex and
+/// geometry entries declare in `Vertex` and the pixel in `Linked`, in order
+/// (the host matches the stages register for register; an interpolating
+/// pixel's has none), and the create's time `took`. Made only for a refusal.
 fn refusal_facts(
     texts: &Texts,
     state: &Carried,
@@ -2478,11 +2805,7 @@ fn refusal_facts(
         .as_ref()
         .map_or_else(none, |pixel| declared(pixel, "Linked"));
     let geometry = geometry.as_ref().map_or(String::new(), |geometry| {
-        format!(
-            ", geometry Vertex {} Linked {}",
-            declared(geometry, "Vertex"),
-            declared(geometry, "Linked")
-        )
+        format!(", geometry Vertex {}", declared(geometry, "Vertex"))
     });
     format!(
         "refused in {} ms; code bytes vertex {vs} geometry {gs} pixel {ps}; parameters: vertex \
@@ -2503,6 +2826,7 @@ fn key(p: &DrawPipeline<'_>) -> (PipelineKey, Texts) {
         [p.depth, p.topology, p.samples],
         *p.state,
         waves.map(|w| w.id()),
+        [p.wide(), p.images[1].iter().any(|image| image.stored)],
     );
     let texts = [Some(p.vertex), p.geometry, p.pixel, waves].map(|t| t.map(Arc::clone));
     (key, texts)
@@ -2684,10 +3008,10 @@ fn aside_made<T: Send + 'static>(
 
 /// Queues `job` for the compile workers, starting them at the first one:
 /// its answer comes on the receiver, as [`aside`] says. Ranked within its
-/// `class` by the `length` given, its text's or its program's code's
-/// ([`rank_unlowered`]), the shortest first, one DXC compiles (`dxc`) as
-/// the shortest; the length counts as text held while it is queued when
-/// `held`.
+/// `class` by the `length` given, its text's, its program's code's
+/// ([`rank_unlowered`]) or, for a graphics state, its entries' compiled
+/// code's, the shortest first, one DXC compiles (`dxc`) as the shortest;
+/// the length counts as text held while it is queued when `held`.
 fn queue_job<T: Send + 'static>(
     (length, dxc): (usize, bool),
     held: bool,
@@ -2859,6 +3183,102 @@ fn dump(hlsl: &str, profile: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::compile_queue::STATE_AT_ONCE_BYTES;
+    use crate::gpu::timeline::tests::warp;
+    use anaconda_harness::require_gpu;
+    use anaconda_memory::SLOW_CALLING_CREATE;
+    use anaconda_pipeline::OPAQUE;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    /// What this proves (§12.4 step 105): once a create on the calling
+    /// thread was slow, the state of a small plain pipeline whose entries
+    /// are compiled is a compile worker's job, taken before the compute
+    /// entries. One waited for, as at creation, is made in line all the
+    /// same, and a later ask finds that one. With no slow create, a plain
+    /// state is a worker's when the code of its entries, the setup geometry
+    /// one too, is past the bound added up. The time of a create in line is
+    /// counted, as the slow ones are told by it: the driver's alone, not
+    /// that of reading the texts for a refusal. On WARP.
+    #[test]
+    fn a_plain_state_is_a_workers_after_a_slow_create_or_past_the_bound() {
+        const VERTEX: &str = "float4 main(uint n : SV_VertexID) : SV_Position { return n; }";
+        let gpu = require_gpu!(warp());
+        let mut draws = DrawPipelines::new(gpu.device().clone());
+        let text = |hlsl| Some(Arc::new(ShaderText::new(hlsl)));
+        let texts: Texts = [
+            text(VERTEX),
+            text("a setup geometry entry, in one key alone"),
+            text("float4 main() : SV_Target { return 1; }"),
+            None,
+        ];
+        let [vertex, geometry, pixel, _] =
+            texts.each_ref().map(|text| text.as_ref().map(|t| t.id()));
+        let key = |topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE| -> PipelineKey {
+            let targets = vec![DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32];
+            let sizes = [0, topology.0 as u32, 1];
+            (
+                vertex.unwrap(),
+                None,
+                pixel,
+                targets,
+                sizes,
+                OPAQUE,
+                None,
+                [false; 2],
+            )
+        };
+        let [triangles, points, mut lines] = [
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT,
+            D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE,
+        ]
+        .map(key);
+        let finish = |draws: &mut DrawPipelines, key: &PipelineKey, wait| {
+            draws.finish(key, &texts, None, wait, &mut Vec::new())
+        };
+        assert_eq!(finish(&mut draws, &triangles, true), Ok(Some(0)));
+        assert!(draws.calling_creates.longest > Duration::ZERO);
+        assert!(draws.draw_driver.total > Duration::ZERO);
+        draws.calling_creates.slow = 1;
+        assert_eq!(finish(&mut draws, &points, false), Ok(None), "aside");
+        let tier = draws.states[&points].urgent().map(Urgent::tier);
+        assert_eq!(tier, Some(Tier::DrawRefused));
+        assert_eq!(finish(&mut draws, &points, true), Ok(Some(1)));
+        assert_eq!(draws.calling_creates.count, 2, "both made in line");
+        assert!(draws.states.is_empty());
+        assert_eq!(finish(&mut draws, &points, false), Ok(Some(1)), "found");
+        draws.calling_creates.slow = 0;
+        lines.1 = geometry;
+        // No code the driver takes: only its size is looked at here, past
+        // the bound with all three entries and not with any two.
+        let a_third: Blob = Ok(vec![0; STATE_AT_ONCE_BYTES / 3 + 1].into());
+        for (id, profile) in [
+            (vertex, VERTEX_PROFILE),
+            (geometry, GEOMETRY_PROFILE),
+            (pixel, PIXEL_PROFILE),
+        ] {
+            let compiled = (Compile::Done(a_third.clone()), false);
+            draws.compiled.insert((id.unwrap(), profile), compiled);
+        }
+        assert_eq!(finish(&mut draws, &lines, false), Ok(None), "past it");
+        assert!(draws.states.contains_key(&lines), "no entry waited for");
+        // Refused for its nine targets. Its vertex text, dropped since it
+        // was compiled, takes longer to make again than a slow create.
+        let rebuild = || {
+            std::thread::sleep(SLOW_CALLING_CREATE);
+            Some(VERTEX.to_string())
+        };
+        let dropped = ShaderText::rebuildable(VERTEX, Arc::new(rebuild), usize::MAX);
+        dropped.id();
+        anaconda_memory::shed_text();
+        let mut nine_targets = triangles.clone();
+        nine_targets.3 = vec![DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32; 9];
+        let texts = [Some(dropped), None, texts[2].clone(), None];
+        let refused = draws.finish(&nine_targets, &texts, None, true, &mut Vec::new());
+        assert!(refused.is_err());
+        let creates = draws.calling_creates;
+        assert_eq!((creates.count, creates.slow), (3, 0), "texts not timed");
+    }
 
     #[test]
     fn the_consoles_16_bit_depth_with_stencil_is_drawn_as_24_bit() {

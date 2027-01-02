@@ -23,14 +23,26 @@
 //! the same way but adds no entry: the fetch has returned, so a later jump
 //! to the token is refused with [`CODE_NOT_GIVEN`]. The shader crate's
 //! lowered fetch writes the same token and knows no entry either.
+//!
+//! `s_getpc_b64` reads the program's own address, by which a program finds
+//! the constants its compiler put after its end. That address is not
+//! established either, so the wave gives one of its own making ([`place`])
+//! and reads those dwords there ([`data`]), whatever memory it was given.
+//! No other dword lies at such an address: a load past them, or of the
+//! instructions, is refused as one of memory not given, a write anywhere
+//! there too, and a jump there with [`CODE_NOT_GIVEN`]. A program that reads
+//! the address as a number would read the made one, so the lowering counts
+//! the instruction as approximate.
 
 use crate::access::Register;
 use crate::fetch::{Fetching, FETCH_ALIGNMENT};
+use crate::memory::{Memory, DWORD_BYTES};
 use crate::scalar::{destination, immediate};
 use crate::{base_name, Error, Flow, Refusal, Wave64};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{decode_wave, Instruction, Operand, Value, Wave};
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 /// The jump to a register's address, which a return is.
 pub const JUMP_REGISTER: &str = "s_setpc_b64";
@@ -41,6 +53,9 @@ pub const CALL_REGISTER: &str = "s_swappc_b64";
 pub const CALL_PLACE: &str = "s_call_b64";
 /// The calls: the instructions that write a return address.
 pub const CALLS: [&str; 2] = [CALL_REGISTER, CALL_PLACE];
+
+/// The read of the program's own address: of the dword after it.
+pub const READ_PLACE: &str = "s_getpc_b64";
 
 /// What the interpreter gives a jump to an address that is no known entry.
 pub const CODE_NOT_GIVEN: Refusal =
@@ -79,6 +94,38 @@ pub fn link(run: usize, next: usize) -> u64 {
     assert!(run < MOST_RUNS, "code run {run}: more than {MOST_RUNS}");
     let next = u32::try_from(next).expect("a code run's dword offset fits 32 bits");
     LINK_TAG << TAG_SHIFT | (run as u64) << RUN_SHIFT | u64::from(next)
+}
+
+/// What it gives a callee's read of its own address: only the main run is
+/// given one.
+pub const PLACE_IN_CALLEE: Refusal =
+    Refusal::Unestablished("a callee's read of the address it runs at");
+
+/// The address the main run's first dword is taken to have: arbitrary, but
+/// past every address user memory has (48 bits, the top one clear), and as
+/// far into its 256 bytes as the six dwords the title's compiler puts before
+/// a program make it, code being placed by the 256 bytes.
+pub const CODE_ADDRESS: u64 = 0xc0de_0000_0018;
+/// `s_endpgm`'s word.
+const END: u32 = 0xbf81_0000;
+/// The most dwords after the program's end a wave reads: an entry holds them
+/// as a constant array, and a driver takes few of those (`anaconda-shader`).
+pub const MOST_DATA: usize = 4096;
+
+/// The address `s_getpc_b64` gives, `next` the dword after it.
+pub fn place(next: usize) -> u64 {
+    CODE_ADDRESS + next as u64 * DWORD_BYTES
+}
+
+/// The dwords of `program` that are no instructions, which a wave may read
+/// at their [`place`]: those after the last `s_endpgm`, [`MOST_DATA`] at most.
+// shortcut: data that holds `s_endpgm`'s word (the float -1.0078125) is given
+// from after that word on, and a load of the rest is refused as memory not
+// given; start at the last word control reaches when a program stops for it.
+pub fn data(program: &[u32]) -> Range<usize> {
+    let end = program.iter().rposition(|word| *word == END);
+    let start = end.map_or(program.len(), |end| end + 1);
+    start..program.len().min(start + MOST_DATA)
 }
 
 /// A place in a program: a code run and a dword offset in it.
@@ -240,6 +287,23 @@ pub fn link_destination<'i>(
 }
 
 impl Wave64 {
+    /// The address of its dword `next` to the destination of `inst`, an
+    /// `s_getpc_b64` of `program`, whose [`data`] the wave then reads.
+    pub(crate) fn read_place(
+        &mut self,
+        inst: &Instruction,
+        program: &[u32],
+        next: usize,
+    ) -> Result<(), Refusal> {
+        self.write(inst, destination(inst)?, place(next))?;
+        let data = data(program);
+        self.program_data = Memory {
+            base: place(data.start),
+            dwords: program[data].to_vec(),
+        };
+        Ok(())
+    }
+
     /// Runs jump or call `inst`, named `name`, as far as where it goes. The
     /// caller writes the link once the target is found.
     pub(crate) fn jump(&self, inst: &Instruction, name: &str) -> Result<Flow, Refusal> {

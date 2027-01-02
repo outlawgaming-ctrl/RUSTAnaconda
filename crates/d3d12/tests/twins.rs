@@ -1,4 +1,4 @@
-//! Card-memory twins of title memory that only draws read, on WARP
+//! Card-memory twins of title memory that is only read, by draws here, on WARP
 //! (docs/shader-draw-form.md §12.4 step 67.5): the probe, a twin made at
 //! the execute after a draw's read and bound in place of the in-place
 //! buffer, the CPU's writes copied in at each execute and nothing when

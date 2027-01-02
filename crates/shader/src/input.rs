@@ -27,8 +27,8 @@
 //! 2b): each entry's signature element names a semantic, and the layout
 //! element with that name (without case, as D3D12 compares) and index says
 //! where its bytes are. The plan is refused by name where the fetch could
-//! not read it: a format outside F5's four (run 116 added `R8G8B8A8_UINT`), an offset that is not a
-//! multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
+//! not read it: a format outside F5's (run 116 added `R8G8B8A8_UINT`, run
+//! 334 the three of step 96), an offset that is not a multiple of [`OFFSET_ALIGNMENT`] (F5: the fetch reads aligned dwords
 //! only), a second slot (F7). [`Fetch::executable`] is the plan as the
 //! interpreter and the lowering run it; the draw entries lower a plan
 //! when given a layout (vertex fetch 6b), and nothing is keyed on it.
@@ -52,9 +52,11 @@ use anaconda_rdna::{Encoding, Instruction, Modifiers, Special, Value};
 use anaconda_wave::base_name;
 use anaconda_wave::fetch::Format;
 use anaconda_wave::float::Third;
+use anaconda_wave::input::interpolates;
 use anaconda_wave::jump::{CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::lanes::{PERMLANE_BOUND_CTRL, PERMLANE_FI};
 use anaconda_wave::scalar::{Condition, Control, EXEC_OPS};
+use anaconda_wave::store::LaneWrite;
 use anaconda_wave::vector::lanewise;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -126,14 +128,20 @@ pub const VERTEX_ID: u32 = 6;
 pub const INSTANCE_ID: u32 = 8;
 
 /// The DXGI formats the fetch reads (design vertex-fetch.md F5, as
-/// revised), and no other: three 32-bit floats,
+/// revised), and no other: four 32-bit floats,
+pub const R32G32B32A32_FLOAT: u32 = 2;
+/// three 32-bit floats,
 pub const R32G32B32_FLOAT: u32 = 6;
+/// four half floats,
+pub const R16G16B16A16_FLOAT: u32 = 10;
 /// two 32-bit floats,
 pub const R32G32_FLOAT: u32 = 16;
 /// four normalised bytes,
 pub const R8G8B8A8_UNORM: u32 = 28;
-/// and four unsigned bytes.
+/// four unsigned bytes,
 pub const R8G8B8A8_UINT: u32 = 30;
+/// and one 32-bit float.
+pub const R32_FLOAT: u32 = 41;
 /// The class of an element read once a vertex
 /// (`D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA`).
 pub const PER_VERTEX: u32 = 0;
@@ -672,8 +680,7 @@ pub struct Input {
     pub first_vgpr: u8,
     /// The components the shader uses, x in bit 0.
     pub used: u8,
-    /// One of [`R32G32B32_FLOAT`], [`R32G32_FLOAT`], [`R8G8B8A8_UNORM`]
-    /// and [`R8G8B8A8_UINT`].
+    /// A DXGI format [`fetch_format`] reads.
     pub format: u32,
     /// The vertex buffer slot.
     pub slot: u32,
@@ -695,8 +702,11 @@ pub struct Fetch {
 /// How the fetch reads DXGI `format`, if it reads it.
 pub fn fetch_format(format: u32) -> Option<Format> {
     match format {
+        R32G32B32A32_FLOAT => Some(Format::Float32 { components: 4 }),
         R32G32B32_FLOAT => Some(Format::Float32 { components: 3 }),
         R32G32_FLOAT => Some(Format::Float32 { components: 2 }),
+        R32_FLOAT => Some(Format::Float32 { components: 1 }),
+        R16G16B16A16_FLOAT => Some(Format::Float16x4),
         R8G8B8A8_UNORM => Some(Format::Unorm8x4),
         R8G8B8A8_UINT => Some(Format::Uint8x4),
         _ => None,
@@ -875,13 +885,14 @@ fn regs(value: &Value) -> Vec<Reg> {
     }
 }
 
-/// Whether `inst` is a MUBUF, MTBUF or MIMG instruction, whose data VGPRs
-/// a load writes rather than reads.
+/// Whether `inst` is a MUBUF, MTBUF or MIMG instruction but a buffer write
+/// [`LaneWrite`] names: one that writes its data VGPRs and reads none of
+/// them, as a load does. An image write, and an atomic that returns, are
+/// told wrong: a vertex's wave always stops at them, and the scan there.
 fn loads_lanes(inst: &Instruction) -> bool {
-    matches!(
-        inst.encoding,
-        Encoding::Mubuf | Encoding::Mtbuf | Encoding::Mimg
-    )
+    let buffer = matches!(inst.encoding, Encoding::Mubuf | Encoding::Mtbuf);
+    let writes = buffer && LaneWrite::of(inst, base_name(inst.info.name)).is_ok();
+    (buffer || inst.encoding == Encoding::Mimg) && !writes
 }
 
 /// What `inst`, named `name`, reads: its source operands, as the survey's
@@ -890,7 +901,9 @@ fn loads_lanes(inst: &Instruction) -> bool {
 /// by it, VCC for a branch on it, M0 for interpolation and an allocation
 /// request, the destination
 /// of an opcode that adds it, `v_fmac_f32` and `v_interp_p2_f32`). EXEC read that
-/// way is left out: every vector instruction reads it (F5).
+/// way is left out: every vector instruction reads it (F5). So is the word
+/// a half-float, 16-bit shift, SDWA or odd `d16` load's result keeps of its
+/// destination: one no path has written is as arbitrary on the console.
 fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     let mut read: Vec<Reg> = provenance::reads(inst, name)
         .filter(|(op, _)| !(loads_lanes(inst) && op.field == Field::Vdata))
@@ -923,7 +936,7 @@ fn reads_of(inst: &Instruction, name: &str) -> Vec<Reg> {
     if matches!(Control::of(inst, name), Ok(Control::Alloc)) && inst.encoding == Encoding::Sopp {
         read.push(Reg::M0);
     }
-    if inst.encoding == Encoding::Vintrp {
+    if interpolates(inst, name) {
         read.push(Reg::M0);
         // `v_interp_p2_f32` adds to its destination's value.
         if name == "v_interp_p2_f32" {

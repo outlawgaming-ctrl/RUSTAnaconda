@@ -23,7 +23,7 @@ use crate::input::{behind_call, BehindCall, InputRecord};
 use crate::provenance::{trace, Provenance};
 use crate::{stop_name, Stop};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value};
+use anaconda_rdna::{Hwreg, Image, Instruction, Modifiers, Special, Value, Wave, EXP_NULL};
 use anaconda_wave::export::Kind;
 use anaconda_wave::memory::DWORD_BYTES;
 use anaconda_wave::scalar::register_write;
@@ -65,8 +65,8 @@ pub struct Survey {
     /// in dword order: what lowering alone shows of the program.
     pub first_stops: Vec<String>,
     /// The instructions that stop every wave reaching them (refused, or
-    /// not lowered), by mnemonic; and the faults that end a path, by
-    /// [`Lowered::stops_by_name`](crate::Lowered::stops_by_name)'s names,
+    /// not lowered) and the faults that end a path, by
+    /// [`Lowered::stops_by_name`](crate::Lowered::stops_by_name)'s names, a fault
     /// after `behind a stop ` when no wave can reach the fault.
     pub stops: Tally,
     /// Each `s_setreg_imm32_b32`, by `(id, offset, size, literal)`.
@@ -85,15 +85,16 @@ pub struct Survey {
     pub behind_call: Option<BehindCall>,
 }
 
-/// Surveys `program`, run from its first dword as a whole wave.
+/// Surveys `program`, run from its first dword as a whole wave of 64 lanes.
 pub fn survey(program: &[u32]) -> Survey {
-    survey_inputs(program, None)
+    survey_inputs(program, Wave::Wave64, None)
 }
 
-/// [`survey`] of a vertex shader whose fetch hands back `record`, if it
-/// has one: with the scan behind its call.
-pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
-    let (emitter, cases) = crate::reached(Emitter::surveying(program));
+/// [`survey`] of a program compiled for waves of size `wave`, and of a
+/// vertex shader whose fetch hands back `record`, if it has one: with the
+/// scan behind its call.
+pub fn survey_inputs(program: &[u32], wave: Wave, record: Option<&InputRecord>) -> Survey {
+    let (emitter, cases) = crate::reached(Emitter::surveying(program, wave));
     let mut found = Survey {
         provenance: trace(&cases),
         behind_call: record.and_then(|record| behind_call(&cases, record)),
@@ -113,7 +114,7 @@ pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
             count(&mut found.stops, name, assumed);
         }
         if let Some(stop) = always {
-            count(&mut found.stops, stop_name(stop).to_string(), assumed);
+            count(&mut found.stops, stop_name(stop), assumed);
         }
         if let Some(stop) = always.filter(|_| reached.behind == Behind::Nothing) {
             found.first_stops.push(stop.to_string());
@@ -126,6 +127,7 @@ pub fn survey_inputs(program: &[u32], record: Option<&InputRecord>) -> Survey {
             Modifiers::Image(image) => (&mut found.images, image_kind(inst, &image)),
             Modifiers::Export(export) => {
                 let target = match Kind::of(export.target) {
+                    Some(Kind::Colour) if export.target == EXP_NULL => "null".to_string(),
                     Some(Kind::Colour) => "mrt".to_string(),
                     Some(Kind::Position) => "pos".to_string(),
                     Some(Kind::Parameter) => "param".to_string(),

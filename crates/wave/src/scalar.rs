@@ -1,11 +1,12 @@
 //! Scalar instructions (SOP1, SOP2, SOPC, SOPK) and program control (SOPP).
-//! Scalar state belongs to the wave, so these see all 64 bits of a lane
-//! mask.
+//! Scalar state belongs to the wave, so these see a whole lane mask: 64
+//! bits, or 32 in a wave of 32 lanes.
 
 use crate::access::{Register, DWORD_BITS, LOW_DWORD};
+use crate::vector::{field_mask, signed_product_high};
 use crate::{base_name, mesh, store, Flow, Refusal, Wave64, LANES, QUAD_LANES};
 use anaconda_rdna::table::Field;
-use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value, MSG_GS_ALLOC_REQ};
+use anaconda_rdna::{Hwreg, Instruction, Operand, Special, Value, Wave, MSG_GS_ALLOC_REQ};
 
 /// What `s_ff*` and `s_flbit*` give when no bit is found: -1.
 pub const NOT_FOUND: u64 = LOW_DWORD;
@@ -38,6 +39,9 @@ pub const MULTIPLY_CONSTANT: &str = "s_mulk_i32";
 pub const ADD_CONSTANT: &str = "s_addk_i32";
 /// The opcode that writes its sign-extended immediate.
 pub const MOVE_CONSTANT: &str = "s_movk_i32";
+/// How the names of the compares with their immediate start. They read the
+/// destination field and write SCC alone.
+pub const COMPARE_CONSTANT: &str = "s_cmpk_";
 /// The bit field extracts the interpreter runs: unsigned and signed.
 pub const EXTRACT_FIELD: &str = "s_bfe_u32";
 /// See [`EXTRACT_FIELD`].
@@ -115,6 +119,12 @@ pub const MODE_FIELD_BITS: u16 = 8;
 pub const FLAT_SCRATCH_REGISTERS: [u16; 2] = [20, 21];
 /// MODE's single-float round mode, bits 1:0; 0 rounds to nearest even.
 const SINGLE_ROUND: u8 = 0b11;
+/// MODE's half- and double-float round mode, bits 3:2: both clear rounds
+/// to nearest even, both set toward zero.
+const HALF_ROUND: u8 = 0b1100;
+/// MODE's bit that keeps single-float denormals in results: the high one of
+/// their two, bits 5:4.
+const SINGLE_DENORMALS_KEPT: u8 = 1 << 5;
 
 /// What the interpreter gives a write of hardware register bits other than
 /// MODE's round and denormal fields and the flat scratch base: another
@@ -127,6 +137,21 @@ pub const REGISTER_BITS: Refusal =
 /// only ([`float::Basis::NearestEven`](crate::float::Basis)).
 pub const MODE_ROUND: Refusal =
     Refusal::Unestablished("a single-float round mode other than nearest even");
+
+/// What it gives a write that leaves the half- and double-float round mode
+/// neither nearest even nor toward zero, or that writes one of its bits
+/// alone. No program surveyed has one (run 82).
+pub const MODE_HALF_ROUND: Refusal = Refusal::Unestablished(
+    "a half-float round mode other than nearest even or toward zero, or half a write of it",
+);
+
+/// What it gives a write that keeps single-float denormals in results: the
+/// output modifier is ignored then (the vendor's reference guide,
+/// CREDITS.md), and is run as if none were kept
+/// ([`float::Output`](crate::float::Output)). No program surveyed has one
+/// (run 82).
+pub const MODE_DENORMALS_KEPT: Refusal =
+    Refusal::Unestablished("a float mode that keeps single-float denormals in results");
 
 /// The hardware register bits an `s_setreg` or `s_getreg` immediate
 /// names; none for an immediate wider than the field.
@@ -161,31 +186,39 @@ pub fn mode_write(bits: Hwreg, literal: u32) -> Result<(u8, u8), Refusal> {
     Ok((covered, (literal << bits.offset) as u8 & covered))
 }
 
-/// `s_setreg_imm32_b32`, which the interpreter runs when what it runs
-/// after the write is what it ran before it, under the launch's mode.
+/// What an `s_setreg_imm32_b32` the interpreter runs leaves for what runs
+/// after it: whether half floats and doubles then round toward zero
+/// ([`Wave64::half_toward_zero`]), or `None` when it does not write their
+/// round mode.
 ///
-/// The one field of MODE bits 7:0 it assumes a value of is the
-/// single-float round mode: its float arithmetic that rounds assumes
-/// nearest even. So a write may leave that field or set it to nearest
-/// even, and one that sets it to another mode is refused
-/// ([`MODE_ROUND`]). It reads none of the other fields: it refuses a
-/// single-float denormal in or out of float arithmetic by value
-/// ([`float::DENORMAL`](crate::float::DENORMAL)), runs no double-float
-/// and no half-float arithmetic, and its one half-float result,
-/// `v_cvt_pkrtz_f16_f32`'s, ignores the round mode (ISA XML) and takes
-/// half denormals as kept whatever a write sets: a flushing mode differs
-/// by at most 2^-14, under the draw's `Hatch::ShaderApproximate`. So the
-/// mode is not kept. A write of any other bits is refused ([`REGISTER_BITS`]).
-pub fn set_mode(inst: &Instruction) -> Result<(), Refusal> {
+/// Of MODE bits 7:0 the interpreter keeps that field alone. Its single-float
+/// arithmetic assumes nearest even, so a write that sets another
+/// single-float mode is refused ([`MODE_ROUND`]), as is one that sets a half-float
+/// mode it does not round by ([`MODE_HALF_ROUND`]) or keeps single-float
+/// denormals in results ([`MODE_DENORMALS_KEPT`]). The rest of the denormal
+/// fields it does not read: it refuses a single-float denormal in or out of
+/// float arithmetic by value ([`float::DENORMAL`](crate::float::DENORMAL)),
+/// and takes half denormals as kept whatever a write sets: a flushing mode
+/// differs by at most 2^-14, under the draw's `Hatch::ShaderApproximate`.
+/// A write of any other bits is refused ([`REGISTER_BITS`]).
+pub fn set_mode(inst: &Instruction) -> Result<Option<bool>, Refusal> {
     let (bits, literal) = register_write(inst).ok_or(Refusal::Operand)?;
     if FLAT_SCRATCH_REGISTERS.contains(&bits.id) {
-        return Ok(());
+        return Ok(None);
     }
-    let (_, written) = mode_write(bits, literal)?;
+    let (covered, written) = mode_write(bits, literal)?;
     if written & SINGLE_ROUND != 0 {
         return Err(MODE_ROUND);
     }
-    Ok(())
+    if written & SINGLE_DENORMALS_KEPT != 0 {
+        return Err(MODE_DENORMALS_KEPT);
+    }
+    match (covered & HALF_ROUND, written & HALF_ROUND) {
+        (0, _) => Ok(None),
+        (HALF_ROUND, 0) => Ok(Some(false)),
+        (HALF_ROUND, HALF_ROUND) => Ok(Some(true)),
+        _ => Err(MODE_HALF_ROUND),
+    }
 }
 
 /// A scalar operation: its result and new SCC (`None`: unchanged) from
@@ -218,11 +251,6 @@ fn carry(wide: u64, carried: bool) -> (u64, Option<bool>) {
 /// minimum chooses source 1 and a maximum source 0 (CREDITS.md).
 fn chosen(first: bool, a: u64, b: u64) -> (u64, Option<bool>) {
     (if first { a } else { b }, Some(first))
-}
-
-/// The high dword of the 64-bit product of two signed dwords.
-fn signed_product_high(a: u64, b: u64) -> u64 {
-    u64::from(((signed(a) * signed(b)) >> DWORD_BITS) as u32)
 }
 
 /// A 32-bit signed sum or difference, with SCC its overflow.
@@ -305,7 +333,14 @@ pub const PURE: &[(&str, Pure)] = &[
     ("s_brev_b32", |a, _, _| {
         keep(u64::from((a as u32).reverse_bits()))
     }),
+    // The smallest integer is its own.
+    ("s_abs_i32", |a, _, _| {
+        nonzero(u64::from((a as i32).wrapping_abs() as u32))
+    }),
     // SOP2
+    ("s_bfm_b32", |a, b, _| {
+        keep(u64::from(field_mask(a as u32, b as u32)))
+    }),
     ("s_add_u32", |a, b, _| carry(a + b, a + b > LOW_DWORD)),
     ("s_sub_u32", |a, b, _| carry(a.wrapping_sub(b), b > a)),
     ("s_addc_u32", |a, b, c| {
@@ -324,7 +359,9 @@ pub const PURE: &[(&str, Pure)] = &[
     ("s_mul_hi_u32", |a, b, _| {
         keep(((a & LOW_DWORD) * (b & LOW_DWORD)) >> DWORD_BITS)
     }),
-    ("s_mul_hi_i32", |a, b, _| keep(signed_product_high(a, b))),
+    ("s_mul_hi_i32", |a, b, _| {
+        keep(signed_product_high(a as u32, b as u32).into())
+    }),
     ("s_min_u32", |a, b, _| chosen(a < b, a, b)),
     ("s_max_u32", |a, b, _| chosen(a >= b, a, b)),
     ("s_min_i32", |a, b, _| chosen(signed(a) < signed(b), a, b)),
@@ -404,8 +441,13 @@ pub enum Saved {
 /// The new EXEC from source 0 and EXEC.
 pub type ExecOp = fn(u64, u64) -> u64;
 
-/// The EXEC operations: the new EXEC from source 0 and EXEC. Each sets SCC
-/// when the new EXEC is not zero.
+/// The suffixes of the operations on lane masks of a wave of 32 lanes and of
+/// 64.
+const EXEC_OP_SIZES: [&str; 2] = ["_b32", "_b64"];
+
+/// The EXEC operations, by their names in a wave of 64 lanes: the new EXEC
+/// from source 0 and EXEC. Each sets SCC when the new EXEC is not zero.
+/// [`exec_op`] finds the one an instruction is.
 pub const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
     ("s_and_saveexec_b64", |s, e| s & e, Saved::Before),
     ("s_or_saveexec_b64", |s, e| s | e, Saved::Before),
@@ -421,11 +463,59 @@ pub const EXEC_OPS: &[(&str, ExecOp, Saved)] = &[
     ("s_andn2_wrexec_b64", |s, e| s & !e, Saved::After),
 ];
 
+/// `inst`'s mnemonic less the `_b32` or `_b64` of its wave's lane masks;
+/// `None` without one.
+pub fn mask_operation(inst: &Instruction) -> Option<&'static str> {
+    let [narrow, wide] = EXEC_OP_SIZES;
+    base_name(inst.info.name).strip_suffix(match inst.wave {
+        Wave::Wave32 => narrow,
+        Wave::Wave64 => wide,
+    })
+}
+
+/// The entry of [`EXEC_OPS`] `inst` runs as, if it is an EXEC operation of
+/// its wave's size. One of the other size is none: what it leaves in the
+/// half of EXEC it does not write, or in the one the wave does not have, is
+/// not established, so it is refused as an opcode not run.
+pub fn exec_op(inst: &Instruction) -> Option<&'static (&'static str, ExecOp, Saved)> {
+    let [_, wide] = EXEC_OP_SIZES;
+    let operation = mask_operation(inst)?;
+    EXEC_OPS
+        .iter()
+        .find(|(name, _, _)| name.strip_suffix(wide) == Some(operation))
+}
+
+/// The entry of [`PURE`] that the compare with a constant named `name`
+/// runs as: that of the same relation between two registers.
+pub fn compare_constant(name: &str) -> Option<&'static (&'static str, Pure)> {
+    let relation = name.strip_prefix(COMPARE_CONSTANT)?;
+    PURE.iter()
+        .find(|(n, _)| n.strip_prefix("s_cmp_") == Some(relation))
+}
+
+/// The constant of `inst`, a compare with one: its 16-bit immediate,
+/// sign-extended for a signed relation and zero-extended for an unsigned
+/// one (the vendor's reference guide, CREDITS.md).
+pub fn compared_constant(inst: &Instruction) -> Result<u32, Refusal> {
+    let constant = immediate(inst)?;
+    Ok(if inst.info.name.ends_with("_i32") {
+        i32::from(constant) as u32
+    } else {
+        u32::from(constant as u16)
+    })
+}
+
 impl Wave64 {
     /// A SOP1, SOP2, SOPC or SOPK instruction.
     pub(crate) fn scalar(&mut self, inst: &Instruction, name: &str) -> Result<(), Refusal> {
-        if let Some((_, op, saved)) = EXEC_OPS.iter().find(|(n, _, _)| *n == name) {
+        if let Some((_, op, saved)) = exec_op(inst) {
             return self.exec_op(inst, *op, *saved);
+        }
+        if let Some((_, op)) = compare_constant(name) {
+            let constant = compared_constant(inst)?.into();
+            let (_, scc) = op(self.read(inst, destination(inst)?)?, constant, self.scc);
+            self.scc = scc == Some(true);
+            return Ok(());
         }
         match name {
             MOVE_CONSTANT => return self.move_constant(inst),
@@ -441,7 +531,10 @@ impl Wave64 {
             CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return self.conditional_move(inst),
             CLEAR_BIT | CLEAR_BIT_64 => return self.set_bit(inst, false),
             SET_BIT | SET_BIT_64 => return self.set_bit(inst, true),
-            SET_REGISTER => return set_mode(inst),
+            SET_REGISTER => {
+                self.half_toward_zero = set_mode(inst)?.unwrap_or(self.half_toward_zero);
+                return Ok(());
+            }
             _ => {}
         }
         let (_, op) = PURE
@@ -468,7 +561,9 @@ impl Wave64 {
     fn exec_op(&mut self, inst: &Instruction, op: ExecOp, saved: Saved) -> Result<(), Refusal> {
         let dst = destination(inst)?;
         let before = self.exec;
-        let after = op(self.source(inst, Field::Ssrc0)?, before);
+        // The operations that invert set bits past a wave of 32 lanes' mask.
+        let lanes = u64::MAX >> (LANES - inst.wave.lanes());
+        let after = op(self.source(inst, Field::Ssrc0)?, before) & lanes;
         let kept = match saved {
             Saved::Before if is_exec(dst) => return Err(SAVEEXEC_TO_EXEC),
             Saved::Before => before,
@@ -570,17 +665,17 @@ impl Wave64 {
                 self.alloc = Some(self.m0);
                 Flow::Next
             }
-            Control::Branch { when, dwords } if self.meets(when) => Flow::Branch(dwords),
+            Control::Branch { when, dwords } if self.meets(when, inst.wave) => Flow::Branch(dwords),
             Control::Branch { .. } => Flow::Next,
         })
     }
 
-    /// Whether the wave meets a branch's condition.
-    fn meets(&self, when: Condition) -> bool {
+    /// Whether the wave, of size `wave`, meets a branch's condition.
+    fn meets(&self, when: Condition, wave: Wave) -> bool {
         match when {
             Condition::Always => true,
             Condition::Scc(set) => self.scc == set,
-            Condition::VccZero(zero) => (self.vcc == 0) == zero,
+            Condition::VccZero(zero) => self.vcc_zero(wave) == zero,
             Condition::ExecZero(zero) => (self.exec == 0) == zero,
         }
     }
@@ -593,7 +688,8 @@ pub enum Condition {
     Always,
     /// When SCC is this (`s_cbranch_scc0`, `s_cbranch_scc1`).
     Scc(bool),
-    /// When "VCC is zero" is this (`s_cbranch_vccz`, `s_cbranch_vccnz`).
+    /// When "VCC is zero" is this (`s_cbranch_vccz`, `s_cbranch_vccnz`),
+    /// as [`Source::Vccz`](crate::access::Source::Vccz) reads it.
     VccZero(bool),
     /// When "EXEC is zero" is this (`s_cbranch_execz`, `s_cbranch_execnz`).
     ExecZero(bool),
@@ -645,7 +741,9 @@ impl Control {
     /// every LDS read and write is refused, and so is every memory store
     /// and atomic but in a wave given writable memory, which refuses the
     /// barrier instead ([`store::SHARED_BARRIER`]). So no wave can see
-    /// what another did before or after the barrier. A wave of a compute
+    /// what another did before or after the barrier. A vertex's wave that
+    /// stores runs it as nothing too: what one vertex sees of another's
+    /// stores is assumed, and counted (`Hatch::VertexStoreAssumed`). A wave of a compute
     /// group, which shares its LDS and writes, waits at a real one
     /// (`Wave64::program_control`, [`crate::group`]).
     pub fn of(inst: &Instruction, name: &str) -> Result<Control, Refusal> {

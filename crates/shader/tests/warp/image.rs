@@ -5,24 +5,92 @@
 
 use super::draw::{texture_of, texture_of_levels, Readback};
 use super::{image_root_signature, run, run_writing, turn, Compiled};
-use crate::corpus::image::{check_images, every_step, every_store, Access, ACCESSES};
+use crate::corpus::image::address::{check_addresses, check_halves};
+use crate::corpus::image::integer::check_integers;
+use crate::corpus::image::null::check_nulls;
+use crate::corpus::image::pixel::check_pixel_writes;
+use crate::corpus::image::{
+    check_compares, check_cubes, check_images, check_shapes, every_step, every_store, Access, Run,
+    ACCESSES,
+};
 use crate::corpus::{interpreted, STEP_LIMIT};
-use anaconda_d3d12::gpu::blit::{blob_bytes, shader_visible_heap};
+use anaconda_d3d12::gpu::blit::{blob_bytes, shader_visible_heap, texture_desc};
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
-use anaconda_shader::{give_images, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE};
+use anaconda_rdna::Wave;
+use anaconda_shader::{
+    give_images, images_read, lower_compute, Region, IMAGES_READ, IMAGES_STORED, PROFILE,
+};
 use anaconda_wave::fetch::{unorm8, UNORM8_MAX};
-use anaconda_wave::image::{Image, Texture, CHANNELS, STORED_FORMATS};
+use anaconda_wave::image::{null_shape, Image, Shape, Texture, CHANNELS, STORED_FORMATS};
 use anaconda_wave::{Wave64, LANES};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
+/// What each channel of a texel holds of a level or a layer before the first
+/// an image's T# names. No image here has one of four such channels.
+const BEFORE: u8 = 0x55;
+
+/// A texel of `t`'s image that is of none it names.
+fn before(t: &Texture) -> [u32; CHANNELS] {
+    match t.integers() {
+        true => [BEFORE.into(), 0, 0, 0],
+        false => [unorm8(BEFORE); CHANNELS],
+    }
+}
+
+/// The texels of the layers of `t`'s level `level` before its first.
+fn layers_before(t: &Texture, level: u32) -> Vec<[u32; CHANNELS]> {
+    let [width, height, _] = Texture {
+        base_level: level,
+        ..*t
+    }
+    .level_size();
+    vec![before(t); (t.base_layer * width * height) as usize]
+}
+
+/// A format that holds the bits of `t`'s `texels` as the interpreter has
+/// them, and those bits: four floats, or the one whole number of 32 bits.
+fn held(t: &Texture, texels: &[[u32; CHANNELS]]) -> (DXGI_FORMAT, Vec<u32>) {
+    match t.integers() {
+        true => (
+            DXGI_FORMAT_R32_UINT,
+            texels.iter().map(|texel| texel[0]).collect(),
+        ),
+        false => (
+            DXGI_FORMAT_R32G32B32A32_FLOAT,
+            texels.as_flattened().to_vec(),
+        ),
+    }
+}
+
+/// The texture `t`'s image is in, but for its levels.
+fn desc_of(t: &Texture, format: DXGI_FORMAT, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
+    D3D12_RESOURCE_DESC {
+        Dimension: match t.shape().unwrap() {
+            Shape::Line => D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            Shape::Plane | Shape::Layers => D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Shape::Volume => D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+        },
+        DepthOrArraySize: t.depth as u16,
+        ..texture_desc(t.width, t.height, format, flags)
+    }
+}
+
 /// A texture of `image`'s texels: in the title's format, as the run binds
-/// one, if `titles`, or else in floats, whose bits are the interpreter's;
+/// one, if `titles` and they are floats, or else in the interpreter's bits
+/// ([`held`]);
 /// for the program to store to if `written`, or else to read.
-fn bound(gpu: &GpuContext, image: &Image, titles: bool, written: bool) -> ID3D12Resource {
-    let size = (image.width, image.height);
-    let how = if written {
+pub(super) fn bound(
+    gpu: &GpuContext,
+    image: &Image,
+    titles: bool,
+    written: bool,
+) -> ID3D12Resource {
+    let t = Texture::of(image.t);
+    let mut texels = layers_before(&t, 0);
+    texels.extend_from_slice(&image.texels);
+    let (flags, state) = if written {
         (
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -33,25 +101,25 @@ fn bound(gpu: &GpuContext, image: &Image, titles: bool, written: bool) -> ID3D12
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
         )
     };
-    if !titles {
-        let floats = image.texels.as_flattened();
-        return texture_of(gpu, floats, size, DXGI_FORMAT_R32G32B32A32_FLOAT, how);
+    if !titles || t.integers() {
+        let (format, texels) = held(&t, &texels);
+        return texture_of_levels(gpu, &[&texels], desc_of(&t, format, flags), state);
     }
     let step = |channel: u32| (f32::from_bits(channel) * UNORM8_MAX).round() as u8;
-    let packed: Vec<u32> = image
-        .texels
+    let packed: Vec<u32> = texels
         .iter()
         .map(|texel| u32::from_le_bytes(texel.map(step)))
         .collect();
-    texture_of(gpu, &packed, size, DXGI_FORMAT_R8G8B8A8_UNORM, how)
+    let desc = desc_of(&t, DXGI_FORMAT_R8G8B8A8_UNORM, flags);
+    texture_of_levels(gpu, &[&packed], desc, state)
 }
 
-/// A texture in floats of each level `image`'s T# names, `image`'s texels,
-/// and those before them, which each hold a number `image` does not, for a
-/// program to read.
+/// A texture ([`held`]) of each level `image`'s T# names, `image`'s texels,
+/// and those before them, which hold a texel `image` does not ([`BEFORE`]),
+/// for a program to read.
 fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
     let t = Texture::of(image.t);
-    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+    let (format, _) = held(&t, &[]);
     let mut named = &image.texels[..];
     let levels: Vec<Vec<_>> = (0..=t.last_level)
         .map(|level| {
@@ -59,22 +127,22 @@ fn of_levels(gpu: &GpuContext, image: &Image) -> ID3D12Resource {
                 base_level: level,
                 ..t
             };
-            let (width, height) = of.level_size();
-            let size = (width * height) as usize;
+            let size = of.level_size().iter().product::<u32>() as usize;
+            let mut whole = layers_before(&t, level);
             if level < t.base_level {
-                return vec![[(level as f32 + 2.0).to_bits(); CHANNELS]; size];
+                whole.resize(whole.len() + size, before(&t));
+                return held(&t, &whole).1;
             }
             let (texels, after) = named.split_at(size);
             named = after;
-            texels.to_vec()
+            whole.extend_from_slice(texels);
+            held(&t, &whole).1
         })
         .collect();
-    let levels: Vec<_> = levels.iter().map(|level| level.as_flattened()).collect();
-    let how = (
-        D3D12_RESOURCE_FLAG_NONE,
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-    );
-    texture_of_levels(gpu, &levels, (t.width, t.height), format, how)
+    let levels: Vec<_> = levels.iter().map(Vec::as_slice).collect();
+    let desc = desc_of(&t, format, D3D12_RESOURCE_FLAG_NONE);
+    let state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    texture_of_levels(gpu, &levels, desc, state)
 }
 
 /// The images' table of a root signature: the textures a program reads, in
@@ -85,24 +153,141 @@ pub(super) fn table(
     read: &[Option<&ID3D12Resource>],
     stored: &[Option<&ID3D12Resource>],
 ) -> ID3D12DescriptorHeap {
-    let read = read.iter().map(|texture| texture.map(|t| (t, 0)));
-    table_of_levels(gpu, &read.collect::<Vec<_>>(), stored)
+    let [read, stored] = [read, stored].map(|textures| {
+        let whole = |texture: &Option<&ID3D12Resource>| Viewed {
+            texture: texture.cloned(),
+            ..Viewed::NONE
+        };
+        textures.iter().map(whole).collect::<Vec<_>>()
+    });
+    table_of_views(gpu, &read, &stored)
 }
 
-/// As [`table`], each texture read through a view from the level it is given
-/// with to its last, as the host views one.
-fn table_of_levels(
-    gpu: &GpuContext,
-    read: &[Option<(&ID3D12Resource, u32)>],
-    stored: &[Option<&ID3D12Resource>],
-) -> ID3D12DescriptorHeap {
+/// What a view in the images' table is of: every level and layer of
+/// `texture` from these on, as the host views one, or no texture.
+#[derive(Clone)]
+struct Viewed {
+    texture: Option<ID3D12Resource>,
+    shape: Shape,
+    level: u32,
+    layer: u32,
+}
+
+impl Viewed {
+    const NONE: Viewed = Viewed {
+        texture: None,
+        shape: Shape::Plane,
+        level: 0,
+        layer: 0,
+    };
+
+    /// The texture's format, and how many layers of it are viewed.
+    fn of(&self) -> (DXGI_FORMAT, u32) {
+        let Some(texture) = &self.texture else {
+            return (DXGI_FORMAT_R8G8B8A8_UNORM, 1);
+        };
+        // SAFETY: a live texture.
+        let desc = unsafe { texture.GetDesc() };
+        (desc.Format, u32::from(desc.DepthOrArraySize) - self.layer)
+    }
+
+    fn to_read(&self) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+        let (format, layers) = self.of();
+        let (dimension, of) = match self.shape {
+            Shape::Line => (
+                D3D12_SRV_DIMENSION_TEXTURE1D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture1D: D3D12_TEX1D_SRV {
+                        MostDetailedMip: self.level,
+                        MipLevels: u32::MAX,
+                        ..Default::default()
+                    },
+                },
+            ),
+            Shape::Plane => (
+                D3D12_SRV_DIMENSION_TEXTURE2D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2D: D3D12_TEX2D_SRV {
+                        MostDetailedMip: self.level,
+                        MipLevels: u32::MAX,
+                        ..Default::default()
+                    },
+                },
+            ),
+            Shape::Volume => (
+                D3D12_SRV_DIMENSION_TEXTURE3D,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_SRV {
+                        MostDetailedMip: self.level,
+                        MipLevels: u32::MAX,
+                        ..Default::default()
+                    },
+                },
+            ),
+            Shape::Layers => (
+                D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: self.level,
+                        MipLevels: u32::MAX,
+                        FirstArraySlice: self.layer,
+                        ArraySize: layers,
+                        ..Default::default()
+                    },
+                },
+            ),
+        };
+        D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: format,
+            ViewDimension: dimension,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: of,
+        }
+    }
+
+    fn to_store(&self) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        let (format, layers) = self.of();
+        let (dimension, of) = match self.shape {
+            Shape::Line => (
+                D3D12_UAV_DIMENSION_TEXTURE1D,
+                D3D12_UNORDERED_ACCESS_VIEW_DESC_0::default(),
+            ),
+            Shape::Plane => (
+                D3D12_UAV_DIMENSION_TEXTURE2D,
+                D3D12_UNORDERED_ACCESS_VIEW_DESC_0::default(),
+            ),
+            Shape::Volume => (
+                D3D12_UAV_DIMENSION_TEXTURE3D,
+                D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture3D: D3D12_TEX3D_UAV {
+                        WSize: u32::MAX,
+                        ..Default::default()
+                    },
+                },
+            ),
+            Shape::Layers => (
+                D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV {
+                        FirstArraySlice: self.layer,
+                        ArraySize: layers,
+                        ..Default::default()
+                    },
+                },
+            ),
+        };
+        D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: format,
+            ViewDimension: dimension,
+            Anonymous: of,
+        }
+    }
+}
+
+/// As [`table`], of these views.
+fn table_of_views(gpu: &GpuContext, read: &[Viewed], stored: &[Viewed]) -> ID3D12DescriptorHeap {
     let device = gpu.device();
     let heap = shader_visible_heap(device, (IMAGES_READ + IMAGES_STORED) as u32).unwrap();
-    let no_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
-        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
-        ..Default::default()
-    };
     // SAFETY: the textures and heap are live, and the heap has every place.
     unsafe {
         let first = heap.GetCPUDescriptorHandleForHeapStart();
@@ -111,26 +296,14 @@ fn table_of_levels(
             ptr: first.ptr + n * size as usize,
         };
         for n in 0..IMAGES_READ {
-            let (texture, level) = read.get(n).copied().flatten().unzip();
-            let format = texture.map(|texture| texture.GetDesc().Format);
-            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: format.unwrap_or(DXGI_FORMAT_R8G8B8A8_UNORM),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2D: D3D12_TEX2D_SRV {
-                        MostDetailedMip: level.unwrap_or(0),
-                        MipLevels: u32::MAX,
-                        ..Default::default()
-                    },
-                },
-            };
-            device.CreateShaderResourceView(texture, Some(&view), place(n));
+            let viewed = read.get(n).unwrap_or(&Viewed::NONE);
+            let view = viewed.to_read();
+            device.CreateShaderResourceView(viewed.texture.as_ref(), Some(&view), place(n));
         }
         for n in 0..IMAGES_STORED {
-            let texture = stored.get(n).copied().flatten();
-            let null = texture.is_none().then_some(std::ptr::from_ref(&no_uav));
-            device.CreateUnorderedAccessView(texture, None, null, place(IMAGES_READ + n));
+            let viewed = stored.get(n).unwrap_or(&Viewed::NONE);
+            let (texture, view) = (viewed.texture.as_ref(), viewed.to_store());
+            device.CreateUnorderedAccessView(texture, None, Some(&view), place(IMAGES_READ + n));
         }
     }
     heap
@@ -138,73 +311,174 @@ fn table_of_levels(
 
 #[test]
 fn every_image_access_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_images);
+}
+
+#[test]
+fn every_image_access_leaves_each_wave_of_32_lanes_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_images);
+}
+
+#[test]
+fn every_access_of_another_shape_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_shapes);
+}
+
+#[test]
+fn every_access_of_another_shape_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_shapes);
+}
+
+#[test]
+fn every_read_of_a_cube_leaves_each_wave_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_cubes);
+}
+
+#[test]
+fn every_read_of_a_cube_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_cubes);
+}
+
+#[test]
+fn every_access_of_another_address_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_addresses);
+}
+
+#[test]
+fn every_access_of_another_address_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_addresses);
+}
+
+#[test]
+fn every_access_of_16_bit_results_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_halves);
+}
+
+#[test]
+fn every_access_of_16_bit_results_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_halves);
+}
+
+#[test]
+fn every_depth_compare_leaves_each_wave_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_compares);
+}
+
+#[test]
+fn every_depth_compare_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_compares);
+}
+
+#[test]
+fn every_access_of_whole_numbers_leaves_each_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_integers);
+}
+
+#[test]
+fn every_access_of_whole_numbers_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_integers);
+}
+
+#[test]
+fn every_access_through_a_null_view_leaves_each_wave_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_nulls);
+}
+
+#[test]
+fn every_access_through_a_null_view_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_nulls);
+}
+
+#[test]
+fn every_image_write_of_a_pixel_leaves_its_wave_and_the_image_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave64, check_pixel_writes);
+}
+
+#[test]
+fn every_image_write_of_a_pixel_of_waves_of_32_lanes_leaves_them_as_the_interpreter_does() {
+    every_image_access_leaves_waves_of(Wave::Wave32, check_pixel_writes);
+}
+
+/// Every image access `check` runs leaves each wave of size `wave`, and the
+/// image, as the interpreter does.
+fn every_image_access_leaves_waves_of(wave: Wave, check: impl FnOnce(Wave, &mut Run)) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let roots = [false, true].map(|stores| image_root_signature(&gpu, stores));
     let mut compiled = Compiled::default();
-    check_images(|lowered, before, memory, launch, waves, images| {
+    check(wave, &mut |lowered,
+                      before,
+                      memory,
+                      launch,
+                      waves,
+                      images| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         // A store in the title's format, so the host's conversion is
         // checked; a read in floats, so its bits are (the conversion is
         // the test below's).
         let uses = lowered.images();
         let textures = uses.iter().zip(images).map(|(named, image)| {
-            image.map(|image| match Texture::of(image.t).last_level {
+            // A null view is bound as the host's own.
+            let image = image.filter(|image| null_shape(image.t).is_none())?;
+            Some(match Texture::of(image.t).last_level {
                 0 => bound(&gpu, image, named.stored, named.stored),
                 _ => of_levels(&gpu, image),
             })
         });
-        let textures: Vec<Option<ID3D12Resource>> = textures.collect();
-        let views: Vec<Option<&ID3D12Resource>> = textures.iter().map(Option::as_ref).collect();
-        let (read, stored) = views.split_at(uses.iter().filter(|named| !named.stored).count());
-        let levels = images
-            .iter()
-            .map(|image| image.map(|image| Texture::of(image.t).base_level));
-        let read = read
-            .iter()
-            .zip(levels)
-            .map(|(texture, level)| texture.zip(level));
-        let heap = table_of_levels(&gpu, &read.collect::<Vec<_>>(), stored);
-        if lowered.layout.lanes() < LANES {
-            let root = &roots[0];
-            let states = run(
+        let views = uses.iter().zip(images).zip(textures);
+        let views = views.map(|((named, image), texture)| {
+            let t = image.map(|image| Texture::of(image.t));
+            Viewed {
+                texture,
+                shape: named.shape,
+                level: t.as_ref().map_or(0, |t| t.base_level),
+                layer: t.map_or(0, |t| t.base_layer),
+            }
+        });
+        let views: Vec<Viewed> = views.collect();
+        let (read, stored) = views.split_at(images_read(uses));
+        let heap = table_of_views(&gpu, read, stored);
+        let (root, memory) = (&roots[usize::from(!stored.is_empty())], &[memory]);
+        let states = if lowered.layout.lanes() < wave.lanes() {
+            let heap = Some(&heap);
+            run(&gpu, root, &code, before, memory, launch, waves, heap)
+        } else {
+            let [states, _, _]: [Vec<u32>; 3] = run_writing(
                 &gpu,
-                root,
-                &code,
+                (root, lowered.memory_regions()),
+                blob_bytes(&code),
                 before,
                 memory,
-                None,
+                lowered.shape_image(),
                 launch,
                 waves,
+                1,
                 Some(&heap),
-            );
-            return (states, Vec::new());
-        }
-        let [states, _, _]: [Vec<u32>; 3] = run_writing(
-            &gpu,
-            (
-                &roots[usize::from(!stored.is_empty())],
-                lowered.memory_regions(),
-            ),
-            blob_bytes(&code),
-            before,
-            &[memory],
-            lowered.shape_image(),
-            launch,
-            waves,
-            1,
-            Some(&heap),
-        )
-        .try_into()
-        .unwrap();
-        let left = stored.iter().flatten().map(|texture| {
+            )
+            .try_into()
+            .unwrap();
+            states
+        };
+        let images = images.iter().skip(read.len());
+        let left = stored.iter().zip(images).filter_map(|(viewed, image)| {
+            let Some(texture) = &viewed.texture else {
+                // Nothing was there to store to.
+                return image.map(|image| image.texels.to_vec());
+            };
+            let image = image.expect("a texture of it");
             let left = Readback::of_state(&gpu, texture, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             let texels = left.into_iter();
-            texels
-                .map(|[packed]: [u32; 1]| packed.to_le_bytes().map(unorm8))
-                .collect()
+            let t = Texture::of(image.t);
+            let texels = texels.map(|[packed]: [u32; 1]| match t.integers() {
+                true => [packed, 0, 0, 0],
+                false => packed.to_le_bytes().map(unorm8),
+            });
+            let mut before: Vec<_> = texels.collect();
+            let named = before.split_off(before.len() - image.texels.len());
+            assert_eq!(before, layers_before(&t, 0));
+            Some(named)
         });
         (states, left.collect())
     });
@@ -297,6 +571,9 @@ const STORED_AS: [DXGI_FORMAT; STORED_FORMATS.len()] = [
     DXGI_FORMAT_R32G32_FLOAT,
     DXGI_FORMAT_R16G16B16A16_FLOAT,
     DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R8_UINT,
+    DXGI_FORMAT_R16_UINT,
+    DXGI_FORMAT_R32_UINT,
 ];
 
 #[test]

@@ -6,7 +6,8 @@
 //! thread runs one console wave, lane by lane, so the result is the same on
 //! every host: no host wave size, lane order or driver decides it. A lane
 //! mask is a pair of dwords, the two wave32 halves of design §3, and each
-//! instruction reads every lane before it writes one.
+//! instruction reads every lane before it writes one. [`lower_sized`] does
+//! the same with a program of waves of 32 lanes, whose masks are one dword.
 //!
 //! The shader is exact or it stops: it does what `anaconda-wave` does for
 //! every instruction that crate runs, by that crate's own operand rules,
@@ -18,16 +19,21 @@
 //! the shader uses no host float, so no compiler folding, host denormal
 //! mode or host rounding decides a result, and the interpreter, which
 //! uses the host's floats, is an independent check of it. Where the
-//! interpreter's own result is not established (a result that rounds, a
-//! reciprocal or root: `anaconda_wave::float::Basis`), the shader gives
-//! the same result and says so ([`Lowered::approximations`]); reading its
-//! outcome counts `Hatch::ShaderApproximate`.
+//! interpreter's own result is not established (a result that rounds or is
+//! a stand-in: `anaconda_wave::float::Basis`; one with an output
+//! modifier: `anaconda_wave::float::Output`; a conversion, a pack,
+//! arithmetic or a compare of half floats; arithmetic of doubles; a typed
+//! load of 16 bits a result), the shader gives the same
+//! result and says so ([`Lowered::approximations`]); reading its outcome
+//! counts `Hatch::ShaderApproximate`.
 //!
 //! Each wave's registers are a run of dwords in one buffer ([`Layout`]). A
 //! wave that stopped did not do its work; reading its outcome counts
 //! `Hatch::ShaderStopped`.
 //!
-//! [`lower`] gives the wave form: a whole wave of 64 lanes. A draw runs
+//! [`lower`] gives the wave form: a whole wave of 64 lanes, or of 32 for a
+//! program compiled for such waves ([`lower_sized`]), whose state and lane
+//! loops are then of 32 lanes too. A draw runs
 //! each vertex or pixel in a host invocation of its own, as a wave
 //! launched with that one lane; [`lower_lane`] gives that lowering, the
 //! draw form (docs/shader-draw-form.md). It is the same lowering with a
@@ -70,14 +76,15 @@ extern crate self as anaconda_shader;
 #[path = "../tests/corpus/mod.rs"]
 mod corpus;
 
+pub use anaconda_rdna::Wave;
 pub use anaconda_wave::compute::GroupForm;
 pub use anaconda_wave::export::ColourFormat;
-pub use anaconda_wave::image::{ImageSite, ImageUse};
+pub use anaconda_wave::image::{BufferSite, ImageSite, ImageUse};
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
-    lower_compute, lower_compute_shared, lower_compute_wide, COMPUTE_GROUP_WAVES, COMPUTE_STOPS,
-    LDS_ASSUMED_BYTES, MISS_DWORDS, WRITABLE_MEMORY1_REGISTER, WRITABLE_MEMORY2_REGISTER,
-    WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
+    lower_compute, lower_compute_shared, lower_compute_sized, lower_compute_wide,
+    COMPUTE_GROUP_WAVES, COMPUTE_STOPS, LDS_ASSUMED_BYTES, MISS_DWORDS, WRITABLE_MEMORY1_REGISTER,
+    WRITABLE_MEMORY2_REGISTER, WRITABLE_MEMORY_REGISTER, WRITABLE_MEMORY_REGISTERS,
 };
 pub use draw::{
     declared_parameters, draw_stop_names, fourth_barycentrics, not_given_stop_slots, rectangle,
@@ -85,13 +92,20 @@ pub use draw::{
     GEOMETRY_PROFILE, GEOMETRY_STOPS, PARAMETERS_OUT, PIXEL_PROFILE, PIXEL_STOPS, STAGE_REGISTERS,
     VERTEX_PROFILE, VERTEX_STOPS,
 };
-pub use mesh::{assembly, mesh_stop_names, GROUP_VERTICES, WAVES_REGISTER};
+pub use mesh::{
+    assembly, lower_mesh, lower_mesh_given, mesh_stop_names, GROUP_VERTICES, READ_MEMORY_REGISTERS,
+    WAVES_REGISTER, WRITTEN_REGISTER,
+};
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
-pub use sample::{IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER};
+pub use sample::{
+    images_read, IMAGES_READ, IMAGES_STORED, IMAGE_REGISTER, INTEGER_IMAGES_READ,
+    INTEGER_IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
+};
 pub use state::{
-    compute_pass_launches, draw_launch, give_images, memory_image, mesh_pass_launch, Layout,
-    Region, Slot, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK, MEMORY1_REGISTER,
+    compute_pass_launches, draw_launch, give_images, give_written, learned_list, memory_image,
+    wide_draw_launch, Layout, Region, Slot, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, DRAWS_LEARNED, DRAW_PRIM_MASK, MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -111,11 +125,14 @@ use anaconda_wave::memory::{
     TYPED_FIELDS, TYPE_BITS,
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
-use anaconda_wave::{Error, HALF_LANES, LANES, QUAD_LANES};
+use anaconda_wave::store::LaneWrite;
+use anaconda_wave::{base_name, Error, Refusal, HALF_LANES, LANES, QUAD_LANES, VGPRS};
 use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
+use provenance::Leaf;
 use state::{
-    Status, AT, EXEC, LAUNCH_REGION, LAUNCH_REGION1, LAUNCH_REGION2, SCC, STATUS, STEPS, VCC,
+    Status, AT, EXEC, HALF_TOWARD_ZERO, LAUNCH_LEARNED, LAUNCH_REGION, LAUNCH_REGION1,
+    LAUNCH_REGION2, REGION_DWORDS, SCC, STATUS, STEPS, VCC,
 };
 use std::collections::BTreeMap;
 use std::fmt::Write;
@@ -128,9 +145,12 @@ pub const ENTRY: &str = "main";
 /// as `anaconda_wave::input::INTERPOLATED_AS`.
 pub const FLOAT_ALIASES: &[(&str, &str)] = &[
     ("v_fmac_f32", "v_fma_f32"),
-    ("v_fma_mix_f32", "v_fma_f32"),
+    ("v_fmaak_f32", "v_fma_f32"),
+    ("v_fmamk_f32", "v_fma_f32"),
     ("v_interp_p1_f32", "v_fma_f32"),
     ("v_interp_p2_f32", "v_fma_f32"),
+    ("v_interp_p1ll_f16", "v_fma_f32"),
+    ("v_interp_p2_f16", "v_fma_f32"),
 ];
 /// The most entries the tables that grow with the program, the shape
 /// tables and the instructions' own, of an entry FXC compiles may hold
@@ -156,25 +176,34 @@ pub const STATIC_SHAPE_BYTES: usize = 32 << 10;
 /// error on one such pixel entry. Below this every case keeps a function
 /// of its own with its literals, as before; above it the text of one
 /// function per instruction grows past what compilers and drivers take.
-/// Whole waves have their own bound, [`COMPUTE_SHARE_LEAST_BYTES`].
+/// Whole waves have their own bound, [`COMPUTE_SHARE_LEAST_BYTES`], and a
+/// wide vertex or pixel entry ([`LaneLaunch::wide`]) shares below this one
+/// in spite of it: eight regions written out in each case's own function
+/// came to 636 KB of code for a pixel of 216 dwords, shared to 132 KB
+/// (docs/shader-draw-form.md §12.4 step 93). What the indexed temporaries
+/// cost the GPU there is not measured.
 pub const SHARE_LEAST_BYTES: usize = 1 << 20;
 /// [`SHARE_LEAST_BYTES`] for whole waves, which run in a compute entry: a
-/// compute program's or a mesh pass's. Its registers are in a buffer, so
+/// compute program's; a mesh pass's of eight regions share below it too
+/// ([`lower_mesh`]). Its registers are in a buffer, so
 /// an index read from a table makes no indexed temporary, and a driver's
 /// time for one pipeline rises faster than its size past about 450 KB of
-/// code (docs/shader-draw-form.md §12.4 steps 73 and 77).
+/// code (docs/shader-draw-form.md §12.4 steps 73, 77 and 86).
 pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 /// The most bytes of constant arrays, its shape tables and its
-/// instructions' own, with which a whole-wave entry that has no table
-/// buffers, a mesh pass's, shares functions under [`SHARE_LEAST_BYTES`]:
-/// a driver takes 64 KiB in a compute pipeline (§12.4 step 36), and the
-/// prelude's take less than the 2 KiB left.
+/// instructions' own, with which an entry that has no table buffers, a
+/// mesh pass's or a wide vertex or pixel entry, shares functions under
+/// [`SHARE_LEAST_BYTES`]: a driver takes 64 KiB in a compute pipeline
+/// (§12.4 step 36), and the prelude's take less than the 2 KiB left.
+/// Whether it takes more in a graphics pipeline is not known.
 pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
-/// What a typed store's case counts for towards
-/// [`COMPUTE_SHARE_LEAST_BYTES`]: about 3 KB of text that calls
-/// `typed_store` twice, but 41 KB of compiled code, as much as some 13 KB
-/// of other cases, rounded up to a power of two (§12.4 step 73).
-pub const TYPED_STORE_CASE_BYTES: usize = 1 << 14;
+/// What a typed load of the descriptor's format counts for towards
+/// [`COMPUTE_SHARE_LEAST_BYTES`], and a typed store of the instruction's;
+/// a store of the descriptor's counts twice (`case_bytes`). Each is some
+/// 2 KB of text, but the first two are 20 to 30 KB of compiled code, as
+/// much as 6 to 10 KB of other cases, and the last 60 to 75 KB, as much as
+/// 19 to 24 KB: each rounded up to a power of two (§12.4 steps 73 and 119).
+pub const TYPED_CASE_BYTES: usize = 1 << 14;
 /// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
 /// tables are read from buffers; t0 to t4 are the other entries'.
 pub const SHAPE_ROWS_REGISTER: u8 = 5;
@@ -235,10 +264,8 @@ fn array_entries(text: &str) -> usize {
 /// and no 64-bit integers, so every Direct3D 12 driver runs it.
 pub const PROFILE: &str = "cs_5_0";
 
-/// What [`Lowered::stops_by_name`] calls a word that does not decode.
-pub const UNDECODED: &str = "(undecoded word)";
-/// What it calls a program that runs past its last dword: no `s_endpgm`
-/// on the way, or an instruction the end cuts.
+/// What [`Lowered::stops_by_name`] calls a program that runs past its last
+/// dword: no `s_endpgm` on the way, or an instruction the end cuts.
 pub const PAST_END: &str = "(ran past the program end)";
 /// What it calls a branch outside the program.
 pub const BRANCH_OUTSIDE: &str = "(branch outside the program)";
@@ -254,7 +281,11 @@ const NO_REASON: &str = "(not a reason)";
 /// (docs/shader-draw-form.md §11.5).
 pub(crate) const FLOAT: &str = include_str!("float.hlsl");
 /// The helpers every lowered shader starts with, its memory reads
-/// (`regions.hlsl`) for at most three regions.
+/// (`regions.hlsl`) for at most three regions. Its comment that the block
+/// of a wave given two regions holds no third header is out of date: a mesh
+/// draw's does, and a plain draw's with one wide stage, which the other
+/// stage's entry does not read. It stays, as a changed byte of an entry
+/// misses the compilers' and drivers' caches.
 const PRELUDE: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),
@@ -262,15 +293,97 @@ const PRELUDE: &str = concat!(
     include_str!("prelude_rest.hlsl")
 );
 /// [`PRELUDE`] for a wide compute entry ([`lower_compute_wide`]): its
-/// memory reads loop over every region (`regions_wide.hlsl`). The prelude
-/// is in three files so that [`PRELUDE`] stays the text every other entry
-/// had before the wide count, byte for byte (§12.4 step 46).
+/// memory reads loop over every region (`regions_wide.hlsl`), then search
+/// the table of its program's learned commits (`learned.hlsl`). The prelude
+/// is in files of its parts so that [`PRELUDE`] stays the text every other
+/// entry had before the wide count, byte for byte (§12.4 step 46).
 const PRELUDE_WIDE: &str = concat!(
     include_str!("float.hlsl"),
     include_str!("prelude.hlsl"),
+    "#if __SHADER_TARGET_MAJOR >= 6
+// Dword `at` of the list of learned commits, in the launch block.
+uint learned_word(uint at)
+{
+    return launch[LAUNCH_LEARNED + at];
+}
+#endif
+
+",
+    include_str!("learned.hlsl"),
     include_str!("regions_wide.hlsl"),
     include_str!("prelude_rest.hlsl")
 );
+/// [`PRELUDE`] for a mesh shader's waves ([`lower_mesh`]) and for a wide
+/// vertex or pixel entry ([`LaneLaunch::wide`]), which are given as many
+/// regions as a wide compute entry and write none (`regions_read.hlsl`,
+/// §12.4 steps 86 and 93; its comment names the mesh shader's waves alone
+/// and stays, as [`PRELUDE`]'s does). [`TRY_REGIONS`] in it stands
+/// for the steps that try each region ([`mesh::try_regions`]).
+const PRELUDE_READ: &str = concat!(
+    include_str!("float.hlsl"),
+    include_str!("prelude.hlsl"),
+    include_str!("regions_read.hlsl"),
+    include_str!("prelude_rest.hlsl")
+);
+/// [`PRELUDE_READ`] for a wide vertex entry that stores
+/// ([`LaneLaunch::stores`]): it may write one of the regions it reads
+/// (`regions_stored.hlsl`, §12.4 step 130).
+const PRELUDE_STORED: &str = concat!(
+    include_str!("float.hlsl"),
+    include_str!("prelude.hlsl"),
+    include_str!("regions_stored.hlsl"),
+    include_str!("prelude_rest.hlsl")
+);
+/// The text [`PRELUDE_READ`] and [`PRELUDE_STORED`] end with, before which
+/// that of an entry that learns ([`LaneLaunch::learns`]) has its own
+/// `mem_dword`.
+const PRELUDE_REST: &str = include_str!("prelude_rest.hlsl");
+/// What an entry that learns has for it: the table of learned commits and a
+/// `mem_dword` that reads it where no region gives the dword (§12.4 step
+/// 134).
+const LEARNED_DWORD: &str = concat!(
+    "#if __SHADER_TARGET_MAJOR >= 6
+// Dword `at` of the list of learned commits, which every draw reads: in a
+// buffer of its own, and not in each one's launch block.
+StructuredBuffer<uint> learned_list : register(t0, space2);
+uint learned_word(uint at)
+{
+    return learned_list[at];
+}
+#endif
+
+",
+    include_str!("learned.hlsl"),
+    include_str!("regions_learned.hlsl")
+);
+/// How an entry that learns asks for a dword that may lie past its buffer's
+/// bound, where the load reads 0, or stops whatever is learned: reported, its
+/// address would hide one that a commit can be learned for.
+const MEMORY_DWORD_IN: &str =
+    "// mem_dword's, which notes no miss of an address not `within` its bounds.
+uint2 mem_dword_in(uint2 address, bool within)
+{
+    uint before = missed_set;
+    uint2 dword = mem_dword(address);
+    missed_set = within ? missed_set : before;
+    return dword;
+}
+
+";
+/// The calls in [`PRELUDE_REST`] of a dword that may lie past its bound, and
+/// what an entry that learns has for each.
+const DWORDS_IN_BOUNDS: [(&str, &str); 2] = [
+    (
+        "mem_dword(byte_address(buffer.xy, at))",
+        "mem_dword_in(byte_address(buffer.xy, at), buffer_holds(buffer, at, DWORD_BYTES))",
+    ),
+    ("mem_dword(at.xy)", "mem_dword_in(at.xy, at.z == RANGE_IN)"),
+];
+/// The name the regions' own `mem_dword` takes there.
+const REGION_DWORD: &str = "uint2 region_dword(uint2 address)";
+/// What [`PRELUDE_READ`] and [`PRELUDE_STORED`] hold in place of the steps
+/// that try each region.
+const TRY_REGIONS: &str = "TRY_REGIONS;";
 /// Spaces a nested block is indented by.
 const INDENT: usize = 4;
 
@@ -280,7 +393,7 @@ const INDENT: usize = 4;
 pub struct Cost {
     /// Instructions with a lowering.
     pub instructions: u32,
-    /// Of those, the ones that loop over the wave's 64 lanes.
+    /// Of those, the ones that loop over the wave's lanes.
     pub lane_loops: u32,
     /// Of those, the ones that move a value between lanes.
     pub cross_lane: u32,
@@ -309,8 +422,14 @@ pub struct Lowered {
     images: Vec<ImageUse>,
     /// Whether the waves were given writable memory ([`lower_compute`]).
     writable: bool,
+    /// Whether the wave was lowered to store ([`LaneLaunch::stores`]), and
+    /// the buffer it does store to ([`Lowered::written`]).
+    stores: bool,
+    written: Option<Result<BufferSite, String>>,
     /// The memory regions the waves are given ([`Lowered::memory_regions`]).
     regions: usize,
+    /// Whether they read learned commits after those ([`Lowered::learns`]).
+    learns: bool,
     /// Whether an image gather was lowered with an assumed result.
     depth_assumed: bool,
     /// Whether a scalar load through a descriptor was lowered, which
@@ -343,7 +462,15 @@ pub struct Lowered {
 /// instruction has no lowering, the shader stops the wave with that reason
 /// ([`Lowered::stops`]) if the wave gets there.
 pub fn lower(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(Emitter::new(program, LANES), step_limit)
+    lower_sized(program, Wave::Wave64, step_limit)
+}
+
+/// As [`lower`], for a program compiled for waves of size `wave`, which its
+/// container names
+/// ([`Evidence::marked_wave`](container::Evidence::marked_wave)): as
+/// `anaconda_wave` runs it in a wave of that size (`Wave64::wave`).
+pub fn lower_sized(program: &[u32], wave: Wave, step_limit: u32) -> Lowered {
+    lowered(Emitter::whole(program, wave), step_limit)
 }
 
 /// As [`lower`], for a wave launched with lane 0 alone
@@ -356,8 +483,11 @@ pub fn lower_lane(program: &[u32], step_limit: u32) -> Lowered {
 
 /// How a wave of one lane, or of one quad, is launched beyond its lanes
 /// (docs/shader-draw-form.md §11.2).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneLaunch {
+    /// The size of the wave the lane's program was compiled for, which says
+    /// what its instructions are and do (`Wave64::wave`).
+    pub wave: Wave,
     /// Whether the wave is a pixel's (`Wave64::launched_pixel`): the
     /// other lanes of its lane's quad are helper lanes, which scalar code
     /// sees in EXEC and lane instructions never run. A wave of a whole quad
@@ -369,6 +499,40 @@ pub struct LaneLaunch {
     /// footprint from their screen derivatives
     /// (docs/shader-draw-form.md §11.10).
     pub barycentrics: Option<u8>,
+    /// Whether the wave is given [`COMPUTE_REGIONS`] memory regions to
+    /// read at [`READ_MEMORY_REGISTERS`], as a mesh shader's waves
+    /// ([`lower_mesh`]), and not the first two alone: a lane, or a quad,
+    /// whose launch names the table of a root parameter other than 0 or the
+    /// view heap, or a vertex that stores (docs/shader-draw-form.md §12.4
+    /// steps 93, 104 and 130).
+    pub wide: bool,
+    /// Whether a wide wave reads, where none of those regions gives a dword,
+    /// the commits that draws' stops named, and reports the address of its own
+    /// stop ([`Lowered::learns`]): one whose launch names the view heap.
+    pub learns: bool,
+    /// Whether a wide wave, a vertex's, may write one of those regions
+    /// (`Wave64::stores`), at [`WRITTEN_REGISTER`] too: the one its launch
+    /// block names after all else of the wave's ([`give_written`], §12.4
+    /// step 130).
+    pub stores: bool,
+    /// The VGPRs the program is given (`Wave64::vgpr_count`).
+    pub vgprs: usize,
+}
+
+/// [`lower_lane`]'s launch: a vertex's, in a wave of 64 lanes.
+impl Default for LaneLaunch {
+    fn default() -> LaneLaunch {
+        LaneLaunch {
+            // Not `Wave`'s own default, which is waves of 32 lanes.
+            wave: Wave::Wave64,
+            pixel_quads: false,
+            barycentrics: None,
+            wide: false,
+            learns: false,
+            stores: false,
+            vgprs: VGPRS,
+        }
+    }
 }
 
 /// [`lower_lane`] for a wave launched as `launch` says: a pixel's wave
@@ -398,9 +562,13 @@ pub fn lower_quad(program: &[u32], step_limit: u32, launch: LaneLaunch) -> Lower
 /// `program` lowered for a wave launched with `lanes` lanes as `launch`
 /// says.
 fn lower_launched(program: &[u32], lanes: usize, step_limit: u32, launch: LaneLaunch) -> Lowered {
-    let mut emitter = Emitter::new(program, lanes);
+    let mut emitter = Emitter::new(program, lanes).wide(launch.wide);
+    emitter.wave = launch.wave;
     emitter.pixel_quads = launch.pixel_quads;
     emitter.barycentrics = launch.barycentrics;
+    emitter.stores = launch.stores;
+    emitter.learns = launch.learns;
+    emitter.vgprs = launch.vgprs;
     lowered(emitter, step_limit)
 }
 
@@ -416,9 +584,9 @@ pub fn lower_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowere
 }
 
 /// [`lower_fetching`] for a wave launched with lane 0 alone, as
-/// [`lower_lane`].
-pub fn lower_lane_fetching(program: &[u32], step_limit: u32, fetch: &Fetch) -> Lowered {
-    lowered(Emitter::fetching(program, 1, fetch), step_limit)
+/// [`lower_lane`], given the regions [`LaneLaunch::wide`] says by `wide`.
+pub fn lower_lane_fetching(program: &[u32], step_limit: u32, fetch: &Fetch, wide: bool) -> Lowered {
+    lowered(Emitter::fetching(program, 1, fetch).wide(wide), step_limit)
 }
 
 /// [`lower_lane_fetching`] of a vertex program whose fetch hands back
@@ -430,8 +598,13 @@ pub(crate) fn lower_lane_behind_call(
     step_limit: u32,
     fetch: &Fetch,
     record: &InputRecord,
+    launch: LaneLaunch,
 ) -> Result<Lowered, InputRefusal> {
-    let (emitter, cases) = reached(Emitter::fetching(program, 1, fetch));
+    let mut emitter = Emitter::fetching(program, 1, fetch).wide(launch.wide);
+    emitter.stores = launch.stores;
+    emitter.learns = launch.learns;
+    emitter.vgprs = launch.vgprs;
+    let (emitter, cases) = reached(emitter);
     let scan = input::behind_call(&cases, record).ok_or(InputRefusal::NoCall)?;
     scan.result()?;
     // A call whose link the lowering refuses stops there for every wave.
@@ -452,19 +625,23 @@ fn lowered(emitter: Emitter, step_limit: u32) -> Lowered {
 ///
 /// A program with an image access is lowered twice: the first lowering's
 /// cases say where each access's T# and coordinates come from
-/// (`sample::facts`), which the second lowers it by. A program with none
-/// is lowered once, as it always was.
+/// (`sample::facts`), which the second lowers it by. So is one with a move
+/// through an index in M0, for the places of its VGPRs
+/// (`Emitter::again`). A program with neither is lowered once, as it always
+/// was.
 pub(crate) fn reached(mut emitter: Emitter) -> (Emitter, BTreeMap<usize, emit::Reached>) {
     let cases = emit::reach(&mut emitter);
-    if !emitter.samples {
+    if !emitter.samples && !emitter.indexes {
         return (emitter, cases);
     }
     let mut again = emitter.again();
-    again.images = Some(sample::facts(
-        &cases,
-        emitter.barycentrics,
-        emitter.writable,
-    ));
+    if emitter.samples {
+        again.images = Some(sample::facts(
+            &cases,
+            emitter.barycentrics,
+            emitter.pixel_quads,
+        ));
+    }
     let cases = emit::reach(&mut again);
     (again, cases)
 }
@@ -478,24 +655,34 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
         .expect("an indexed refusal")
 }
 
+/// What a case of this `text` counts for towards the bound its entry
+/// shares functions from: its length, but for the typed accesses that
+/// compile to far more than theirs ([`TYPED_CASE_BYTES`]).
+fn case_bytes(text: &str) -> usize {
+    let typed = ["TYPED_FACTS[", "typed_store("];
+    match typed.iter().filter(|part| text.contains(**part)).count() {
+        0 => text.len(),
+        parts => parts * TYPED_CASE_BYTES,
+    }
+}
+
 /// The shader of `emitter`'s `cases`.
 fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
-    let case_bytes: usize = cases
-        .values()
-        .map(|r| match r.case.text.contains("typed_store(") {
-            true => TYPED_STORE_CASE_BYTES,
-            false => r.case.text.len(),
-        })
-        .sum();
+    let case_bytes: usize = cases.values().map(|r| case_bytes(&r.case.text)).sum();
     let needs_quad = quad::needs_quad(&emitter, cases);
+    let written = emitter.stores.then(|| written_buffer(cases)).flatten();
+    let holds_quads = emitter.holds_quads();
+    let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
+    let learns = wide && emitter.learns;
     let layout = emitter.layout;
     let launched = layout.lanes();
     // A compute program's default and wide entries have the same cases, so
     // they choose the same form, which the shape tables a dispatch binds
     // rest on.
-    let least = match launched {
-        LANES => COMPUTE_SHARE_LEAST_BYTES,
-        _ => SHARE_LEAST_BYTES,
+    let least = if launched == emitter.wave.lanes() {
+        COMPUTE_SHARE_LEAST_BYTES
+    } else {
+        SHARE_LEAST_BYTES
     };
     let shaped = |share| {
         shape::shaped(
@@ -504,10 +691,12 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
             emitter.table_buffers.then_some(STATIC_SHAPE_BYTES),
         )
     };
-    let own_entries = array_entries(&emitter.tables);
+    let own_data = emitter.reads_place.then(|| program_data(emitter.program));
+    let own_data = own_data.unwrap_or_default();
+    let own_entries = array_entries(&emitter.tables) + array_entries(&own_data);
     let share = emitter.share_always || case_bytes >= least;
     let shaped = match shaped(share) {
-        // shortcut: a mesh pass's entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
+        // shortcut: a mesh pass's or a wide vertex or pixel entry whose shared tables are past the bound keeps a function per instruction; bind it table buffers as a compute entry's when a run is held up by one.
         shared
             if share
                 && !emitter.table_buffers
@@ -528,7 +717,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     let entries = shaped.entries + own_entries;
     let mut text = format!("{SHAPE_ENTRIES_LINE}{entries}u;\n");
     for (name, value) in [
-        ("LANES", LANES),
+        ("LANES", emitter.wave.lanes()),
         ("HELD", launched),
         ("LAUNCHED_LOW", launched_mask as u32 as usize),
         ("LAUNCHED_HIGH", (launched_mask >> u32::BITS) as usize),
@@ -546,6 +735,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         ("VCC", VCC),
         ("EXEC", EXEC),
         ("SCC", SCC),
+        ("HALF_TOWARD_ZERO", HALF_TOWARD_ZERO),
         ("STATUS", STATUS),
         ("AT", AT),
         ("STEPS", STEPS),
@@ -599,15 +789,53 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &float_constants();
-    text += &emit::typed_constants();
-    let wide = emitter.writable && emitter.regions > COMPUTE_REGIONS_FIRST;
-    let mut program = String::from(if wide { PRELUDE_WIDE } else { PRELUDE });
-    let images = emitter.images.map(|facts| facts.uses).unwrap_or_default();
-    if !images.is_empty() {
+    text += &emit::typed_constants(emitter.tables.contains(emit::PACKED));
+    if learns {
+        let most = match emitter.writable {
+            true => COMPUTE_LEARNED,
+            false => DRAWS_LEARNED,
+        };
+        let places = [
+            ("LEARNED_MOST", most),
+            ("REGION_DWORDS", REGION_DWORDS),
+            ("LAUNCH_LEARNED", LAUNCH_LEARNED),
+        ];
+        // A draw's launch block holds no list of them.
+        let places = &places[..if emitter.writable { 3 } else { 2 }];
+        for (name, value) in places {
+            let _ = writeln!(text, "static const uint {name} = {value}u;");
+        }
+    }
+    let tried = || mesh::try_regions(emitter.regions, emitter.stores);
+    let mut program = match (wide, emitter.writable) {
+        (true, true) => PRELUDE_WIDE.to_string(),
+        (true, false) if emitter.stores => PRELUDE_STORED.replace(TRY_REGIONS, &tried()),
+        (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &tried()),
+        (false, _) => PRELUDE.to_string(),
+    };
+    if learns {
+        let rest = program.split_off(program.len() - PRELUDE_REST.len());
+        if !emitter.writable {
+            program = program.replacen(MEMORY_DWORD, REGION_DWORD, 1) + LEARNED_DWORD;
+        }
+        program += MEMORY_DWORD_IN;
+        program += &DWORDS_IN_BOUNDS
+            .iter()
+            .fold(rest, |rest, (any, within)| rest.replacen(any, within, 1));
+    }
+    if !own_data.is_empty() {
+        program = own_data + &program.replacen(MEMORY_DWORD, GIVEN_DWORD, 1);
+    }
+    let images = emitter.images.unwrap_or_default();
+    let quad_stores = holds_quads && images.uses.iter().any(|image| image.stored);
+    if !images.uses.is_empty() {
         program += &sample::image_text(&images);
     }
+    if quad_stores {
+        program += QUAD_STORES;
+    }
     program += &emitter.tables;
-    let (float_state, float_unit) = float_unit(&emitter.float_ops);
+    let (float_state, float_unit) = float_unit(&emitter.float_ops, emitter.float_words);
     program += &float_state;
     program += &shaped.tables;
     program += &shaped.functions;
@@ -620,7 +848,15 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     } else {
         RUN_FROM_START
     };
-    program += RUN_START;
+    if quad_stores {
+        program += "covered = ld(EXEC);\n";
+    }
+    if learns {
+        // A miss is of the step that stops the wave, never of one before it.
+        program += &RUN_START.replacen("{\n", "{\nmissed_set = 0u;\n", 1);
+    } else {
+        program += RUN_START;
+    }
     program += &shaped.dispatch;
     program += "}\n";
     if !emitter.float_ops.is_empty() {
@@ -628,7 +864,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
     program += RUN_END;
 
-    let regions = if emitter.writable {
+    let regions = if emitter.writable || wide {
         emitter.regions
     } else {
         READ_REGIONS
@@ -641,9 +877,12 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         reasons: emitter.reasons,
         approximate: emitter.approximate,
         fetches: emitter.fetches,
-        images,
+        images: images.uses,
         writable: emitter.writable,
+        stores: emitter.stores,
+        written,
         regions,
+        learns,
         depth_assumed: emitter.gathers,
         past_bound_zero: emitter.past_bound_zero,
         lds: emitter.lds,
@@ -656,19 +895,84 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     }
 }
 
-/// The memory regions' declarations and readers, before the program:
-/// read-only ([`READ_MEMORY`]) or, for waves given writable memory,
-/// [`compute::written_memory`] of `regions`.
-fn memory_state(writable: bool, regions: usize) -> String {
-    if writable {
-        compute::written_memory(regions)
-    } else {
-        READ_MEMORY.to_string()
+/// How the prelude defines its one read of the wave's memory, and the name
+/// that read takes in an entry whose `mem_dword` is [`program_data`]'s.
+const MEMORY_DWORD: &str = "uint2 mem_dword(uint2 address)";
+const GIVEN_DWORD: &str = "uint2 given_dword(uint2 address)";
+
+/// The `mem_dword` of an entry whose `program` reads its own address: the
+/// program's data (`anaconda_wave::jump::data`) at the addresses it makes of
+/// that, the wave's memory at every other. Empty for a program with no data,
+/// whose prelude stays as it is.
+fn program_data(program: &[u32]) -> String {
+    let data = anaconda_wave::jump::data(program);
+    if data.is_empty() {
+        return String::new();
+    }
+    let first = anaconda_wave::jump::place(data.start);
+    let dwords: Vec<String> = program[data].iter().map(|d| format!("{d:#x}u")).collect();
+    let count = dwords.len();
+    format!(
+        "
+// The dwords after the program's end, at the address s_getpc_b64 places them.
+static const uint program_data[{count}] = {{ {} }};
+
+{GIVEN_DWORD};
+
+{MEMORY_DWORD}
+{{
+    // Past the data for an address before it, which wraps.
+    uint index = (address.x - {:#x}u) >> 2u;
+    bool own = address.y == {:#x}u && (address.x & 3u) == 0u && index < {count}u;
+    uint2 dword = uint2(program_data[own ? index : 0u], 1u);
+    if (!own)
+    {{
+        dword = given_dword(address);
+    }}
+    return dword;
+}}
+",
+        dwords.join(", "),
+        first as u32,
+        first >> u32::BITS
+    )
+}
+
+/// The one buffer the stores of whole dwords of `cases`, a storing
+/// vertex's, write to, by where its V# is from: `None` when no lane reaches
+/// one, or why the host cannot say which region of memory they all write.
+fn written_buffer(cases: &BTreeMap<usize, emit::Reached>) -> Option<Result<BufferSite, String>> {
+    let ran = cases.iter().filter(|(_, reached)| !reached.case.always);
+    let mut stores = ran
+        .filter_map(|(&at, reached)| {
+            let inst = reached.case.inst.as_ref()?;
+            let write = LaneWrite::of(inst, base_name(inst.info.name)).ok()?;
+            Some((at, write.place.descriptor))
+        })
+        .peekable();
+    stores.peek()?;
+    let sources = provenance::ImageSources::of(cases);
+    let buffers = stores.map(|(at, descriptor)| {
+        let buffer = sources.buffer(at, descriptor);
+        buffer.map_err(|leaf| format!("its V# rests on {}", leaf.of_a_base()))
+    });
+    Some(buffers.reduce(one_buffer).expect("a store"))
+}
+
+/// The one buffer that `first` and `next` both are.
+fn one_buffer(
+    first: Result<BufferSite, String>,
+    next: Result<BufferSite, String>,
+) -> Result<BufferSite, String> {
+    let (first, next) = (first?, next?);
+    match first == next {
+        true => Ok(first),
+        false => Err("stores through V#s from two places".to_string()),
     }
 }
 
-/// The regions every entry but a compute program's is given
-/// ([`READ_MEMORY`]).
+/// The regions every entry is given ([`READ_MEMORY`]) but a compute
+/// program's, a mesh shader's waves and a wide lane's or quad's.
 const READ_REGIONS: usize = 2;
 
 pub(crate) const READ_MEMORY: &str = "
@@ -696,10 +1000,24 @@ return 0u;
 }
 ";
 
+/// Where the launch block holds the header of region `n`
+/// (`state::launch_region`), as an entry's text says it.
+pub(crate) fn region_header(n: usize) -> String {
+    match n {
+        0 => "LAUNCH_REGION".to_string(),
+        1 => "LAUNCH_REGION1".to_string(),
+        2 => "LAUNCH_REGION2".to_string(),
+        n => format!(
+            "LAUNCH_REGION2 + {}u",
+            state::launch_region(n) - LAUNCH_REGION2
+        ),
+    }
+}
+
 /// The functions by which a wide compute entry's `mem_dword` and
 /// `mem_place` (regions_wide.hlsl) take region `n` of the first
 /// `regions`: where its header is in the launch
-/// block (`state::launch_region`), the place a write to it is given
+/// block ([`region_header`]), the place a write to it is given
 /// (`emit::region_place`), and its dword at an index (its buffer's
 /// `_load`). Each is one expression of `n`, which the callers' unrolled
 /// loops give as a literal. A root view has no bounds and a select may run
@@ -712,15 +1030,6 @@ pub(crate) fn region_functions(regions: usize) -> String {
             let _ = write!(text, "n == {n}u ? {} : ", of(n));
         }
         text + &of(0)
-    };
-    let header = |n| match n {
-        0 => "LAUNCH_REGION".to_string(),
-        1 => "LAUNCH_REGION1".to_string(),
-        2 => "LAUNCH_REGION2".to_string(),
-        n => format!(
-            "LAUNCH_REGION2 + {}u",
-            state::launch_region(n) - LAUNCH_REGION2
-        ),
     };
     format!(
         "
@@ -743,7 +1052,7 @@ uint region_load(uint n, uint index)
 return {};
 }}
 ",
-        chain(&header),
+        chain(&region_header),
         chain(&region_place),
         chain(&|n| format!("{}_load(n == {n}u ? index : 0u)", region_buffer(n)))
     )
@@ -886,48 +1195,74 @@ steps--;
 }
 ";
 
+/// The values the float unit takes for each it gives.
+pub(crate) const FLOAT_SOURCES: usize = 3;
+
 /// The float unit of a program whose float opcodes are `ops`: each is
 /// called once, here, for every case that runs it. A case's first run
 /// gathers each active lane's operands and names its opcode; the unit
 /// gives each of those lanes its value and refusal; the case's second run
-/// reads them (`float_given`) and commits. Its state, which the cases
-/// use, then the unit; both empty for no opcodes.
-fn float_unit(ops: &[&str]) -> (String, String) {
+/// reads them (`float_given`) and commits. A lane asks for up to `words`
+/// values, a packed opcode's case for two: their operands lie after the
+/// first ones', and `float_words` says how many it asks for. Its state,
+/// which the cases use, then the unit; both empty for no opcodes.
+fn float_unit(ops: &[&str], words: usize) -> (String, String) {
     if ops.is_empty() {
         return (String::new(), String::new());
     }
-    let state = "
+    let (held, one) = match words {
+        1 => ("HELD".to_string(), true),
+        _ => (format!("{words} * HELD"), false),
+    };
+    let or = |one_word: &'static str, more: &'static str| if one { one_word } else { more };
+    let state = format!(
+        "
 static uint float_wanted = 0u;
 static bool float_given = false;
 static uint2 float_lanes = uint2(0u, 0u);
-static uint float_in[3 * HELD];
-static uint float_out[HELD];
-static uint float_why[HELD];
-"
-    .to_string();
-    let mut text = String::from(
+static uint float_in[{} * HELD];
+static uint float_out[{held}];
+static uint float_why[{held}];
+{}",
+        FLOAT_SOURCES * words,
+        or("", "static uint float_words = 1u;\n"),
+    );
+    let mut text = format!(
         "
 void float_unit()
-{
+{{
 uint op = float_wanted;
 float_wanted = 0u;
-[loop] for (uint lane = 0u; lane < HELD; lane++)
-{
+{}[loop] for (uint lane = 0u; lane < HELD; lane++)
+{{
 if (lane_bit(float_lanes, lane))
-{
-uint a = float_in[lane];
-uint b = float_in[HELD + lane];
-uint c = float_in[2u * HELD + lane];
+{{
+{}uint a = float_in[{}lane];
+uint b = float_in[{}HELD + lane];
+uint c = float_in[{}2u * HELD + lane];
 uint why = 0u;
 uint value = 0u;
 [forcecase] switch (op)
-{
+{{
 ",
+        or(
+            "",
+            "[loop] for (uint word = 0u; word < float_words; word++)\n{\n"
+        ),
+        or("", "uint first = 3u * HELD * word;\n"),
+        or("", "first + "),
+        or("", "first + "),
+        or("", "first + "),
     );
     for (number, op) in (1..).zip(ops) {
         let _ = writeln!(text, "case {number}u:\nvalue = {op}(a, b, c, why);\nbreak;");
     }
-    text += "default:\nbreak;\n}\nfloat_out[lane] = value;\nfloat_why[lane] = why;\n}\n}\nfloat_lanes = uint2(0u, 0u);\nfloat_given = true;\n}\n";
+    let place = or("lane", "HELD * word + lane");
+    text += &format!(
+        "default:\nbreak;\n}}\nfloat_out[{place}] = value;\nfloat_why[{place}] = why;\n}}\n}}\n"
+    );
+    text += or("", "}\nfloat_words = 1u;\n");
+    text += "float_lanes = uint2(0u, 0u);\nfloat_given = true;\n}\n";
     (state, text)
 }
 
@@ -947,6 +1282,16 @@ const RUN_FROM_STATE: &str = "uint pc = ld(AT);
 uint steps = ld(STEPS);
 ";
 
+/// What a pixel's wave of its quad that writes an image holds beside its
+/// state: the host runs it once for each pixel it covers, and each writes
+/// its own.
+const QUAD_STORES: &str = "
+// The lanes active at the launch: the pixels the host covers.
+static uint covered = 0u;
+// The lanes whose image writes this run makes: a pixel's entry has one.
+static uint own_lanes = 15u;
+";
+
 /// The run after the last case and the float step: how it ended, for
 /// [`Lowered::outcome`].
 const RUN_END: &str = "pc = next.x;
@@ -961,7 +1306,7 @@ st(STEPS, steps);
 
 /// `stops` counted by [`stop_name`], as [`Lowered::stops_by_name`] gives
 /// them.
-pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<&str, usize> {
+pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<String, usize> {
     let mut counts = BTreeMap::new();
     for stop in stops {
         *counts.entry(stop_name(stop)).or_default() += 1;
@@ -970,23 +1315,44 @@ pub(crate) fn stops_by_name(stops: &[Stop]) -> BTreeMap<&str, usize> {
 }
 
 /// What stops the wave at `stop`: the mnemonic of an instruction that is
-/// refused or not lowered, or the kind of fault in the program.
-pub(crate) fn stop_name(stop: &Stop) -> &str {
-    match stop {
-        Stop::Program(Error::Refused { instruction, .. })
-        | Stop::NotLowered { instruction, .. } => {
-            instruction.split_whitespace().next().unwrap_or_default()
+/// refused or not lowered, with the modifier or operand if that is what is
+/// refused of it, or what an image access's T# rests on if it is not
+/// followed, or the kind of fault in the program, with what a word that does
+/// not decode holds.
+pub(crate) fn stop_name(stop: &Stop) -> String {
+    let mnemonic = |instruction: &str| {
+        let name = instruction.split_whitespace().next();
+        name.unwrap_or_default().to_string()
+    };
+    let of_the_program = |refusal: &Refusal| {
+        matches!(refusal, Refusal::Modifier(_) | Refusal::Operand)
+            || Leaf::ALL.iter().any(|leaf| leaf.refusal() == *refusal)
+    };
+    let fault = match stop {
+        Stop::Program(Error::Refused {
+            instruction,
+            refusal,
+            ..
+        }) if of_the_program(refusal) => {
+            return format!("{} ({refusal})", mnemonic(instruction));
         }
+        Stop::Program(Error::Refused { instruction, .. })
+        | Stop::NotLowered { instruction, .. } => return mnemonic(instruction),
         Stop::Program(Error::Decode(e)) => match e.kind {
             ErrorKind::OutOfRange | ErrorKind::Truncated { .. } => PAST_END,
-            _ => UNDECODED,
+            // The bits every encoding but the scalar ones is told by.
+            ErrorKind::UnknownEncoding => {
+                return format!("(undecoded word: high bits {:#x})", e.word >> 26)
+            }
+            kind => return format!("(undecoded word: {kind})"),
         },
         Stop::Program(Error::BranchOutside { .. }) => BRANCH_OUTSIDE,
         // The shader gives these for a run, never for a program.
         Stop::Program(Error::StepLimit { .. }) | Stop::NotRun | Stop::BadStatus(_) => NO_REASON,
         // A lowering is of one code run, with no callee.
         Stop::Program(Error::Code(_) | Error::InRun { .. }) => NO_REASON,
-    }
+    };
+    fault.to_string()
 }
 
 /// `text` with each line indented by the braces around it.
@@ -1030,7 +1396,11 @@ impl Lowered {
     /// `RWByteAddressBuffer memory` and `memory1` at UAV registers
     /// [`WRITABLE_MEMORY_REGISTER`] and [`WRITABLE_MEMORY1_REGISTER`]
     /// instead, and the others of its [`COMPUTE_REGIONS`] as `memory2`
-    /// and on at [`WRITABLE_MEMORY_REGISTERS`], and writes them.
+    /// and on at [`WRITABLE_MEMORY_REGISTERS`], and writes them. One
+    /// lowered for a mesh shader's waves ([`lower_mesh`]) or for a wide
+    /// lane or quad ([`LaneLaunch::wide`]) reads eight, at
+    /// [`READ_MEMORY_REGISTERS`], by the launch block of
+    /// [`Layout::wide_launch`].
     ///
     /// For a program whose waves share a group ([`Lowered::shares_group`],
     /// §12.4 step 35) this entry runs each wave alone and once: it neither
@@ -1048,8 +1418,32 @@ impl Lowered {
     /// [`SHAPE_ARGS_REGISTER`], filled from
     /// [`shape_image`](Lowered::shape_image).
     pub fn hlsl(&self) -> String {
-        let memory = memory_state(self.writable, self.regions);
+        let memory = self.memory_state();
         indented(&(self.head.clone() + COMPUTE_STATE + &memory + &self.program + COMPUTE_MAIN))
+    }
+
+    /// The memory regions' declarations and readers, before the program: for
+    /// waves given writable memory [`compute::written_memory`] of them, else
+    /// read-only, [`READ_MEMORY`] or for a mesh shader's waves and a wide
+    /// lane or quad [`mesh::read_memory`], and the one a vertex may write
+    /// ([`mesh::stored_memory`]).
+    fn memory_state(&self) -> String {
+        match (self.writable, self.regions) {
+            (true, regions) => compute::written_memory(regions),
+            (false, READ_REGIONS) => READ_MEMORY.to_string(),
+            (false, regions) => {
+                let stored = self.stores.then(|| mesh::stored_memory(regions));
+                mesh::read_memory(regions) + &stored.unwrap_or_default()
+            }
+        }
+    }
+
+    /// The buffer a program lowered to store ([`LaneLaunch::stores`]) writes,
+    /// by where its V# is from, or why the host cannot follow its stores' V#s
+    /// to one place; `None` for one with no store of whole dwords, the one
+    /// write it runs.
+    pub fn written(&self) -> Option<&Result<BufferSite, String>> {
+        self.written.as_ref()
     }
 
     /// Every reason the shader can stop a wave for, other than the step
@@ -1062,11 +1456,16 @@ impl Lowered {
     /// The images the program's accesses name, each once: first those it
     /// reads, the `Texture2D<float4>` at [`IMAGE_REGISTER`] and each after
     /// it, then those it stores to, the `RWTexture2D<float4>` at
-    /// [`WRITABLE_IMAGE_REGISTER`] and each after it. The launch block must
-    /// then say, in this order, which T# each is given for
-    /// ([`give_images`]), or every lane that reaches an access of one not
-    /// given stops (`anaconda_wave::image::NOT_GIVEN`). Only a program
-    /// lowered with writable memory ([`lower_compute`]) stores.
+    /// [`WRITABLE_IMAGE_REGISTER`] and each after it. One of another
+    /// [`ImageUse::shape`] is the type of that shape, and [`ImageUse::texels`]
+    /// says what its texels may be: one of either kind is declared again, of
+    /// whole numbers, as many registers after [`INTEGER_IMAGE_REGISTER`] or
+    /// [`WRITABLE_INTEGER_IMAGE_REGISTER`], where the host gives the same
+    /// view. The launch block must then say, in this order, which T# each is
+    /// given for ([`give_images`]), or every lane that reaches an access of
+    /// one not given stops (`anaconda_wave::image::NOT_GIVEN`). Only a program
+    /// lowered with writable memory ([`lower_compute`]), or for a pixel
+    /// ([`LaneLaunch::pixel_quads`]), stores.
     pub fn images(&self) -> &[ImageUse] {
         &self.images
     }
@@ -1103,12 +1502,25 @@ impl Lowered {
     }
 
     /// The memory regions the waves are given, each bound as its own
-    /// buffer and given a header in the launch block: 2 for every entry
-    /// but a compute program's, [`COMPUTE_REGIONS_FIRST`] for
-    /// [`lower_compute`]'s and [`COMPUTE_REGIONS`] for
-    /// [`lower_compute_wide`]'s.
+    /// buffer and given a header in the launch block:
+    /// [`COMPUTE_REGIONS_FIRST`] for [`lower_compute`]'s,
+    /// [`COMPUTE_REGIONS`] for [`lower_compute_wide`]'s, [`lower_mesh`]'s
+    /// and a wide lane's or quad's ([`LaneLaunch::wide`]), and 2 for every
+    /// other entry.
     pub fn memory_regions(&self) -> usize {
         self.regions
+    }
+
+    /// Whether the waves read the commits that earlier stops named where no
+    /// region gives a dword, and their entry reports an address a stopped
+    /// wave was not given, in the [`MISS_DWORDS`] after the slots of its
+    /// `stops` buffer: a wide compute entry's, through a table of
+    /// [`COMPUTE_LEARNED`] views in register space 1 (docs/shader-draw-form.md
+    /// §12.4 step 123), and a draw's that was lowered to
+    /// ([`LaneLaunch::learns`], step 134), through one of [`DRAWS_LEARNED`]
+    /// whose list is at `t0` of space 2.
+    pub fn learns(&self) -> bool {
+        self.learns
     }
 
     /// Whether this is a pixel's wave of one lane that can stop only for
@@ -1117,7 +1529,7 @@ impl Lowered {
     ///
     /// - a `ds_swizzle_b32` or DPP move inside each quad
     ///   (`anaconda_wave::launch::stays_in_quad`),
-    /// - an `image_sample` whose coordinates are not straight from an
+    /// - an `image_sample` or `_b` whose coordinates are not straight from an
     ///   interpolation, so that its footprint is not known, or
     /// - an instruction that a helper lane stops
     ///   (`anaconda_wave::launch::refusal_with_helpers`) while one may be
@@ -1151,10 +1563,17 @@ impl Lowered {
 
     /// The mnemonic of each instruction lowered whose result is not
     /// established: one that rounds, on the assumption that the console
-    /// rounds to nearest even, or a reciprocal, root, power of two, base-two
-    /// logarithm, sine or cosine, which runs as a stand-in for the
-    /// console's (`anaconda_wave::float::Basis`). Empty
-    /// for a program that is exact.
+    /// rounds to nearest even, a reciprocal, root, power of two, base-two
+    /// logarithm, sine or cosine, which runs as a stand-in for the console's,
+    /// a float made a byte of a dword, whose rounding and range are assumed
+    /// (`anaconda_wave::float::Basis`), one with an output modifier
+    /// (`anaconda_wave::float::Output`), arithmetic of doubles, a conversion,
+    /// a pack, arithmetic or a compare of half floats
+    /// (`anaconda_wave::vector::rests_on_half_mode`), a typed load of 16
+    /// bits a result (`anaconda_wave::memory::Typed::narrowed`), an image
+    /// access, a read of the program's own address, which is made up
+    /// (`anaconda_wave::jump::place`), or a write whose result can hang on the
+    /// lanes' order ([`lower_compute`]). Empty for a program that is exact.
     pub fn approximations(&self) -> &[&'static str] {
         &self.approximate
     }
@@ -1169,11 +1588,14 @@ impl Lowered {
     }
 
     /// [`stops`](Lowered::stops) counted by what stops the wave: the
-    /// mnemonic of an instruction that is refused or not lowered, or the
-    /// kind of fault in the program. This is the list of what the
-    /// translator still owes the program, and of the instructions it
-    /// lowers that stop for some values a wave can hold.
-    pub fn stops_by_name(&self) -> BTreeMap<&str, usize> {
+    /// mnemonic of an instruction that is refused or not lowered, with the
+    /// modifier or operand if that is what is refused of it, or what an
+    /// image access's T# rests on if it is not followed, or the kind of
+    /// fault in the program, with what a word that does not decode holds.
+    /// This is the list of what the translator still owes the program, and
+    /// of the instructions it lowers that stop for some values a wave can
+    /// hold.
+    pub fn stops_by_name(&self) -> BTreeMap<String, usize> {
         stops_by_name(&self.reasons)
     }
 
@@ -1294,9 +1716,60 @@ pub(crate) mod tests {
         }
     }
 
+    /// What this proves: an entry of a program that reads its own address
+    /// looks for each dword in the program's data first and then in the
+    /// memory it is given, whose read has another name there; the data
+    /// counts as the program's other tables do; and a program with no data
+    /// keeps the prelude as it is. Each counts as approximate.
+    #[test]
+    fn a_program_that_reads_its_own_address_has_its_data_in_its_entry() {
+        // `s_getpc_b64 s[0:1]`, then the end and two dwords.
+        const OWN: [u32; 4] = [0xbe80_1f00, ENDPGM, 0x1111_1111, 0x2222_2222];
+        let defined = |program: &str, name: &str| {
+            let of = format!("uint2 {name}(uint2 address)\n{{");
+            // The prelude's files have the line ends git checked them out with.
+            program.replace('\r', "").matches(&of).count()
+        };
+        for lowered in [
+            lower(&OWN, STEP_LIMIT),
+            lower_lane(&OWN, STEP_LIMIT),
+            lower_compute_wide(&OWN, STEP_LIMIT),
+            lower_mesh(&OWN, STEP_LIMIT),
+            // What one that learns reads past its data is a region's dword or a
+            // learned commit's.
+            lower_mesh_given(&OWN, VGPRS, true, STEP_LIMIT),
+        ] {
+            let program = &lowered.program;
+            let of_a_region = usize::from(lowered.learns() && !lowered.writable);
+            assert_eq!(defined(program, "region_dword"), of_a_region);
+            assert_eq!(lowered.approximations(), ["s_getpc_b64"]);
+            assert!(program.contains("program_data[2] = { 0x11111111u, 0x22222222u };"));
+            // Dword 2 of the program is at 0x18 + 8.
+            assert!(program.contains("(address.x - 0x20u) >> 2u"), "{program}");
+            assert!(program.contains("address.y == 0xc0deu"));
+            assert_eq!(defined(program, "mem_dword"), 1);
+            assert_eq!(defined(program, "given_dword"), 1);
+            // And the address read is its dword 1's.
+            assert!(program.contains("uint2(0x1cu, 0xc0deu)"));
+        }
+        let entries = |lowered: &Lowered| shape_table_entries(&lowered.hlsl());
+        let bare = lower(&OWN[..2], STEP_LIMIT);
+        assert_eq!(
+            entries(&lower(&OWN, STEP_LIMIT)),
+            entries(&bare) + 2,
+            "the data's entries"
+        );
+        assert!(bare.program.starts_with(PRELUDE));
+        assert_eq!(bare.approximations(), ["s_getpc_b64"]);
+    }
+
     #[test]
     fn the_software_floats_use_no_state_and_call_only_their_own_functions() {
-        assert!(PRELUDE.starts_with(FLOAT));
+        // And every form holds them, and the helpers after the memory reads.
+        for prelude in [PRELUDE, PRELUDE_WIDE, PRELUDE_READ, PRELUDE_STORED] {
+            assert!(prelude.starts_with(FLOAT));
+            assert!(prelude.ends_with(include_str!("prelude_rest.hlsl")));
+        }
         for state in ["ld(", "st(", "HELD", "register(", "LANES"] {
             assert!(!FLOAT.contains(state), "{state}");
         }
@@ -1472,6 +1945,75 @@ pub(crate) mod tests {
         assert_eq!(tally.get(Hatch::ShaderStopped), 1);
     }
 
+    /// What this proves (§12.4 step 132): a row permute whose op_sel has the
+    /// reserved bit 3 is the same text as without, and counts as approximate.
+    #[test]
+    fn a_row_permute_with_the_reserved_op_sel_bit_is_counted_approximate() {
+        /// `v_permlanex16_b32 v1, v0, s0, s1 op_sel:[1,0]`.
+        const WITH_FI: u32 = 0xd778_0801;
+        let permuted = |bits: u32| lower(&[WITH_FI | bits, 0x0004_0100, ENDPGM], STEP_LIMIT);
+        let (known, reserved) = (permuted(0), permuted(1 << 14));
+        assert!(known.approximations().is_empty());
+        assert_eq!(reserved.approximations(), ["v_permlanex16_b32"]);
+        assert_eq!(reserved.hlsl(), known.hlsl());
+    }
+
+    #[test]
+    fn half_float_opcodes_share_one_call_and_each_is_counted_approximate_once() {
+        /// `v_add_f16_e32 v1, v0, v2`, `v_min_f16_e32 v1, v0, v2` and
+        /// `v_cmp_lt_f16_e32 vcc, v0, v2`.
+        const ADD: u32 = 0x6402_0500;
+        const MIN: u32 = 0x7402_0500;
+        const CMP_LT: u32 = 0x7d92_0500;
+        /// `v_pk_add_f16 v1, v0, v2`.
+        const PACKED_ADD: [u32; 2] = [0xcc0f_4001, 0x1802_0500];
+        let called = |hlsl: &str| hlsl.matches("value = v_add_f16(a, b, c, why);").count();
+        // One value a lane: the unit has no second one.
+        let one = lower(&[ADD, MIN, CMP_LT, ENDPGM], STEP_LIMIT);
+        assert_eq!(called(&one.hlsl()), 1);
+        assert!(!one.hlsl().contains("float_words"));
+        // The minimum and the compare are exact, but for half denormals.
+        assert_eq!(
+            one.approximations(),
+            ["v_add_f16_e32", "v_min_f16_e32", "v_cmp_lt_f16_e32"]
+        );
+        let two = lower(&[ADD, PACKED_ADD[0], PACKED_ADD[1], ENDPGM], STEP_LIMIT);
+        assert_eq!(called(&two.hlsl()), 1);
+        assert!(two.hlsl().contains("word < float_words;"));
+        assert_eq!(two.hlsl().matches("float_words = 2u;").count(), 1);
+        // The start, and after each run of the unit.
+        assert_eq!(two.hlsl().matches("float_words = 1u;").count(), 2);
+        assert_eq!(two.approximations(), ["v_add_f16_e32", "v_pk_add_f16"]);
+    }
+
+    #[test]
+    fn the_arithmetic_of_doubles_is_on_bits_once_a_program_and_counted_approximate() {
+        /// `v_add_f64 v[4:5], v[0:1], v[2:3]`, and `v_add_f64 v[4:5], v[0:1],
+        /// -|v[0:1]|`.
+        const ADD: [u32; 2] = [0xd564_0004, 0x0002_0500];
+        const ADD_MODIFIED: [u32; 2] = [0xd564_0204, 0x4002_0100];
+        /// `v_cvt_f32_f64_e32 v4, v[0:1]`.
+        const TO_SINGLE: u32 = 0x7e08_1f00;
+        let [a, b] = [ADD, ADD_MODIFIED];
+        let lowered = lower(&[a[0], a[1], b[0], b[1], TO_SINGLE, ENDPGM], STEP_LIMIT);
+        let hlsl = lowered.hlsl();
+        assert_eq!(hlsl.matches("uint2 v_add_f64(uint2 a, ").count(), 1);
+        assert!(hlsl.contains(", true, true), ld(HALF_TOWARD_ZERO) != 0u, why);"));
+        assert_eq!(
+            lowered.approximations(),
+            ["v_add_f64", "v_add_f64", "v_cvt_f32_f64_e32"]
+        );
+        // No host double anywhere in the shader's code.
+        for line in hlsl.lines() {
+            let code = line.split("//").next().unwrap_or_default();
+            for host in ["double ", "double2", "double(", "asdouble"] {
+                assert!(!code.contains(host), "{line}");
+            }
+        }
+        let none = lower(&[ENDPGM], STEP_LIMIT).hlsl();
+        assert!(!none.contains("double_"));
+    }
+
     #[test]
     fn a_float_instruction_is_lowered_to_its_function_modifiers_and_refusals() {
         /// `v_fma_f32 v1, v0, v2, -|v3| ` and `v_add_f32_e64 v1, v0, v2
@@ -1593,13 +2135,19 @@ pub(crate) mod tests {
         const TLOAD_UNORM: [u32; 2] = [0xe9c3_1000, 0x8000_0401];
         /// `BUF_FMT_8_8_8_8_UNORM`.
         const UNORM_8_8_8_8: u32 = 56;
-        let constants = emit::typed_constants();
+        /// `BUF_FMT_10_11_11_FLOAT`.
+        const FLOAT_10_11_11: u32 = 36;
+        let constants = emit::typed_constants(true);
         let (_, table) = constants.split_once("TYPED_FACTS[128] = { ").unwrap();
         let (table, _) = table.split_once(" }").unwrap();
         for (format, facts) in (0..).zip(table.split(", ")) {
             let want = Typed::of(format).map_or(0, emit::typed_facts);
             assert_eq!(facts, format!("{want}u"), "format {format}");
         }
+        // A dword (log2 2) of three channels, the fifth number, then the 11,
+        // 11 and 10 bits of x, y and z from bit 8 up, 5 each.
+        let packed = emit::typed_facts(Typed::of(FLOAT_10_11_11).unwrap());
+        assert_eq!(packed, 2 | 3 << 2 | 5 << 5 | 11 << 8 | 11 << 13 | 10 << 18);
         let mubuf = lower(&[LOAD_FORMAT[0], LOAD_FORMAT[1], ENDPGM], STEP_LIMIT);
         assert!(mubuf.head.contains(&constants));
         assert!(mubuf
@@ -1633,6 +2181,23 @@ pub(crate) mod tests {
             refusal: SECOND_ALLOC,
         });
         assert_eq!(lowered.stops(), [refused]);
+    }
+
+    /// A program that samples is lowered twice: the second lowering is of
+    /// the same wave size (§12.4 step 88).
+    #[test]
+    fn a_second_lowering_is_of_waves_of_the_same_size() {
+        // v_cmp_lt_u32_e64 s3, 15, v0, whose mask is a pair in a wave of 64
+        // lanes and may not start there; then image_sample v[0:3],
+        // v[4:5], s[8:15], s[16:19].
+        let program = [0xd4c1_0003, 0x0002_008f, 0xf080_0f08, 0x0082_0004, ENDPGM];
+        let lowered = lower_sized(&program, Wave::Wave32, STEP_LIMIT);
+        let stops = lowered.stops();
+        assert!(!stops.is_empty(), "the sample's");
+        for stop in stops {
+            let of_the_sample = matches!(stop, Stop::Program(Error::Refused { offset: 2, .. }));
+            assert!(of_the_sample, "{stop}");
+        }
     }
 
     #[test]
@@ -1683,9 +2248,9 @@ pub(crate) mod tests {
 
         // An instruction refused whatever the wave holds still stops first
         // for a lane that was not launched, as the interpreter does.
-        /// `v_sin_f16_e32 v0, v1`.
-        const HALF_SINE: u32 = 0x7e00_c101;
-        let lane = lower_lane(&[HALF_SINE, ENDPGM], STEP_LIMIT);
+        /// `v_frexp_mant_f16_e32 v0, v1`.
+        const REFUSED: u32 = 0x7e00_b301;
+        let lane = lower_lane(&[REFUSED, ENDPGM], STEP_LIMIT);
         let reasons = lane.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => *refusal,
             other => panic!("{other}"),
@@ -1702,38 +2267,71 @@ pub(crate) mod tests {
             .contains("static const uint LAUNCHED_HIGH = 1u;"));
     }
 
+    /// What this proves (docs/shader-draw-form.md §12.4 step 117): a float
+    /// opcode's refusals are numbered after the one its DPP8 move has.
+    #[test]
+    fn a_float_opcode_numbers_its_refusals_after_its_moves_own() {
+        // v_add_f32_dpp v1, v0, v2 dpp8:[7,6,5,4,3,2,1,0], then with fi:1.
+        for (selector, first) in [(0xe9, 2), (0xea, 1)] {
+            let moved = [0x0602_0400 | selector, 0x0539_7700, ENDPGM];
+            let text = lower(&moved, STEP_LIMIT).hlsl();
+            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let numbered = format!("if (why == 1u && refused == 0u) {{ refused = {first}u;");
+            assert!(text.contains(&numbered), "{selector:#x}");
+        }
+    }
+
     #[test]
     fn stops_are_counted_by_the_instruction_or_fault_that_makes_them() {
-        /// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
-        const HALF_SINE: u32 = 0x7e00_c101;
+        /// `v_frexp_mant_f16_e32 v0, v1`, which the interpreter refuses.
+        const REFUSED: u32 = 0x7e00_b301;
         /// No encoding has these high bits.
         const NO_ENCODING: u32 = 0xec44_60cd;
-        // Branches lead to each fault: two float exponentials, a word that does
+        // Branches lead to each fault: two mantissas of a half float, a word that does
         // not decode and a branch outside.
         let program = [
             0xbf85_0002, // s_cbranch_scc1 2
-            HALF_SINE,
+            REFUSED,
             ENDPGM,
             0xbf85_0001, // s_cbranch_scc1 1
-            HALF_SINE,
+            REFUSED,
             0xbf85_0001, // s_cbranch_scc1 1
             NO_ENCODING,
             BRANCH_5,
         ];
-        let lowered = lower(&program, STEP_LIMIT);
-        let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
-        assert_eq!(
-            counts,
-            [(BRANCH_OUTSIDE, 1), (UNDECODED, 1), ("v_sin_f16_e32", 2)]
+        let counted = |program: &[u32], want: &[(&str, usize)]| {
+            let lowered = lower(program, STEP_LIMIT);
+            let counts = lowered.stops_by_name();
+            let counts: Vec<_> = counts.iter().map(|(name, n)| (&name[..], *n)).collect();
+            assert_eq!(counts, want, "{program:#x?}");
+        };
+        let no_encoding = "(undecoded word: high bits 0x3b)";
+        counted(
+            &program,
+            &[
+                (BRANCH_OUTSIDE, 1),
+                (no_encoding, 1),
+                ("v_frexp_mant_f16_e32", 2),
+            ],
         );
+        // An opcode its encoding does not have: what does not decode of a
+        // word is named.
+        const NO_OPCODE: u32 = 0x3e00_0000;
+        let no_opcode = "(undecoded word: VOP2 opcode 0x1f is not valid on gfx1030)";
+        counted(&[NO_OPCODE, ENDPGM], &[(no_opcode, 1)]);
+        // So is the modifier or the operand refused of an instruction that
+        // runs without it: `v_cvt_f32_ubyte0_e64 v0, v1 mul:2` and
+        // `v_mov_b32_e32 v0, src_shared_base`.
+        let omod = "v_cvt_f32_ubyte0_e64 (modifier not applied: omod)";
+        counted(&[0xd591_0000, 0x0800_0101, ENDPGM], &[(omod, 1)]);
+        let base = "v_mov_b32_e32 (operand not modelled)";
+        counted(&[0x7e00_02eb, ENDPGM], &[(base, 1)]);
         // No `s_endpgm`, and a literal the end cuts (`s_mov_b32 s0, lit`).
         const MOV_LITERAL: u32 = 0xbe80_03ff;
         for program in [&[0xbf80_0000][..], &[MOV_LITERAL]] {
-            let lowered = lower(program, STEP_LIMIT);
-            let counts: Vec<_> = lowered.stops_by_name().into_iter().collect();
-            assert_eq!(counts, [(PAST_END, 1)], "{program:#x?}");
+            counted(program, &[(PAST_END, 1)]);
         }
-        assert!(lower(&[ENDPGM], STEP_LIMIT).stops_by_name().is_empty());
+        counted(&[ENDPGM], &[]);
     }
 
     #[test]
@@ -1844,10 +2442,60 @@ pub(crate) mod tests {
         // then by the function per instruction shape and its tables
         // (docs/shader-draw-form.md §12.4 step 31), whose cases the shape
         // tests put back as they were, then by the launch block's offsets
-        // after its images (step 87), then by the three constants of the
-        // sine and the cosine in the head (step 92); the rest of the
-        // programs' own text is as it was.
-        assert_eq!(digest(&all), 5_944_716_055_165_099_140, "{all}");
+        // after its images (step 87), by the half rounding's dword (step
+        // 85), which moves every state offset after it, by the three
+        // constants of the sine and the cosine in the head (step 92), and by
+        // the output modifier's there (step 97); the
+        // rest of the programs' own text is as it was.
+        assert_eq!(digest(&all), 14_165_226_762_048_619_386, "{all}");
+    }
+
+    /// An index in M0 names a VGPR by its place in the state, so a program
+    /// with an indexed move has state for every VGPR it is given (§12.4
+    /// step 116), and any other only for those it names.
+    #[test]
+    fn an_indexed_move_places_every_vgpr_a_program_is_given_in_order() {
+        use state::M0;
+        let given = |vgprs| LaneLaunch {
+            vgprs,
+            ..LaneLaunch::default()
+        };
+        let places = |lowered: &Lowered| -> Vec<_> {
+            (0..=u8::MAX)
+                .filter_map(|reg| Some((reg, lowered.layout.first(Slot::Vgpr(reg))?)))
+                .collect()
+        };
+        // v_mov_b32_e32 v9, v5, which is past the 8 VGPRs given.
+        let past = 0x7e12_0305;
+        // v_movrels_b32_e32 v6, v2 and v_movreld_b32_e32 v2, v6.
+        for indexed in [0x7e0c_8702, 0x7e04_8506] {
+            let program = [past, indexed, ENDPGM];
+            let lowered = lower_lane_with(&program, STEP_LIMIT, given(8));
+            let placed = places(&lowered);
+            let first = placed[0].1;
+            let mut want: Vec<_> = (0..8).map(|reg| (reg, first + usize::from(reg))).collect();
+            want.push((9, first + 8));
+            assert_eq!(placed, want, "{indexed:#x}");
+            // v2 is the register the index counts from, so v7 is 5 on.
+            let hlsl = lowered.hlsl();
+            assert!(hlsl.contains(&format!("ld({M0}u) > 5u")), "{hlsl}");
+            assert!(hlsl.contains(&format!("min(ld({M0}u), 5u) * HELD")));
+
+            // Given two VGPRs, no index is one of them.
+            let none = lower_lane_with(&program, STEP_LIMIT, given(2));
+            assert!(!none.hlsl().contains(&format!("min(ld({M0}u)")));
+            let refused = none.stops().iter().any(|stop| {
+                matches!(stop, Stop::Program(Error::Refused { offset: 1, refusal, .. })
+                    if *refusal == anaconda_wave::vector::PAST_THE_VGPRS)
+            });
+            assert!(refused);
+        }
+        let plain = lower_lane_with(&[past, ENDPGM], STEP_LIMIT, given(8));
+        assert_eq!(places(&plain).len(), 2);
+        // Lowered twice too, for its image: image_load v4, v[0:1].
+        let loads = [past, 0xf000_1108, 0x0002_0400, ENDPGM];
+        let loads = lower_lane_with(&loads, STEP_LIMIT, given(8));
+        assert_eq!(places(&loads).len(), 2);
     }
 
     #[test]
@@ -1908,7 +2556,7 @@ pub(crate) mod tests {
             ENDPGM,
         ];
         let quads = lower_lane_with(&program, STEP_LIMIT, pixel);
-        // No lowered form is given writable memory: the store stops.
+        // These lanes are given no memory to write: the store stops.
         let read_only = anaconda_wave::store::READ_ONLY;
         assert_eq!(
             reasons(&quads),

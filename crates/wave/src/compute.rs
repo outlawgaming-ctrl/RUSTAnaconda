@@ -1,9 +1,10 @@
 //! A compute dispatch's wave as the host launches it (compute replay plan
 //! C2, section 2.3).
 //!
-//! A wave holds 1 to [`GROUP_THREADS`] threads of its group: thread `t`
-//! of wave `w` is lane `t - 64 * w`, and the lanes past the group's
-//! threads are not in EXEC at launch, so they load, store and write
+//! A wave holds 1 to [`GROUP_THREADS`] threads of its group, or to 32 in a
+//! program compiled for waves of 32 lanes ([`GroupForm::wave`]): thread `t`
+//! of wave `w` of `n` lanes is lane `t - n * w`, and the lanes past the
+//! group's threads are not in EXEC at launch, so they load, store and write
 //! nothing. The wave is given writable memory ([`Wave64::writable`]), so
 //! it runs stores and atomics ([`store`]). Launched alone ([`launch`]) it
 //! refuses `s_barrier` and LDS; a group's waves run together share both
@@ -27,9 +28,10 @@
 //!
 //! [`store`]: crate::store
 
-use crate::{Wave64, LANES, SGPRS};
+use crate::{Wave64, LANES, SGPRS, VGPRS};
+use anaconda_rdna::Wave;
 
-/// The most threads a wave of a group holds: its lanes.
+/// The most threads a wave of a group holds: the lanes of a wave of 64.
 pub const GROUP_THREADS: usize = LANES;
 /// The VGPR that holds each lane's thread number in x in its group; its
 /// numbers in y and z are in the VGPRs after it.
@@ -38,21 +40,39 @@ pub const THREAD_VGPR: u8 = 0;
 /// What a compute program's container says of its groups' launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupForm {
+    /// The size of its waves.
+    pub wave: Wave,
     /// The threads of a group in x, y and z.
     pub threads: [usize; 3],
     /// How many of its thread's numbers a lane is given, from x's: 1 to 3.
     pub thread_numbers: usize,
     /// Which of its group's numbers, in x, y and z, a wave is given.
     pub group_numbers: [bool; 3],
+    /// The VGPRs its program is given ([`Wave64::vgpr_count`]).
+    pub vgprs: usize,
 }
 
 impl From<usize> for GroupForm {
-    /// Groups of `threads` threads in x, given their numbers in x alone.
+    /// Groups of `threads` threads in x, in waves of 64 lanes, given their
+    /// numbers in x alone.
     fn from(threads: usize) -> GroupForm {
         GroupForm {
+            wave: Wave::Wave64,
             threads: [threads, 1, 1],
             thread_numbers: 1,
             group_numbers: [true, false, false],
+            vgprs: VGPRS,
+        }
+    }
+}
+
+impl From<Wave> for GroupForm {
+    /// Groups of one whole wave of size `wave`, as [`GroupForm::from`] a
+    /// number of threads.
+    fn from(wave: Wave) -> GroupForm {
+        GroupForm {
+            wave,
+            ..wave.lanes().into()
         }
     }
 }
@@ -61,6 +81,11 @@ impl GroupForm {
     /// The threads of a group, in all.
     pub fn threads_in_all(&self) -> usize {
         self.threads.iter().product()
+    }
+
+    /// The waves a group's threads fill, the last one maybe in part.
+    pub fn waves(&self) -> usize {
+        self.threads_in_all().div_ceil(self.wave.lanes())
     }
 
     /// The numbers in x, y and z of thread `thread` of a group: x runs
@@ -120,8 +145,9 @@ pub fn launch(head: &Wave64, group_sgpr: usize, group: u32, threads: usize) -> W
 /// waves as its threads fill ([`crate::group`]): EXEC [`launch_exec`] of
 /// the threads left for it, each of the group's numbers `group` the form
 /// gives in the SGPR after the one before, from `s[group_sgpr]`, and of
-/// lane `l` the numbers of thread `64 * wave + l` ([`GroupForm::thread`])
-/// the form gives in the VGPRs from [`THREAD_VGPR`]. That the console
+/// lane `l` the numbers of thread `l` past those of the waves before it
+/// ([`GroupForm::thread`]) the form gives in the VGPRs from [`THREAD_VGPR`].
+/// The wave is of the form's size and launched whole. That the console
 /// numbers a group's threads so is assumed, as the rest of the launch is
 /// (`Hatch::ComputeLaunchAssumed`).
 ///
@@ -134,11 +160,14 @@ pub fn launch_wave(
     form: GroupForm,
     wave: usize,
 ) -> Wave64 {
+    let lanes = form.wave.lanes();
     let left = form
         .threads_in_all()
-        .saturating_sub(wave * LANES)
-        .min(GROUP_THREADS);
+        .saturating_sub(wave * lanes)
+        .min(lanes);
     let mut launched = head.clone();
+    (launched.wave, launched.launched) = (form.wave, lanes);
+    launched.vgpr_count = form.vgprs;
     launched.writable = true;
     launched.gather_assumed = Some(crate::image::FAR_DEPTH);
     launched.exec = launch_exec(left);
@@ -148,8 +177,8 @@ pub fn launch_wave(
         assert!(sgpr < SGPRS, "s{sgpr} is not an SGPR");
         launched.sgprs[sgpr] = number;
     }
-    for lane in 0..LANES {
-        let numbers = form.thread(wave * LANES + lane);
+    for lane in 0..lanes {
+        let numbers = form.thread(wave * lanes + lane);
         for (vgpr, number) in (THREAD_VGPR..).zip(&numbers[..form.thread_numbers]) {
             launched.set_vgpr(vgpr, lane, *number as u32);
         }
@@ -217,9 +246,11 @@ mod tests {
         // Two waves and 32 threads of a third: 5 by 8 by 4 threads.
         const THREADS: [usize; 3] = [5, 8, 4];
         let form = GroupForm {
+            wave: Wave::Wave64,
             threads: THREADS,
             thread_numbers: 3,
             group_numbers: [true; 3],
+            vgprs: 12,
         };
         assert_eq!(form.threads_in_all(), 160);
         let mut head = Wave64::new();
@@ -229,6 +260,7 @@ mod tests {
         assert_eq!(execs, [u64::MAX, u64::MAX, u64::MAX >> 32]);
         for wave in &waves {
             assert_eq!(wave.sgprs[3..8], [9, 7, 8, 0, 9], "x, y and z from s4");
+            assert_eq!(wave.vgpr_count, 12);
         }
         let mut thread = 0;
         for z in 0..THREADS[2] {
@@ -247,6 +279,38 @@ mod tests {
     }
 
     #[test]
+    fn a_groups_waves_of_32_lanes_hold_32_threads_each() {
+        const NARROW: usize = 32;
+        for (threads, waves) in [
+            (1, 1),
+            (31, 1),
+            (32, 1),
+            (33, 2),
+            (72, 3),
+            (256, 8),
+            (1024, 32),
+        ] {
+            let form = GroupForm {
+                wave: Wave::Wave32,
+                ..threads.into()
+            };
+            assert_eq!(form.waves(), waves, "{threads} threads");
+            for w in 0..waves {
+                let wave = launch_wave(&Wave64::new(), 4, [7, 0, 0], form, w);
+                assert_eq!((wave.wave, wave.launched), (Wave::Wave32, NARROW));
+                assert_eq!(wave.sgprs[4], 7);
+                let held = NARROW.min(threads - NARROW * w);
+                assert_eq!(wave.exec, u64::MAX >> (LANES - held), "wave {w}");
+                for lane in 0..NARROW {
+                    assert_eq!(wave.vgpr(THREAD_VGPR, lane), (NARROW * w + lane) as u32);
+                }
+                assert_eq!(wave.vgpr(THREAD_VGPR, NARROW), 0, "no lane past the wave");
+            }
+        }
+        assert_eq!(GroupForm::from(65).waves(), 2, "waves of 64 lanes");
+    }
+
+    #[test]
     fn a_wave_is_given_only_the_numbers_its_record_asks_for() {
         let mut head = Wave64::new();
         for vgpr in 0..3 {
@@ -254,9 +318,11 @@ mod tests {
         }
         let given = |thread_numbers, group_numbers| {
             let form = GroupForm {
+                wave: Wave::Wave64,
                 threads: [8, 8, 1],
                 thread_numbers,
                 group_numbers,
+                vgprs: VGPRS,
             };
             let wave = launch_wave(&head, 4, [1, 2, 3], form, 0);
             let thread = [0, 1, 2].map(|v| wave.vgpr(v, 9));

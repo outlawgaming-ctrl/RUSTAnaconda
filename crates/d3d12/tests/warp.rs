@@ -22,9 +22,11 @@ use anaconda_d3d12::gpu::draw::{self, Targets};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
-use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
+use anaconda_d3d12::{watch, Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
+use anaconda_memory::list::query::{Query, ReadSamples, Resolve as QueryResolve};
 use anaconda_memory::list::replay::{Barrier, Draw, Executed, Unresolved};
+use anaconda_memory::list::resolve::HANG_PIECES_LOGGED;
 use anaconda_memory::list::target::fixture as target_fixture;
 use anaconda_memory::list::target::{Target, TargetKind, TargetView};
 use anaconda_memory::list::{
@@ -33,19 +35,19 @@ use anaconda_memory::list::{
 use anaconda_memory::{Descriptions, GpuMemory};
 use anaconda_pipeline::OPAQUE;
 use anaconda_shader::{
-    ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS, VERTEX_PROFILE,
-    VERTEX_STOPS,
+    COMPUTE_REGIONS, ENTRY, GEOMETRY_PROFILE, GEOMETRY_STOPS, PIXEL_PROFILE, PIXEL_STOPS,
+    VERTEX_PROFILE, VERTEX_STOPS,
 };
 use anaconda_window::blit::{blit, Image};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
-    ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
@@ -305,7 +307,7 @@ fn a_pipeline_testing_depth_bounds_is_made_where_the_test_is_supported() {
     let pixel = "float4 main() : SV_Target { return 1; }";
     let [vs, ps] = [(vertex, VERTEX_PROFILE), (pixel, PIXEL_PROFILE)]
         .map(|(hlsl, profile)| draw::compile(hlsl, "main", profile).unwrap());
-    let root = draw::root_signature(device).unwrap();
+    let root = draw::root_signature(device, false, false).unwrap();
     let mut state = OPAQUE;
     state.depth_stencil.depth_bounds_test = true;
     let made = draw::pipeline(
@@ -486,7 +488,7 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
 }}
 "
         );
-        let root = draw::root_signature(device).unwrap();
+        let root = draw::root_signature(device, false, false).unwrap();
         let [vs, gs, ps] = [
             (&vertex, VERTEX_PROFILE),
             (&geometry, GEOMETRY_PROFILE),
@@ -543,9 +545,8 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
             // SAFETY: the heap is live.
             view: unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() },
             arguments: Arguments {
-                memory: address(&self.colours),
                 // No second region: the block's header gives it no dwords.
-                memory1: address(&self.colours),
+                memory: [address(&self.colours); COMPUTE_REGIONS],
                 launch: address(&self.points),
                 vertex_stops: address(&self.stops[0]),
                 pixel_stops: address(&self.stops[1]),
@@ -556,8 +557,13 @@ void main(triangle Corner corners[{CORNERS}], inout TriangleStream<Corner> outpu
                 placeholder: false,
                 loaded: false,
                 footprint_assumed: false,
+                store_depth_assumed: false,
                 fill: false,
                 images: [None; 2],
+                stored: Vec::new(),
+                written: None,
+                learned: None,
+                slots_passed_over: 0,
             },
             index: Some(address(&self.indices)),
             resource: Some(self.target.clone()),
@@ -643,9 +649,11 @@ impl Resolve for Fixed {
             .then(|| Pipeline {
                 state: self.state.clone(),
                 root: self.root.clone(),
+                wide: false,
                 waited: true,
                 waves: None,
                 tables: None,
+                reads_learned: false,
             })
             .ok_or(Unresolved::Pipeline)
     }
@@ -659,7 +667,7 @@ impl Resolve for Fixed {
     }
 
     fn arguments(&self, _draw: &Draw) -> Result<Arguments, Unresolved> {
-        Ok(self.arguments)
+        Ok(self.arguments.clone())
     }
 
     fn resource(&self, barrier: &Barrier) -> Option<Held> {
@@ -854,6 +862,259 @@ fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
         sent + 6,
         "the first list, four reads, then one more list"
     );
+    drop(heaps);
+}
+
+/// The value a [`Gated`]'s gate is signalled to, to open it.
+const OPEN: u64 = 1;
+
+/// A scene's answers, for a queue held at `gate`. The gate opens twice
+/// [`watch::SLOW`] after the made draws are first counted, which is where a
+/// list is split, so the wait for that list is a slow one. Keeps how many
+/// draws were made and shown to have run each time their lines are asked
+/// for.
+struct Gated {
+    scene: Fixed,
+    gate: ID3D12Fence,
+    made: AtomicUsize,
+    asked: Arc<Mutex<Vec<(usize, usize)>>>,
+}
+
+impl Resolve for Gated {
+    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
+        self.scene.pipeline(description)
+    }
+
+    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        self.scene.render_target(target)
+    }
+
+    fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
+        self.made.fetch_add(1, Ordering::SeqCst);
+        self.scene.arguments(draw)
+    }
+
+    fn pending_count(&self) -> usize {
+        let gate = self.gate.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(2 * watch::SLOW);
+            // SAFETY: the fence is live. Opening twice changes nothing.
+            unsafe { gate.Signal(OPEN) }.unwrap();
+        });
+        self.made.load(Ordering::SeqCst)
+    }
+
+    fn pending_lines(&self, _last: usize, ran: usize) -> Vec<String> {
+        let made = self.made.load(Ordering::SeqCst);
+        self.asked.lock().unwrap().push((made, ran));
+        Vec::new()
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 111): when the GPU
+/// takes long to run a list a draw past the bound split, the lines asked
+/// for are of that list's draws as not shown to have run, and of the draw
+/// it was split for, made last.
+#[test]
+fn a_slow_list_that_is_split_names_its_draws_as_not_shown_to_have_run() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    // SAFETY: the device is live.
+    let gate: ID3D12Fence = unsafe { gpu.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let asked = Arc::default();
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(
+            gpu.clone(),
+            Box::new(Gated {
+                scene: scene.resolver(),
+                gate: gate.clone(),
+                made: AtomicUsize::new(0),
+                asked: Arc::clone(&asked),
+            }),
+        )
+        .unwrap();
+    let mut list = Recording::new();
+    for command in prologue(&mut list) {
+        list.push(command);
+    }
+    for _ in 0..=HANG_PIECES_LOGGED {
+        list.push(Command::Draw {
+            vertices: CORNERS,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+    }
+    // SAFETY: the queue and the fence are live.
+    unsafe { gpu.queue().raw().Wait(&gate, OPEN) }.unwrap();
+    let executed = heaps.execute(&[&list]);
+    // SAFETY: the fence is live. For an execute that split no list.
+    unsafe { gate.Signal(OPEN) }.unwrap();
+    heaps.settle();
+    let made = HANG_PIECES_LOGGED + 1;
+    assert_eq!(executed.draws_made, made as u64, "{executed:?}");
+    assert_eq!(asked.lock().unwrap().first(), Some(&(made, 0)));
+    drop(heaps);
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 126): the samples
+/// each query of the title counts, also where queries overlap and their
+/// draws go to two host lists, and which counts are not known.
+#[test]
+fn a_query_counts_the_samples_of_its_draws_across_host_lists() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+        .unwrap();
+    let query = |index| Query {
+        heap: 0x5000,
+        index,
+    };
+    let resolve = |count| {
+        Command::ResolveQueries(QueryResolve {
+            first: query(0),
+            count,
+            buffer: 0x6000,
+            at: 0x8000,
+        })
+    };
+    // Each point's triangle covers one pixel, of one sample.
+    let draw = |points| Command::Draw {
+        vertices: points * CORNERS,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    };
+    let [all, one] = [draw(POINTS.len() as u32), draw(1)];
+    let mut r = Recording::new();
+    let mut commands = prologue(&mut r);
+    // No point lies in this pixel.
+    let corner: Vec<u8> = [0i32, 0, 1, 1]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let corner = Command::Scissors(r.copy(&corner).unwrap());
+    commands.extend([
+        all,
+        Command::BeginQuery(query(0)),
+        all,
+        Command::BeginQuery(query(1)),
+    ]);
+    // More draws than one host list holds.
+    commands.extend([one; HANG_PIECES_LOGGED]);
+    commands.extend([
+        Command::EndQuery(query(1)),
+        one,
+        Command::EndQuery(query(0)),
+        all,
+        Command::BeginQuery(query(2)),
+        one,
+        pipeline(UNKNOWN),
+        one,
+        pipeline(KNOWN),
+        Command::EndQuery(query(2)),
+        corner,
+        Command::BeginQuery(query(3)),
+        all,
+        Command::EndQuery(query(3)),
+    ]);
+    for command in commands {
+        r.push(command);
+    }
+    // The title resolves in another list, here with a query never begun.
+    let mut resolving = Recording::new();
+    resolving.push(resolve(5));
+    let timeline = gpu.queue().timeline();
+    let sent = timeline.sent();
+    let executed = heaps.execute(&[&r, &resolving]);
+    assert!(timeline.sent() > sent + 1, "the list was not split");
+    refused(&executed, &[(Unresolved::Pipeline, 1)]);
+    assert_eq!(
+        (executed.query_results, executed.query_results_unknown),
+        (5, 2)
+    );
+    let first = heaps.query_results();
+    heaps.settle();
+    assert!(heaps.query_results().is_empty(), "given once");
+
+    // The next execute counts query 1 again, on a queue that is held, and
+    // resolves the others as the last left them.
+    // SAFETY: the device is live.
+    let gate: ID3D12Fence = unsafe { gpu.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let mut r = Recording::new();
+    let mut commands = prologue(&mut r);
+    commands.extend([
+        Command::BeginQuery(query(1)),
+        one,
+        Command::EndQuery(query(1)),
+        resolve(2),
+        resolve(1),
+    ]);
+    for command in commands {
+        r.push(command);
+    }
+    // SAFETY: the queue and the fence are live.
+    unsafe { gpu.queue().raw().Wait(&gate, OPEN) }.unwrap();
+    heaps.execute(&[&r]);
+    let mut again = heaps.query_results();
+    let early = again.pop().unwrap()();
+    // SAFETY: the fence is live.
+    unsafe { gate.Signal(OPEN) }.unwrap();
+    heaps.settle();
+    assert_eq!(early, [None], "read before the GPU had run the list");
+
+    let read = |reads: Vec<ReadSamples>| reads.into_iter().map(|read| read()).collect::<Vec<_>>();
+    let points = POINTS.len() as u64;
+    let many = HANG_PIECES_LOGGED as u64;
+    let whole = Some(points + many + 1);
+    assert_eq!(read(first), [[whole, Some(many), None, Some(0), None]]);
+    assert_eq!(read(again), [[whole, Some(1)]]);
+    drop(heaps);
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 126): a query begun
+/// again frees the host queries of its last count, so a run that asks each
+/// frame never uses them up.
+#[test]
+fn a_query_begun_again_frees_its_host_queries() {
+    /// More counts than the host has queries.
+    const EXECUTES: u32 = 16 * 1024 / 64 + 1;
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+        .unwrap();
+    let mut list = Recording::new();
+    for command in prologue(&mut list) {
+        list.push(command);
+    }
+    let query = |index| Query {
+        heap: 0x5000,
+        index,
+    };
+    for index in 0..64 {
+        list.push(Command::BeginQuery(query(index)));
+        list.push(Command::Draw {
+            vertices: CORNERS,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+        list.push(Command::EndQuery(query(index)));
+    }
+    list.push(Command::ResolveQueries(QueryResolve {
+        first: query(0),
+        count: 64,
+        buffer: 0x6000,
+        at: 0x8000,
+    }));
+    for _ in 0..EXECUTES {
+        let executed = heaps.execute(&[&list]);
+        assert_eq!(executed.query_results_unknown, 0);
+        drop(heaps.query_results());
+    }
+    heaps.settle();
     drop(heaps);
 }
 

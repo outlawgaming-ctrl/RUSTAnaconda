@@ -32,6 +32,7 @@ pub mod dump;
 pub mod evidence;
 pub mod indirect;
 pub mod learned;
+pub mod query;
 pub mod replay;
 pub mod resolve;
 pub mod shader_view;
@@ -334,9 +335,9 @@ pub enum ComputeForm {
     /// not read, or its threads a group or launch SGPR rows were not read as
     /// the plan reads them.
     Undescribed,
-    /// Its groups are more than one wave, or it reaches a barrier or LDS:
-    /// a group's waves share memory, which needs the group form (plan step
-    /// C8).
+    /// Its groups have more threads than a compute entry runs together
+    /// (docs/shader-draw-form.md §12.4 steps 35 and 133), which no D3D
+    /// compute shader's have.
     GroupShared,
 }
 
@@ -631,8 +632,8 @@ pub enum Command {
     /// Slot 32 (PC slot 28), `SetDescriptorHeaps(u32 count, *const *heap)`:
     /// the heaps by id, in order, `None` past the count, and the span of
     /// the CBV/SRV/UAV heap among them, `None` when none is: its start is
-    /// what a compute program's view heap row holds
-    /// (docs/shader-draw-form.md §12.4 steps 21 and 43).
+    /// what a launch's view heap row holds
+    /// (docs/shader-draw-form.md §12.4 steps 21, 43 and 104).
     DescriptorHeaps {
         ids: [Option<u64>; DESCRIPTOR_HEAPS_MAX],
         view_heap: Option<ViewHeap>,
@@ -738,6 +739,18 @@ pub enum Command {
     /// (run 186's lists). It binds nothing and is not draw work: the queue
     /// writes it at the execute ([`Recording::signals`]), replay skips it.
     Signal { address: u64, value: u64 },
+    /// Slot 28, `BeginQuery(heap, type, index)`: the draws from here to the
+    /// query's end are counted in it (docs/shader-draw-form.md §12.4 step
+    /// 126). It binds nothing and is not draw work.
+    BeginQuery(query::Query),
+    /// Slot 29, `EndQuery(heap, type, index)`, as [`Command::BeginQuery`].
+    EndQuery(query::Query),
+    /// Slot 30, `ResolveQueryData(heap, type, u32 start, u32 count, buffer,
+    /// u64 offset)`: the results of queries ended before it, written to a
+    /// buffer in host memory. It binds nothing and is not draw work: replay
+    /// says which host queries hold them, and the queue writes them once
+    /// the host GPU has run ([`Recording::resolves`]).
+    ResolveQueries(query::Resolve),
     /// Slot 74, `(u64 address, 7, u64 value, stack 0 or 1)`: a wait until
     /// the 64-bit value at `address` is at least `value` (7, greater or
     /// equal). The queue checks it at the execute and counts it when unmet,
@@ -937,6 +950,15 @@ impl Recording {
         })
     }
 
+    /// The query resolves (slot 30), in call order, whether or not they
+    /// come after the mark: a resolve reads no bound state.
+    pub fn resolves(&self) -> impl Iterator<Item = query::Resolve> + '_ {
+        self.commands.iter().filter_map(|c| match *c {
+            Command::ResolveQueries(resolve) => Some(resolve),
+            _ => None,
+        })
+    }
+
     /// Each indirect mesh or compute dispatch as `(command index,
     /// arguments, offset)`, in call order, whether or not it comes after
     /// the mark: the queue finds its group counts either way.
@@ -1014,8 +1036,9 @@ impl Recording {
 /// The CBV/SRV/UAV heap slot 32 bound: its title address and bytes, its
 /// descriptor count times their size at its creation
 /// (docs/shader-draw-form.md §12.4 step 43). A launch row takes the
-/// start's low half; a dispatch whose launch names the heap is given its
-/// whole span as a region.
+/// start's low half; a dispatch or a draw whose launch names the heap is
+/// given the region at its start
+/// ([`table_regions`](resolve::table_regions)).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ViewHeap {
     /// The title address of its first descriptor.
@@ -1226,6 +1249,9 @@ impl Bound {
             | Command::CopyBuffer(_)
             | Command::Timestamp { .. }
             | Command::Signal { .. }
+            | Command::BeginQuery(_)
+            | Command::EndQuery(_)
+            | Command::ResolveQueries(_)
             | Command::Wait { .. }
             | Command::LostBarrier
             | Command::Draw { .. }

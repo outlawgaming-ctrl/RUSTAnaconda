@@ -45,8 +45,8 @@ pub const MESH_TIERS_SWITCH: &str = "ANACONDA_MESH_TIERS";
 /// Switch leaving a wide compute entry's job in its program's tier, as
 /// before docs/shader-draw-form.md §12.4 step 56.
 pub const WIDE_ENTRY_NOT_FIRST_SWITCH: &str = "ANACONDA_WIDE_ENTRY_NOT_FIRST";
-/// Switch giving a compute dispatch no region learned from an earlier
-/// stop, as before docs/shader-draw-form.md §12.4 step 56.
+/// Switch giving a compute dispatch or a draw no commit learned from an
+/// earlier stop, as before docs/shader-draw-form.md §12.4 step 56.
 pub const LEARNED_REGIONS_NOT_GIVEN_SWITCH: &str = "ANACONDA_LEARNED_REGIONS_NOT_GIVEN";
 /// Switch refusing a mesh draw whose targets are the signature every
 /// device loss followed (docs/shader-draw-form.md §12.4 step 64); on by
@@ -56,8 +56,9 @@ pub const MESH_FAULT_GUARD_SWITCH: &str = "ANACONDA_MESH_FAULT_GUARD";
 /// (docs/shader-draw-form.md §12.4 step 67.3); here it runs the device's
 /// tile probe once at start.
 pub const QUEUE_TILE_MAPPINGS_SWITCH: &str = "ANACONDA_QUEUE_TILE_MAPPINGS";
-/// Switch asking for card-memory twins of title memory that only draws
-/// read (docs/shader-draw-form.md §12.4 step 67.5).
+/// Switch asking for card-memory twins of title memory that only draws and
+/// dispatches' tables of learned commits read (docs/shader-draw-form.md §12.4
+/// steps 67.5 and 123).
 pub const VRAM_TWINS_SWITCH: &str = "ANACONDA_VRAM_TWINS";
 /// Switch naming the most MiB of title memory the card-memory twins may
 /// hold (docs/shader-draw-form.md §12.4 step 67.5).
@@ -200,9 +201,9 @@ pub struct Options {
     /// first in the compile queue, from [`WIDE_ENTRY_NOT_FIRST_SWITCH`]
     /// (docs/shader-draw-form.md §12.4 step 56).
     pub wide_entry_not_first: bool,
-    /// Whether a compute dispatch is given no region learned from an
-    /// earlier stop, from [`LEARNED_REGIONS_NOT_GIVEN_SWITCH`]
-    /// (docs/shader-draw-form.md §12.4 step 56).
+    /// Whether a compute dispatch or a draw is given no commit learned from
+    /// an earlier stop, from [`LEARNED_REGIONS_NOT_GIVEN_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 steps 56 and 134).
     pub learned_regions_not_given: bool,
     /// Whether a mesh draw whose targets are the signature every device
     /// loss followed is refused, from [`MESH_FAULT_GUARD_SWITCH`]
@@ -214,8 +215,9 @@ pub struct Options {
     /// before the title's. A removal there is still a driver reset on
     /// hardware, so it stays off unless a run is agreed to.
     pub queue_tile_mappings: bool,
-    /// Whether title memory that only draws read gets a card-memory twin,
-    /// from [`VRAM_TWINS_SWITCH`] (docs/shader-draw-form.md §12.4 step
+    /// Whether title memory that only draws and dispatches' tables of
+    /// learned commits read gets a card-memory twin, from
+    /// [`VRAM_TWINS_SWITCH`] (docs/shader-draw-form.md §12.4 step
     /// 67.5): the title's device runs the twin probe at start.
     pub vram_twins: bool,
     /// The most bytes of title memory the twins may hold on the card, from

@@ -146,6 +146,53 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
     with their own syntax, and on assembly written for this project.
 - No TableGen file and no AMD manual text or table was read or copied.
 
+## LLVM AMDGPU code generator (reference only)
+
+- Project: https://github.com/llvm/llvm-project, tag `llvmorg-18.1.3`,
+  `llvm/lib/Target/AMDGPU/SIModeRegister.cpp` and `AMDGPUSubtarget.cpp`,
+  read on 2027-01-01.
+- Licence: Apache-2.0 WITH LLVM-exception. No LLVM code is copied.
+- Use, for the half floats of `crates/wave` (docs/shader-draw-form.md §12.4
+  step 85): that the half-float interpolations want the half- and
+  double-float round mode at toward zero, which is the one other mode the
+  title's programs write (run 82: 24 programs write it and 24 hold the
+  interpolations), and that on gfx10 an instruction with a
+  16-bit result leaves the other half of its register as it was.
+- Use, for the doubles of `crates/wave/src/double.rs` (§12.4 step 121),
+  `VOP3Instructions.td` at the tag `llvmorg-18.1.8` and `SIModeRegister.cpp`
+  on the main branch (sha256
+  `4163fd9b59d1a6b0171f1ac045d1a8e3bda05ca07ec68c511173c32e573917c3`), read
+  on 2027-01-02: that `v_add_f64` rounds by the half- and double-float round
+  mode, and that the same one is set for `v_cvt_f32_f64`, of which Mesa
+  (below) says otherwise.
+- Use, for op_sel bit 3 of `v_permlane16_b32` and `v_permlanex16_b32`
+  (`crates/wave/src/lanes.rs`; §12.4 step 132): `VOP3Instructions.td` and
+  `SIInstrInfo.td` of the release branches 9 to 20 and the change that mended
+  them (https://reviews.llvm.org/D144519, commit `80a8e6805ab8`), read on
+  2027-01-02: that LLVM 9 to 16 set the bit with every bit 0, by mistake.
+- Use, for `v_fma_legacy_f32` (§12.4 step 95): that a zero times anything,
+  a NaN or an infinity included, gives +0, which is then added to the third
+  source, so a -0 there gives +0 (`AMDGPUInstCombineIntrinsic.cpp`, as
+  https://llvm.org/doxygen serves it, read on 2027-01-01). The RDNA 2
+  guide's formula gives the same. The "RDNA3" guide's text of the opcode
+  differs for this one input: it gives the third source as it is, so a -0
+  there stays -0. This generation's guide is followed.
+- Use, as checks of what the guides below give for §12.4 step 103
+  (`DSInstructions.td`, `AMDGPU.td`, `GCNSubtarget.h` and
+  `FLATInstructions.td` on the main branch, read on 2027-01-01): the order
+  of the data registers of `ds_cmpst*` before gfx11, that gfx10 packs 16-bit
+  typed data two to a register and keeps the half a load does not write, and
+  that the register of a global address with an SGPR pair is zero-extended.
+
+## LLVM "User Guide for AMDGPU Backend" (reference only)
+
+- Document: https://llvm.org/docs/AMDGPUUsage.html, read for behaviour only;
+  nothing of it is copied. Licence: Apache-2.0 WITH LLVM-exception.
+- Use: the fields of `COMPUTE_PGM_RSRC2` and the order of the launch SGPRs
+  and VGPRs (`compute::GroupForm`, docs/shader-draw-form.md §12.4 step 82),
+  and that a program says by itself whether its waves are of 32 lanes
+  (`ENABLE_WAVEFRONT_SIZE32`, step 88).
+
 ## iced-x86
 
 - Project: https://github.com/icedland/iced (x86/x64 decoder)
@@ -252,6 +299,37 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   of the `GFX10_FORMAT_*` it names (`gfx10-rsrc.json`), and which of them
   D3D's packed 11-11-10 float is (`src/amd/common/gfx10_format_table.py`). No
   Mesa code or file is copied into this repository.
+- Use: for the packed and scaled typed buffer formats of
+  `crates/wave/src/memory.rs` (docs/shader-draw-form.md §12.4 step 119), read
+  at the tag `mesa-24.0.0` on 2027-01-02 through the mirror
+  https://github.com/chaotic-cx/mesa-mirror: the numbers of the
+  `GFX10_FORMAT_*` from 0 to 77 (`gfx10-rsrc.json`, SHA-256
+  `ab6deb6cea2daf6ef546b8ae5eff105d5939c9d8cd76a710f9f8064e6a2cf820`); that a
+  packed format's name lists its channels from the highest bits down
+  (`src/amd/common/gfx10_format_table.py`, SHA-256
+  `e44f49e5b5c94c305c3c4f80bf1b3f3ea84092572c80f21896dec258b1e34733`), with
+  the layouts of the formats it maps (`src/util/format/u_format.csv`, VMware,
+  Inc., MIT, SHA-256
+  `58d1a7a884bd41f2160105fb725e614bc0d8f2caee4646e795bd01d4fb3d1bd3`); and
+  that R10G10B10A2 is `2_10_10_10` with its channels in order, whose alpha
+  this generation reads signed without help (`src/amd/common/ac_shader_util.c`,
+  SHA-256 `0f0843ccd47797bca88eecb739c985e1612057f7c7c22b829e70135590d40416`);
+  and that the same table gives the scaled formats of 8 and 16 bits with fewer
+  than four channels a channel select of 1 for alpha, which RADV writes into
+  the descriptor beside the scaled format on gfx10
+  (`src/amd/vulkan/radv_cmd_buffer.c`, SHA-256
+  `f99d595dd913b24c4248f6c93d7f78ae6c519f3bc56825407ea15965e5d44be1`).
+  Numbers and facts only: no Mesa code or file is copied into this repository.
+- Use: for the size of an image and a load of a given level in
+  `crates/wave/src/image.rs` (docs/shader-draw-form.md §12.4 step 110), read
+  at the tag `mesa-24.0.0` on 2027-01-01: that an image's size is its T#'s
+  sides halved by its base level and the one asked for, and its levels the
+  last one less the base one and one more
+  (`src/amd/common/ac_nir_lower_resinfo.c`); and that a level is given to
+  `image_load_mip` counted from the view's first, which is the T#'s base level
+  (`src/amd/compiler/aco_instruction_selection.cpp`,
+  `src/amd/vulkan/radv_image_view.c`). No Mesa code or file is copied into
+  this repository.
 - Use: for the filters, the anisotropy fields and the footprint of an
   `image_sample` in `crates/wave/src/image.rs`,
   read on `main` on 2026-12-06: the sampler fields `ANISO_THRESHOLD`,
@@ -264,6 +342,41 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   derivatives subtract (lane 1 less lane 0 along x, lane 2 less lane 0
   along y) from `ac_build_ddxy` in `src/amd/llvm/ac_llvm_build.c`. No Mesa
   code or file is copied into this repository.
+- Use: for the half-float interpolation in `crates/wave/src/input.rs`, read
+  on `main` on 2027-01-01: that a pixel stage's parameter control registers
+  each hold a half-float interpolation mode (`FP16_INTERP_MODE`,
+  `src/amd/registers/gfx103.json`), so it is a whole parameter's, and which
+  16-bit instructions keep the other half of their register on gfx10
+  (`instr_is_16bit` in `src/amd/compiler/aco_ir.cpp`), the three 16-bit
+  shifts of docs/shader-draw-form.md §12.4 step 101 among them. No Mesa code
+  or file is copied into this repository.
+- Use: for the constants of a mixed fused multiply-add
+  (docs/shader-draw-form.md §12.4 step 95), read at the tag `mesa-24.2.0`
+  on 2027-01-01: that a constant in a source read as a single float is that
+  float's 32 bits, and that one literal holds two half floats, a source
+  reading either by its select (`src/amd/compiler/aco_ir.cpp`,
+  `aco_optimizer.cpp` and `tests/test_optimizer.cpp`). No Mesa code or file
+  is copied into this repository.
+- Use: for the 16-bit typed loads (docs/shader-draw-form.md §12.4 step 103)
+  and the 16-bit results of an image read (step 120), read on 2027-01-01: the
+  messages of the commits `9f155c21`, `3a35522c` (a 32-bit float rounds toward
+  zero, a normalized value to the nearest half float) and `77252687` (a 32-bit
+  integer clamps), written of texture reads, which
+  `src/compiler/nir/nir_lower_mediump.c` on `main` counts on for buffers too;
+  that gfx10 packs two results to a register (`src/amd/common/ac_gpu_info.c`)
+  and keeps the half a load does not write (`src/amd/compiler/aco_ir.cpp`). No
+  Mesa code or file is copied into this repository.
+- Use: for the doubles (docs/shader-draw-form.md §12.4 step 121),
+  `src/amd/compiler/aco_insert_fp_mode.cpp` on `main` (last changed by commit
+  `e030ac5d537344dfa66917cf1509de4ac70afb18`; sha256
+  `0476e9cf35c0357b38d8eaef0ef75ffc433bcd672a8757cf098d8379a2ff36b2`), read on
+  2027-01-02: that a result of 64 bits is rounded by the half- and
+  double-float round mode, and one of 32 bits, so that of `v_cvt_f32_f64`, by
+  the single-float one. No Mesa code or file is copied into this repository.
+- Use: for the output modifier (`float::Output` of `crates/wave`;
+  docs/shader-draw-form.md §12.4 step 97): that the clamp is done after it
+  (`src/amd/compiler/tests/test_optimizer.cpp`, same tag). No Mesa code or
+  file is copied into this repository.
 
 ## AMD address library, as shipped in Mesa (reference only)
 
@@ -310,6 +423,47 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   68). Only behaviour was read; no text or code is copied into this
   repository beyond the words that step quotes.
 
+## AMD cube map sources (reference only)
+
+- Files and document, read on 2027-01-02:
+  - "Fetching from cubes and octahedrons", T. Lottes, AMD, 2016,
+    https://gpuopen.com/learn/fetching-from-cubes-and-octahedrons/ (SHA-256
+    `e0c486ca7539c1103d3de828aa54cfe54599b53c12b2c7eebb6ccb866b07553b`). A
+    public article, not a licensed source.
+  - Mesa's `src/amd/common/nir/ac_nir_lower_tex_coords.c` on `main` of
+    https://gitlab.freedesktop.org/mesa/mesa (SHA-256
+    `64ad430f148fea29868044baafec93323933a5f619a0ce491535c5f552d79036`).
+    Licence: MIT (the notice in the file).
+  - AMD's LLPC, `lgc/builder/ImageBuilder.cpp` on `dev` of
+    https://github.com/GPUOpen-Drivers/llpc (SHA-256
+    `115837c89e7dd54202d754865029a525af7cf6187efc1479d6647ac4003e2854`), and
+    PAL, `src/core/hw/gfxip/gfx9/gfx9Device.cpp` on `dev` of
+    https://github.com/GPUOpen-Drivers/pal (SHA-256
+    `577e618c48b3266183247d1f07c534033bdccf36dd23d65a1004364c229409f2`).
+    Licence: MIT (Advanced Micro Devices, Inc.).
+- Use: that a face runs from 1.0 to 2.0 in x and y and is named by 8 times the
+  cube and the face, and that a cube's T# counts its depth and first layer in
+  faces, for `on_face` in `crates/wave/src/image.rs`
+  (docs/shader-draw-form.md §12.4 step 131). Only behaviour was read; no text
+  or code is copied into this repository.
+
+## AMD open source Vulkan driver, LLPC and PAL (reference only)
+
+- Files, on `dev` when read on 2027-01-02. Licence: MIT (Advanced Micro
+  Devices, Inc.).
+  - LLPC, `lgc/lowering/VertexFetch.cpp` of
+    https://github.com/GPUOpen-Drivers/llpc (SHA-256
+    `b577c47abce04fdf3e5353936c8834debb4222cbc5dc2d75f6f413fd6e23b2b8`).
+  - PAL, `src/core/hw/gfxip/gfx9/chip/gfx9_plus_merged_enum.h` of
+    https://github.com/GPUOpen-Drivers/pal (SHA-256
+    `f0bc4888b3cc78809b5098a6c24729436cfb3ca58ed4ea95f6f13b7f4153d5a5`).
+- Use: for the packed typed buffer formats of `crates/wave/src/memory.rs`
+  (docs/shader-draw-form.md §12.4 step 119): from LLPC, the bits of each
+  channel of `11_11_10`, `10_10_10_2` and `2_10_10_10` from bit 0 up (its list
+  for `10_11_11` comes to 31 bits and is not followed); from PAL, the numbers
+  of the 77 `BUF_FMT_*` of this generation. Numbers and facts only: no code or
+  file is copied into this repository.
+
 ## Direct3D 11.3 functional specification (reference only)
 
 - Document: `d3d/archive/D3D11_3_FunctionalSpec.htm` as
@@ -336,6 +490,24 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   §7.18.10 and §7.18.11, and the 0.5 ULP of an addition and a
   multiplication against the 1 ULP of a reciprocal and a root (§3.1.3.1,
   §3.1.3.2), and the error a logarithm may have (§22.10.8).
+  For a bias and a level a program gives (step 98): `sample_b` (§22.4.16),
+  with the range of its bias, and `sample_l` (§22.4.18). For 1D, 3D and 2D
+  array images (step 102): an array's layer is the coordinate rounded to
+  nearest even (§5.3.6.1) and is not filtered across. For a depth compare
+  (step 107): `sample_c` and `sample_c_lz` (§22.4.19, §22.4.20), the compare
+  of each texel before the filter, and the reference held to the format. For
+  a level past the last (step 110): a load of it reads 0 (§22.4.6) and its
+  sides are 0 (§22.4.14). For whole numbers and atomics (step 114): a number
+  past what a format holds is stored as the largest it does (§3.2.3.13), and
+  the atomics (§22.17.19 to §22.17.28): the format they ask for, that they
+  write nothing past an edge, and that what one returns there is undefined.
+  For a gather with offsets (step 120): the range of those of `gather4_po`
+  (§22.4.4), and that an offset comes before the address modes (§22.4.15).
+  For a view of no resource (step 122), read again on 2027-01-02: a load and
+  a sample where nothing is bound give 0 in every channel (§7.18.17, §22.4.6,
+  §22.4.15 to §22.4.20) and a size query 0 for the sides and the levels
+  (§22.4.14). That a store through one is discarded is Microsoft's reference
+  page of `ID3D12Device::CreateUnorderedAccessView`.
 - Use, for a pixel program run with its whole quad (`crates/shader/src`,
   docs/shader-draw-form.md §11.7): the input coverage is 0 on a pixel that
   runs only for its neighbours (§16.3.2), and the fine derivatives are the
@@ -351,7 +523,10 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   which, so a half-float NaN is refused (`memory::HALF_NAN`). That the
   console's buffer unit meets these rules is assumed, not checked on
   hardware. That a 32-bit channel is passed on unchanged is recalled, not
-  read in any source.
+  read in any source. For the packed formats (step 119), the same copy read
+  again on 2027-01-02: the floats of 11 and 10 bits, which have no sign, 5
+  bits of exponent and 6 and 5 of fraction, and denormals, infinities and NaNs
+  as a half float has (§3.1.6), and the bits of R10G10B10A2's channels.
 
 ## Khronos ARB_texture_compression_bptc specification (reference only)
 
@@ -459,9 +634,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   `FORMAT` field (7 bits at 19, read as the unified format; its legacy
   split is not used). The numbering of the unified formats
   (`memory::TYPED_FORMATS`) is the `BUF_FMT_*` names llvm-mc 18 prints for
-  gfx1030 (the LLVM entry above), not read from AMD; the RDNA 2 guide
-  below, whose buffer format table would confirm it, could not be fetched
-  again on 2026-12-07. Not read in any source, and so refused rather than
+  gfx1030 (the LLVM entry above); the RDNA 2 guide below gives the same
+  numbers (step 119). Not read in any source, and so refused rather than
   guessed: what a channel select of a missing channel gives
   (`memory::SELECT`), how an element not aligned to its channel size reads
   (`memory::UNALIGNED`), and how an element that straddles the stride or
@@ -510,7 +684,8 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   it plus its signed immediate in dwords, as a branch does (so a survey
   walks into that place), and writes the return address to its SDST;
   `S_SWAPPC_B64` jumps to the address in SSRC0 and writes the return
-  address to SDST; `S_SETPC_B64` jumps to the address in SSRC0. The
+  address to SDST; `S_SETPC_B64` jumps to the address in SSRC0;
+  `S_GETPC_B64` (step 112) gives the address of the instruction after it. The
   return address is the instruction after the call by the entries' words
   and the PC plus 4 by their pseudo-code. These agree for a one-dword
   call but not when a literal dword follows the instruction word, so a
@@ -525,6 +700,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   dword, and an out-of-range dword's read is not performed). The guide
   does not say what the register then holds; the zero is taken from the
   RDNA3 and RDNA4 guides below.
+- Use, for the typed buffer formats (`memory::TYPED_FORMATS`;
+  docs/shader-draw-form.md §12.4 step 119), the same copy read again on
+  2027-01-02: section 8.2.8's table of the data formats. Each number it gives
+  is the one llvm-mc prints. It leaves out 14 that llvm-mc and Mesa name (30
+  to 35, 37 to 42, 46 and 47), which are refused (`memory::FORMAT`). It does
+  not say where in the dword a packed format's channels lie.
 - Use, for the image accesses of `crates/wave` (`image.rs`;
   docs/shader-draw-form.md §12.4 step 84), the same copy fetched again on
   2027-01-01: section 8.2 (UNRM is set for loads and stores; the dmask of
@@ -538,10 +719,91 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   level, and the S#'s least level counts from it. For the level and the taps
   of an `image_sample` (step 90), the S#'s table again: what its limits, its
   biases, its mip filter, its anisotropy ratio and the bit that takes the
-  anisotropy off for one level do.
+  anisotropy off for one level do. For `IMAGE_SAMPLE_B` and `IMAGE_SAMPLE_L`
+  (step 98): sections 8.2.4 and 8.2.5 (where the address VGPRs hold the bias
+  and the level) and their opcode entries. For 1D, 3D and 2D array images
+  (step 102): the address VGPRs of each (sections 8.2.3 to 8.2.5), the T#'s
+  types, depth and first layer, and the S#'s clamp and filter along z. For
+  `IMAGE_SAMPLE_C_LZ` (step 107): section 8.2.5 (where the address VGPRs hold
+  the reference) and the S#'s compare function. For step 110: how 16-bit
+  coordinates are packed (table 41), where the level of `IMAGE_LOAD_MIP` is
+  (table 42), and its entry and that of `IMAGE_GET_RESINFO`. For the image
+  atomics (step 114): the dmask each takes, where its data is read and given
+  back (section 8.2.5), and the opcode entries. For step 120: which address
+  VGPR holds the offsets and their bits (section 8.2.5), and how 16-bit
+  results are packed (table 41). For cube maps (step 131): what names a face
+  and a place on it, with an S# and without (tables 42 and 43), the T#'s type,
+  depth and first layer (table 45), and the S#'s bit that keeps a filter on one
+  face (table 46).
+- Use, for waves of 32 lanes (`Wave64::wave`; docs/shader-draw-form.md
+  §12.4 step 88): sections 2.1, 3.3, 3.9 and 6.2.3 (a program is compiled
+  for one wave size; in a wave of 32 lanes the upper halves of EXEC and VCC
+  are not used, and EXECZ and VCCZ follow the lower ones; which operands are
+  lane masks), and the entries of `V_READLANE_B32`, `V_WRITELANE_B32` (the
+  lane modulo the wave's size), `V_MBCNT_HI_U32_B32` and the 32-bit
+  `S_*_SAVEEXEC` and `S_*_WREXEC`. The guide does not say what a read of
+  EXEC's upper half gives there, so it is refused (`access::EXEC_UPPER`).
 - Use, for `V_SIN_F32` and `V_COS_F32` (`crates/wave/src/float/turn.rs`;
   docs/shader-draw-form.md §12.4 step 92): their opcode entries, which give
   the unit of the input and the results of five values each.
+- Use, for half-float arithmetic (`crates/wave/src/half.rs`;
+  docs/shader-draw-form.md §12.4 step 113): the opcode entries of the `_F16`
+  opcodes it names and of the packed ones (sums, products and the fused
+  multiply-add are rounded once, by the round mode; the reciprocal, the root
+  and the power of two are within 0.51 units in the last place; the sine and
+  the cosine take turns), and the VOP3P fields (op_sel and neg_lo are the low
+  result's, op_sel_hi and neg_hi the high one's). The packed entries give no
+  precision: they are taken to round as the others.
+- Use, for the doubles (`crates/wave/src/double.rs`), the exchange and the
+  packed shifts (docs/shader-draw-form.md §12.4 step 121): the opcode entries
+  of `V_ADD_F64`, `V_CVT_F32_F64` (each half a unit in the last place),
+  `V_SWAP_B32`, `V_PK_LSHLREV_B16` and `V_PK_LSHRREV_B16`, and table 24 (the
+  round mode doubles share with half floats).
+- Use, for the output modifier (`float::Output` of `crates/wave`;
+  docs/shader-draw-form.md §12.4 step 97): section 6.2 (the three factors; a
+  result of -0 is made +0; ignored where the mode keeps denormals in results,
+  or where the IEEE bit is set).
+- Use, for docs/shader-draw-form.md §12.4 step 103: the `DS_*` entries of
+  section 12.13 (what each LDS atomic does and returns, and that the compare
+  value of `DS_CMPST_B32` comes first); section 8.1.4 (two 16-bit results to
+  a register); and sections 9.1 and 9.3.1 (a global access's two forms of
+  address, and its signed 12-bit offset). The guide calls the LDS atomics
+  unordered and gives no order of the lanes.
+- Use, for the small opcodes of docs/shader-draw-form.md §12.4 step 95: the
+  entries of the `S_CMPK_*` (which relations sign-extend the constant and
+  which zero-extend it), `V_BFI_B32`, `V_MED3_U32`, `V_MED3_I32`,
+  `V_PACK_B32_F16`, `V_FMAMK_F32`, `V_FMAAK_F32`, `V_FMA_LEGACY_F32` (a zero
+  times anything is 0), `V_FMA_MIXLO_F16` and `V_FMA_MIXHI_F16`, with what
+  `OP_SEL` and `OP_SEL_HI` select for the three mixed opcodes.
+- Use, for the opcodes of docs/shader-draw-form.md §12.4 step 101: the
+  entries of `V_CMP_CLASS_F32` and `V_CMPX_CLASS_F32` (the ten classes, in
+  the order of their bits), `V_CUBEID_F32`, `V_CUBESC_F32`, `V_CUBETC_F32`
+  and `V_CUBEMA_F32` (the axis taken of two equal ones, and each face's
+  signs), `V_CVT_PK_U8_F32`, `V_ALIGNBIT_B32`, `V_BFM_B32`, `S_BFM_B32`,
+  `S_ABS_I32`, `V_MUL_HI_I32`, `V_MUL_I32_I24`, `V_MUL_HI_I32_I24`, and the
+  16-bit and 64-bit shifts (how many bits of the count each reads). It does
+  not say whether the float mode makes a denormal a zero before its class is
+  read, nor how `V_CVT_PK_U8_F32` rounds or what a value outside 0 to 255
+  gives.
+- Use, for the integer compares of docs/shader-draw-form.md §12.4 step 115:
+  section 12.9's tables of compares (the conditions of `V_CMP_*` and
+  `V_CMPX_*` of the types `I16`, `U16`, `I64` and `U64`; a 16-bit type has no
+  `F` and no `T`), and section 6.2.1 (how a literal is made 64 bits).
+- Use, for the indexed moves of docs/shader-draw-form.md §12.4 step 116:
+  section 6.6's table of opcodes (what `V_MOVRELS_B32` and `V_MOVRELD_B32`
+  add M0 to) and sections 3.6.1 and 6.2.6 (what a VGPR number past those a
+  wave is given reads and writes).
+- Use, for the opcodes of docs/shader-draw-form.md §12.4 step 117: sections
+  6.9 and 13.3.9 (what DPP does to source 0, and to a lane whose source is
+  outside its row), section 12.13's entries of `DS_READ_U16`,
+  `DS_READ_U16_D16_HI`, `DS_WRITE_B16` and `DS_WRITE_B16_D16_HI`, and section
+  12.12's of `V_ALIGNBYTE_B32` and `V_ADD_NC_U16`. It takes
+  `V_ALIGNBYTE_B32`'s count of bytes from five bits, more than the two dwords
+  it shifts hold.
+- Use, for an export to `null` (docs/shader-draw-form.md §12.4 step 106):
+  sections 11.1, 11.2.1 and 12.17 (it sends no data, only it may enable no
+  channel, EXEC at an export with VM is which pixels are valid, and the last
+  export has DONE).
 - The sentence under LLVM llvm-mc above ("no AMD manual text or table was
   read or copied") is about `crates/rdna`'s tables and still holds for
   them.
@@ -582,6 +844,29 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   instruction where two active lanes write one dword is counted in
   `Wave64::lane_order_chosen`, and the shaders lowered from such programs
   are to count it as `Hatch::ShaderApproximate`.
+- Use, for the typed buffer formats (`memory::TYPED_FORMATS`;
+  docs/shader-draw-form.md §12.4 step 119), the same copy read again on
+  2027-01-02: its table of the data formats gives the numbers llvm-mc prints
+  for all 77, the 14 that the RDNA 2 guide leaves out among them.
+- Use, for the half floats of `crates/wave` (`input.rs`, `vector.rs`;
+  docs/shader-draw-form.md §12.4 step 85): section 10.4.2.1 and the opcode
+  entries of `V_INTERP_P1LL_F16` and `V_INTERP_P2_F16` (which operands are
+  half and which single floats, and how a word of the attribute is picked),
+  and those of `V_CVT_F16_F32`, `V_CVT_F32_F16` and `V_CVT_PKRTZ_F16_F32`
+  (the first follows the round mode, the last does not, and the first two
+  give and take half denormals).
+
+## Published methods
+
+- Rounding to odd: S. Boldo and G. Melquiond, "Emulation of a FMA and
+  correctly rounded sums: proved algorithms using rounding to odd", IEEE
+  Transactions on Computers 57(4), 2008. Use, for docs/shader-draw-form.md
+  §12.4 step 113: a value rounded to odd with at least two bits more than a
+  second rounding keeps is rounded by that one as the value itself would be.
+- The error of a sum: D. E. Knuth, "The Art of Computer Programming", volume
+  2, section 4.2.2. Use, for the same step: what rounding to nearest took
+  from a sum, found with four more sums. Both are used as methods; no text or
+  code of them is copied.
 
 ## AMD "RDNA3" and "RDNA4" Instruction Set Architecture reference guides (reference only)
 
@@ -589,8 +874,9 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   dated 15 August 2023, and the "RDNA4" Instruction Set Architecture
   Reference Guide, as AMD publishes them. Neither could be fetched again
   from this environment on 2026-12-08 (AMD's site answered with a page,
-  not the document), so no SHA-256 is recorded; record one when they are
-  next fetched.
+  not the document). The first was fetched on 2027-01-01 (SHA-256
+  `d87bdd09e85839e86c1374b5485f76c57cbb81a3bfbd4eb8a5ab197509151a72`); no
+  SHA-256 of the second is recorded; record one when it is next fetched.
 - Licence: not an open one. They are used as a reference for behaviour
   only: no text, table or pseudo-code of them is copied, and the rules
   are written in this project's own words and code.
@@ -602,6 +888,26 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   out-of-range dwords of a load read zero, and a partly out-of-range
   load's in-range dwords read as usual). The RDNA 2 guide above does not
   contradict this; the zero is counted as `Hatch::ScalarLoadPastBoundZero`.
+- Use, for the mixed opcodes of `crates/wave/src/mix.rs` and
+  `v_pack_b32_f16` (docs/shader-draw-form.md §12.4 step 95), the "RDNA3"
+  guide alone: that a half result is the single-float sum rounded again,
+  that a source not read as a half float is 32 bits read as a single one
+  (section 7.5's table of `OP_SEL`), and that an inline constant read as a
+  half float is in the low word. This generation's guide above says the
+  first two less plainly and does not contradict them. It does not say what
+  the constant's high word then holds; this one says zeros, and that read is
+  refused.
+- Use, for docs/shader-draw-form.md §12.4 step 103: section 9.3.1 of each
+  (how a typed buffer load rounds to 16 bits) and section 12.5.1 of each (the
+  lanes of an LDS atomic run in no stated order, one at a time); and the
+  "RDNA3" guide's `BUFFER_LOAD_D16_FORMAT_X` and `_XYZ` (the last high half is
+  kept). Its LDS compare-store takes its data registers the other way round
+  from this generation's, whose guide is followed.
+- Use, for docs/shader-draw-form.md §12.4 step 117, the "RDNA3" guide alone:
+  section 7.7.1's table of what a DPP16 lane with an EXEC bit of 0 at its
+  source does (with FI 0 and no bound control it writes nothing). Section
+  13.3.9 of this generation's guide says only that FI 0 reads such a source
+  as zero.
 
 ## AMD "Graphics Core Next Architecture, Generation 3" reference guide (reference only)
 

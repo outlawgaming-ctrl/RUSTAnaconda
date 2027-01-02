@@ -1,10 +1,13 @@
 use super::*;
-use crate::{lower, lower_lane, Launch, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
+use crate::emit::typed_constants;
+use crate::{
+    lower, lower_lane, Launch, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
+};
 use anaconda_rdna::{decode_wave, Wave};
 use anaconda_wave::memory::ADD_TID;
 use anaconda_wave::memory::{DESCRIPTOR, NOT_GIVEN, OOB_MODE, STRADDLES, SWIZZLED};
 use anaconda_wave::store::{ATOMIC_RETURN, READ_ONLY, SHARED_BARRIER};
-use anaconda_wave::{Error, Refusal, Wave64};
+use anaconda_wave::{Error, Refusal, Wave64, VGPRS};
 
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
@@ -45,13 +48,14 @@ fn refusals(lowered: &Lowered) -> Vec<Refusal> {
 }
 
 #[test]
-fn a_write_is_lowered_in_a_compute_program_and_stops_in_every_other_form() {
+fn a_write_is_lowered_in_a_compute_program_and_stops_in_every_read_only_form() {
     for words in [STORE_X2, STORE_IDX_X4, ADD_GLC, SMIN_GLC, CMPSWAP_GLC] {
         let program = program(&words);
         let compute = lower_compute(&program, STEP_LIMIT);
         assert!(!refusals(&compute).contains(&READ_ONLY), "{words:#x?}");
         assert_eq!(compute.approximations().len(), 1, "the lane order");
-        // The wave and draw forms and a mesh wave stop by name, as the
+        // The wave form, a draw form not lowered to store and a mesh wave
+        // stop by name, as the
         // interpreter refuses a write in a wave whose memory is read-only.
         let wave = lower(&program, STEP_LIMIT);
         let lane = lower_lane(&program, STEP_LIMIT);
@@ -177,7 +181,8 @@ fn a_wide_entry_declares_and_reaches_the_eighth_region_and_the_default_none_past
         !hlsl.contains("third_index"),
         "the default's reads are not kept"
     );
-    assert!(wide.program.starts_with(crate::PRELUDE_WIDE));
+    let prelude = crate::PRELUDE_WIDE.strip_suffix(crate::PRELUDE_REST);
+    assert!(wide.program.starts_with(prelude.unwrap()));
     let entry = wide.compute_waves(GROUP_THREADS).unwrap();
     assert!(entry.contains("RWByteAddressBuffer memory7 : register(u9);"));
     assert_eq!(wide.memory_regions(), COMPUTE_REGIONS);
@@ -220,11 +225,18 @@ fn the_wide_and_default_entries_agree_on_what_a_dispatch_shares() {
         let (tables, _) = tables.split_once("\nuint2 shape_").unwrap();
         tables.to_string()
     };
+    // The form is chosen by the bytes of the cases, so they are the same.
+    let cases = |lowered: &Lowered| {
+        let (_, cases) = lowered.program.split_once("\nuint2 shape_").unwrap();
+        let (cases, _) = cases.split_once(crate::RUN_HEAD).unwrap();
+        cases.to_string()
+    };
     for (n, words) in programs.iter().enumerate() {
         let default = lower_compute(words, STEP_LIMIT);
         let wide = lower_compute_wide(words, STEP_LIMIT);
         let tables = shape_tables(&default);
         assert_eq!(tables, shape_tables(&wide), "{words:#x?}");
+        assert_eq!(cases(&wide), cases(&default), "{words:#x?}");
         assert_eq!(tables.contains("shape_args["), n == programs.len() - 1);
         assert_eq!(wide.stops(), default.stops(), "{words:#x?}");
         assert_eq!(wide.layout.wave_dwords(), default.layout.wave_dwords());
@@ -342,6 +354,40 @@ fn an_lds_program_declares_its_groupshared_lds_once_and_counts_the_size_assumed(
 }
 
 #[test]
+fn an_lds_atomic_adds_its_function_once_and_counts_where_the_lane_order_shows() {
+    use anaconda_wave::lds::{PAST_SIZE, UNALIGNED, UNWRITTEN};
+    // (words, whether what it leaves hangs on the order of the lanes)
+    let atomics: [(&str, [u32; 2], bool); 6] = [
+        ("ds_add_u32", [0xd800_0000, 0x0000_0401], false),
+        ("ds_add_u32", [0xd800_0000, 0x0000_0401], false),
+        ("ds_add_rtn_u32", [0xd880_0000, 0x0500_0401], true),
+        ("ds_max_u32", [0xd820_0004, 0x0000_0401], false),
+        ("ds_wrxchg_rtn_b32", [0xd8b4_0000, 0x0600_0401], true),
+        ("ds_cmpst_b32", [0xd840_0000, 0x0005_0401], true),
+    ];
+    let words: Vec<u32> = atomics.iter().flat_map(|(_, words, _)| *words).collect();
+    let lowered = lower_compute(&program(&words), STEP_LIMIT);
+    let own = own_text(&lowered);
+    for name in ["add", "umax", "swap", "cmpswap"] {
+        let declared = format!("uint lds_{name}(uint index, uint value, uint compare)");
+        assert_eq!(own.matches(&declared).count(), 1, "{name}");
+    }
+    let ordered = atomics.iter().filter(|(.., ordered)| *ordered);
+    let names: Vec<&str> = ordered.map(|(name, ..)| *name).collect();
+    assert_eq!(lowered.approximations(), names);
+    assert_eq!(
+        refusals(&lowered),
+        [UNALIGNED, PAST_SIZE, UNWRITTEN].repeat(atomics.len())
+    );
+    // FXC does not finish a program that calls one function both with its
+    // result and without (found on a software adapter).
+    let kept = own.matches("lane_result[lane] = lds_").count();
+    assert_eq!(kept, atomics.len(), "{own}");
+    // One host thread runs the group's waves in turn, so plain code does.
+    assert!(!own.contains("Interlocked"));
+}
+
+#[test]
 fn an_lds_access_refused_whatever_the_wave_holds_stops_every_wave() {
     let lowered = lower_compute(&program(&LDS_SAME_OFFSETS), STEP_LIMIT);
     assert_eq!(refusals(&lowered), [anaconda_wave::lds::SAME_OFFSETS]);
@@ -370,15 +416,19 @@ fn a_compute_entry_without_lds_or_barrier_is_what_it_was() {
 }
 
 /// [`a_compute_entry_without_lds_or_barrier_is_what_it_was`]'s digest,
-/// moved only by the prelude's 24-bit multiply (step 37) and by the
-/// group's number taken from its place in the dispatch (step 82), which
-/// changes those lines of the launch alone; step 61's launch test is the
-/// draw entries' alone. A default entry is given three regions, as before
-/// step 46; only a wide one ([`lower_compute_wide`]) is given more. Then
-/// moved by the launch block's offsets after its images (step 87), and by
-/// the sine and the cosine in the prelude and their constants (step 92), the
-/// texts diffed to differ in those lines alone.
-const PINNED_ENTRIES: u64 = 15_989_640_607_660_397_015;
+/// moved only by the prelude's 24-bit multiply (step 37) and by the group's
+/// number taken from its place in the dispatch (step 82), which changes
+/// those lines of the launch alone; step 61's launch test is the draw
+/// entries' alone. A default entry is given three regions, as before step
+/// 46; only a wide one ([`lower_compute_wide`]) is given more. Then moved
+/// by the launch block's offsets after its images (step 87), by step 85's
+/// half floats (the prelude's helpers and the half rounding's dword, which
+/// moves each state offset after it), by the sine and the cosine in the
+/// prelude and their constants (step 92), by the prelude's small opcodes of
+/// step 95, by its output modifier and that one's constant (step 97) and by
+/// its opcodes of steps 101, 113, 115, 117 and 121, the texts diffed to differ
+/// in those lines alone.
+const PINNED_ENTRIES: u64 = 2_498_126_514_990_469_039;
 
 #[test]
 fn a_group_entry_launches_each_wave_and_runs_them_from_barrier_to_barrier() {
@@ -449,9 +499,11 @@ fn the_compute_entry_gives_the_numbers_the_form_asks_for() {
     // v_mov_b32 v1, v2: the program names v1 and v2, not v0.
     let program = [0x7e02_0302, ENDPGM];
     let form = |threads, thread_numbers, group_numbers| GroupForm {
+        wave: Wave::Wave64,
         threads,
         thread_numbers,
         group_numbers,
+        vgprs: VGPRS,
     };
     let lowered = lower_compute(&program, STEP_LIMIT);
     let vgpr = |n| lowered.layout.first(Slot::Vgpr(n)).unwrap();
@@ -517,6 +569,54 @@ fn the_compute_entry_launches_a_partial_groups_lanes_only() {
     }
 }
 
+/// What this proves (§12.4 step 88): an entry of waves of 32 lanes holds
+/// and launches 32 lanes a wave, as many waves a group as its threads
+/// take, and is made for no other size.
+#[test]
+fn an_entry_of_waves_of_32_lanes_holds_and_launches_32_lanes_a_wave() {
+    // v_mov_b32 v1, v0, then v_readlane_b32 s5, v0, 33: a lane instruction
+    // and one that reads across lanes, both of which a wave not launched
+    // whole tests or refuses.
+    let program = [0x7e02_0300, 0xd760_0005, 0x0001_4300, ENDPGM];
+    let lowered = lower_compute_sized(&program, Wave::Wave32, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+    assert_eq!(lowered.stops(), []);
+    assert_eq!(lowered.layout.lanes(), 32);
+    assert_eq!(lowered.layout.wave_dwords(), SLOTS + 2 * 32, "v0 and v1");
+    let form = |threads: usize| GroupForm {
+        wave: Wave::Wave32,
+        ..threads.into()
+    };
+    let entry = |threads| lowered.compute_waves(form(threads)).unwrap();
+    for constant in ["LANES = 32u", "HELD = 32u", "LAUNCHED_HIGH = 0u"] {
+        assert!(entry(1).contains(&format!("static const uint {constant};")));
+    }
+    assert!(!entry(1).contains("if (outside_launched())"));
+    for (threads, waves, exec) in [
+        (1, 1, 1),
+        (32, 1, u32::MAX),
+        (33, 2, 1),
+        (72, 3, 0xff),
+        (256, 8, u32::MAX),
+        (1024, 32, u32::MAX),
+    ] {
+        let hlsl = entry(threads);
+        let has = |name: &str, value: u32| {
+            hlsl.contains(&format!("static const uint {name} = {value}u;"))
+        };
+        assert!(has("LAUNCH_EXEC_LOW", exec) && has("LAUNCH_EXEC_HIGH", 0));
+        assert_eq!(has("GROUP_WAVES", waves), waves > 1, "{threads} threads");
+        // No wave before the last has an upper half either.
+        assert!(hlsl.contains("st(EXEC + 1u, LAUNCH_EXEC_HIGH);"), "{hlsl}");
+    }
+    assert_eq!(
+        lowered.compute_waves(form(1025)),
+        Err(DrawError::GroupThreads(1025))
+    );
+    assert_eq!(lowered.compute_waves(32), Err(DrawError::WaveSize(32)));
+    let wide = lower_compute(&program, STEP_LIMIT);
+    assert_eq!(wide.compute_waves(form(32)), Err(DrawError::WaveSize(64)));
+}
+
 /// `buffer_store_dword v4, off, s[0:3], s4 offset:8`: the plain form.
 const STORE_PLAIN_S4: [u32; 2] = [0xe070_0008, 0x0400_0400];
 /// `buffer_atomic_add v4, off, s[0:3], s4 glc`.
@@ -565,16 +665,25 @@ fn an_sgpr_offset_is_added_and_its_range_agreement_checked_last() {
 }
 
 #[test]
-fn a_few_typed_stores_share_their_functions_by_what_they_compile_to() {
-    let least = crate::COMPUTE_SHARE_LEAST_BYTES / crate::TYPED_STORE_CASE_BYTES;
-    let shares = |stores: usize| {
-        let lowered = lower_compute(&program(&STORE_FORMAT_IDX.repeat(stores)), STEP_LIMIT);
+fn a_few_typed_accesses_share_their_functions_by_what_they_compile_to() {
+    let shares = |words: &[u32], count: usize| {
+        let lowered = lower_compute(&program(&words.repeat(count)), STEP_LIMIT);
         let own = own_text(&lowered);
         assert!(own.len() < crate::COMPUTE_SHARE_LEAST_BYTES, "small text");
         own.contains("shape_args[")
     };
-    assert!(shares(least));
-    assert!(!shares(least - 1));
+    // A store of the descriptor's format compiles to more than twice one of
+    // the instruction's (§12.4 step 119).
+    for (words, least) in [
+        (STORE_FORMAT_IDX, 4),
+        (TSTORE_8_8_UNORM, 8),
+        (LOAD_FORMAT, 8),
+    ] {
+        assert!(shares(&words, least), "{words:x?}");
+        assert!(!shares(&words, least - 1), "{words:x?}");
+    }
+    // A load of the instruction's format counts as its text.
+    assert!(!shares(&TLOAD_8_8_UNORM, 8) && !shares(&TLOAD_PACKED, 8));
 }
 
 #[test]
@@ -607,20 +716,19 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     );
     let own = own_text(&lowered);
     assert_eq!(own.matches("uint typed_store(").count(), 1, "{own}");
-    assert_eq!(own.matches("uint half_candidate(").count(), 1);
     // Its lanes' codes follow the select refusal, 7.
     assert!(own.contains("refused = 7u + got;"), "{own}");
     assert!(!own.contains("refused = 4u + got;"));
     assert!(own.contains("count > 4u ? 6u : in_order ? 0u : 7u"));
     assert!(own.contains("(typed_base(0u).z != 0u ? 0u : indexed_refusal(0u))"));
-    assert!(own.contains("typed_store(0u, facts, (typed_base(0u).z == 0u), 0u, "));
+    assert!(own.contains("packed_typed_store(0u, facts, (typed_base(0u).z == 0u), 0u, "));
     // The selects in order, x y z w from the lowest field, as whole
     // fields against whole patterns.
     assert!(own.contains("count == 3u ? 0x1ffu : 0xfffu)) == (count == 1u ? 0x4u : count == 2u ? 0x2cu : count == 3u ? 0x1acu : 0xfacu)"));
     assert!(own.contains("count > 1u ? 6u : in_order ? 0u : 7u"));
     // The checks run first, the writes after, each lane through the same
     // function; the writes are typed_write's, apart from it.
-    let checking = own.find("uint got = typed_store(").unwrap();
+    let checking = own.find("uint got = packed_typed_store(").unwrap();
     let writing = own
         .find("if (got == 0u)\n{\ntyped_write(places, values, masks);\n}")
         .unwrap();
@@ -658,6 +766,128 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     let wave = lower(&program(&STORE_FORMAT_IDX), STEP_LIMIT);
     assert_eq!(refusals(&wave)[0], READ_ONLY);
     assert!(!own_text(&wave).contains("typed_store("));
+}
+
+/// `buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen`, and the same by
+/// `tbuffer_load_format_xy` in `BUF_FMT_8_8_UNORM`, `_xyzw` in
+/// `BUF_FMT_10_10_10_2_UNORM` and `_x` in `BUF_FMT_8_SSCALED`.
+const LOAD_FORMAT: [u32; 2] = [0xe00c_1000, 0x8000_0401];
+const TLOAD_8_8_UNORM: [u32; 2] = [0xe871_1000, 0x8000_0401];
+const TLOAD_PACKED: [u32; 2] = [0xe963_1000, 0x8000_0401];
+const TLOAD_SCALED: [u32; 2] = [0xe820_1000, 0x8000_0401];
+/// `tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0
+/// format:[BUF_FMT_2_10_10_10_UINT] offen`.
+const TSTORE_PACKED: [u32; 2] = [0xe9b7_1000, 0x8000_0401];
+
+/// The texts of typed accesses in formats the prelude reads itself are as
+/// they were (§12.4 step 119): only an access that may meet a packed or a
+/// scaled format adds the helpers, and the formats to the table, once.
+#[test]
+fn only_a_typed_access_that_may_meet_a_packed_format_holds_its_helpers() {
+    let plain = typed_constants(false);
+    let loads: [(&[u32], bool); 4] = [
+        (&LOAD_FORMAT, true),
+        (&TLOAD_8_8_UNORM, false),
+        (&TLOAD_PACKED, true),
+        (&TLOAD_SCALED, true),
+    ];
+    let stores: [(&[u32], bool); 3] = [
+        (&STORE_FORMAT_IDX, true),
+        (&TSTORE_8_8_UNORM, false),
+        (&TSTORE_PACKED, true),
+    ];
+    let all = loads.map(|(words, packed)| (words, packed, false));
+    let all = all
+        .into_iter()
+        .chain(stores.map(|(words, packed)| (words, packed, true)));
+    for (words, packed, stores) in all {
+        let lowered = lower_compute(&program(&words.repeat(2)), STEP_LIMIT);
+        let own = own_text(&lowered);
+        let count = |text: &str| own.matches(text).count();
+        let once = usize::from(packed);
+        assert_eq!(count("uint packed_lane("), once, "{words:x?}");
+        let of_store = usize::from(packed && stores);
+        assert_eq!(count("uint packed_typed_store("), of_store, "{words:x?}");
+        let called = [
+            ("uint got = packed_lane(", packed && !stores),
+            ("uint got = typed_lane(", !packed && !stores),
+            ("uint got = packed_typed_store(", packed && stores),
+            ("uint got = typed_store(", !packed && stores),
+        ];
+        for (call, is) in called {
+            assert_eq!(count(call) > 0, is, "{words:x?}: {call}");
+        }
+        assert_eq!(lowered.head.contains(&plain), !packed, "{words:x?}");
+        let constants = typed_constants(packed);
+        assert!(lowered.head.contains(&constants), "{words:x?}");
+    }
+    // A program of no typed access at all holds the table too, as it was.
+    let none = lower_compute(&program(&[]), STEP_LIMIT);
+    assert!(none.head.contains(&plain));
+}
+
+/// `buffer_load_format_d16_xyz v[4:5], v1, s[0:3], 0 offen`.
+const LOAD_D16_XYZ: [u32; 2] = [0xe208_1000, 0x8000_0401];
+/// `buffer_store_format_d16_xyz v[4:5], v1, s[0:3], 0 offen`.
+const STORE_D16_XYZ: [u32; 2] = [0xe218_1000, 0x8000_0401];
+
+#[test]
+fn a_d16_form_packs_its_halves_and_adds_its_helpers_once() {
+    let declared = ["uint typed_narrowed(", "uint typed_widened("];
+    let once = |text: &str| declared.map(|helper| text.matches(helper).count()) == [1, 1];
+    let loads = lower_compute(&program(&LOAD_D16_XYZ.repeat(2)), STEP_LIMIT);
+    let own = own_text(&loads);
+    assert!(once(own), "{own}");
+    let [x, y, z] = [0, 1, 2].map(|j| format!("typed_narrowed(typed_dwords[{j}], facts)"));
+    let first = format!("lane_loaded[0u * HELD + lane] = {x} | ({y} << 16u);");
+    assert_eq!(own.matches(&first).count(), 2, "{own}");
+    // The third result takes v5's low half, and its high half is v5's own.
+    let second = format!("lane_loaded[1u * HELD + lane] = {z} | (ld(");
+    assert_eq!(own.matches(&second).count(), 2, "{own}");
+    assert_eq!(own.matches("u + lane) & 0xffff0000u);").count(), 2);
+    assert!(!own.contains("lane_loaded[2u * HELD + lane] = "));
+    assert_eq!(loads.approximations(), ["buffer_load_format_d16_xyz"; 2]);
+    // 16-bit scaled channels have no facts for it (§12.4 step 119).
+    let facts = "d16_loaded(TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS])";
+    assert!(own.contains(&format!("uint facts = {facts};")), "{own}");
+
+    let stores = lower_compute(&program(&STORE_D16_XYZ.repeat(2)), STEP_LIMIT);
+    let own = own_text(&stores);
+    assert!(once(own), "{own}");
+    for shift in ["0u) & 0xffffu), facts)", "16u) & 0xffffu), facts)"] {
+        assert!(own.contains(&format!("u + lane) >> {shift}")), "{own}");
+    }
+    // The 32-bit forms are as they were.
+    let wide = lower_compute(&program(&STORE_FORMAT_IDX), STEP_LIMIT);
+    assert!(!own_text(&wide).contains("typed_widened"));
+}
+
+/// `global_load_dwordx2 v[4:5], v1, s[2:3] offset:-8` and
+/// `global_load_dword v4, v[1:2], off offset:16`.
+const GLOBAL_X2_BACK: [u32; 2] = [0xdc34_8ff8, 0x0402_0001];
+const GLOBAL_PAIR: [u32; 2] = [0xdc30_8010, 0x047d_0001];
+
+#[test]
+fn a_global_load_adds_its_signed_offset_as_one_64_bit_number() {
+    let words = [GLOBAL_X2_BACK, GLOBAL_PAIR].concat();
+    let program = program(&words);
+    for lowered in [
+        lower_compute(&program, STEP_LIMIT),
+        lower(&program, STEP_LIMIT),
+    ] {
+        assert_eq!(refusals(&lowered), [NOT_GIVEN; 2]);
+        assert!(lowered.approximations().is_empty());
+        let own = own_text(&lowered);
+        assert!(
+            own.contains("uint2 offset = add_pair(add_pair(pair(2u), ld("),
+            "{own}"
+        );
+        assert!(
+            own.contains("+ lane)), 4294967288u) + uint2(0u, 4294967295u);"),
+            "{own}"
+        );
+        assert!(own.contains("+ lane)), 16u) + uint2(0u, 0u);"), "{own}");
+    }
 }
 
 /// `image_gather4_l v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1
@@ -758,16 +988,39 @@ fn a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries() {
     assert_eq!(crate::tests::digest(&all), PINNED_DRAW_ENTRIES, "{all}");
 }
 
+#[test]
+fn a_wide_entry_is_what_it_was_before_wide_mesh_waves() {
+    // A store, an atomic and a load: a whole wide entry, prelude and memory
+    // declarations included, pinned before step 86 so that no compiled wide
+    // entry is compiled again for it. Moved only by step 87: the launch
+    // block's offsets after its images and the zeroed array of the load,
+    // and by steps 85, 92, 95, 97, 101, 113, 115, 117 and 121 as
+    // [`PINNED_ENTRIES`], the texts diffed to differ in those lines alone;
+    // and by step 123: its three constants, the table of learned commits
+    // with its search and call, and the comments beside them. With those
+    // taken out again the text had the digest before. Step 134 moved that
+    // table's lines again, which draws share, and has the address reported
+    // forgotten at each step and at any other stop; no run was between.
+    let words = program(&[&STORE_X2[..], &ADD_GLC, &SCALAR_X2].concat());
+    let wide = lower_compute_wide(&words, STEP_LIMIT);
+    let entry = wide.compute_waves(GROUP_THREADS).unwrap();
+    assert_eq!(
+        crate::tests::digest(&entry),
+        14_087_624_019_674_563_976,
+        "{entry}"
+    );
+}
+
 /// [`a_draw_entry_and_a_mesh_entry_are_what_they_were_before_wide_entries`]'s
 /// digest, computed on the text before step 46: no draw or mesh entry
 /// changed with the wide compute entries. Moved only by the draw entry's
-/// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`,
-/// the text diffed to differ in that alone), and as [`PINNED_ENTRIES`] by
-/// steps 87 and 92.
-const PINNED_DRAW_ENTRIES: u64 = 306_182_673_682_480_042;
+/// launch test of step 61 (`RUN_UNLESS_LIMITED` in place of `run();`),
+/// and as [`PINNED_ENTRIES`] by steps 87, 85, 92, 95, 97, 101, 113, 115, 117
+/// and 121, the text diffed each time to differ in that alone.
+const PINNED_DRAW_ENTRIES: u64 = 16_150_145_201_500_477_747;
 
 #[test]
-fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_other_entry_does() {
+fn a_wide_entry_reports_the_address_it_missed_after_the_stop_slots_and_a_default_one_none() {
     // Step 56: one program alone and one whose group runs together (a
     // barrier), each in its wide and default entry.
     let alone = [&STORE_X2[..], &ADD_GLC].concat();
@@ -782,7 +1035,6 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         for line in [
             flag.as_str(),
             "static uint2 missed = uint2(0u, 0u);",
-            "missed = address;",
             "void report_miss()",
             "InterlockedCompareExchange(stops[STOP_MISS_FLAG], 0u, 1u, was);",
             "stops[STOP_MISS_FLAG + 2u] = missed.y;",
@@ -793,29 +1045,15 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         assert_eq!(entry.matches("report_miss()").count(), 2);
         let called = entry.rfind("report_miss();").unwrap();
         if grouped {
-            // The group's waves share the static: cleared before each run,
-            // reported right after the run that stopped, before a later
-            // wave's run can overwrite it.
-            assert_eq!(
-                entry.matches("missed_set = 0u;").count(),
-                2,
-                "declared, cleared"
-            );
-            let cleared = entry.rfind("missed_set = 0u;").unwrap();
-            let run = "run();";
-            let ran = cleared + entry[cleared..].find(run).unwrap();
+            // The group's waves share the static: reported right after the
+            // run that stopped, before a later wave's run clears it.
+            let ran = entry.rfind("run();").unwrap();
             assert!(ran < called, "{entry}");
-            assert!(!entry[ran + 1..called].contains(run), "{entry}");
-            assert!(entry.contains("if (after != ENDED && after != AT_BARRIER)"));
         } else {
             // After the wave's stop is counted.
             assert!(entry.rfind("count_stop();").unwrap() < called, "{entry}");
-            assert_eq!(
-                entry.matches("missed_set = 0u;").count(),
-                1,
-                "declared only"
-            );
         }
+        reports_what_stopped_it(&entry, wide.stops());
         assert_eq!(wide.miss_dwords(), MISS_DWORDS);
         let default = lower_compute(&words, STEP_LIMIT);
         let entry = default.compute_waves(GROUP_THREADS).unwrap();
@@ -825,6 +1063,103 @@ fn a_wide_entry_reports_its_last_missed_address_after_the_stop_slots_and_no_othe
         assert_eq!(default.miss_dwords(), 0);
     }
     assert_eq!(MISS_DWORDS, 3, "a flag, then the address's two halves");
+}
+
+/// That `fxc`, what FXC reads of an entry that learns, holds neither the table
+/// nor its list: of them only the function that asks, which finds nothing
+/// there, and its one call.
+pub(crate) fn holds_no_table(fxc: &str) {
+    let code = fxc.lines().filter(|line| !line.starts_with("//"));
+    let named: Vec<_> = code.filter(|line| line.contains("learned")).collect();
+    assert_eq!(named.len(), 2, "{named:?}");
+    assert!(named.iter().all(|line| line.contains("learned_or_missed(")));
+}
+
+/// The lines of `text` that only shader model 6 reads, and the others, a line
+/// each with no space before it.
+pub(crate) fn guarded(text: &str) -> (String, String) {
+    let (mut guarded, mut fxc) = (String::new(), String::new());
+    let mut inside = false;
+    for line in text.lines() {
+        match line.trim() {
+            "#if __SHADER_TARGET_MAJOR >= 6" => inside = true,
+            "#endif" => inside = false,
+            line => {
+                let to = if inside { &mut guarded } else { &mut fxc };
+                to.extend([line, "\n"]);
+            }
+        }
+    }
+    assert!(!inside);
+    (guarded, fxc)
+}
+
+/// Step 134: that `entry`, one that learns whose stop table is `stops`,
+/// reports the address that stopped its wave: each step clears the one
+/// before's, only the first in it is kept, one past a buffer's bound is not,
+/// and a stop for anything but [`NOT_GIVEN`] reports none.
+pub(crate) fn reports_what_stopped_it(entry: &str, stops: &[Stop]) {
+    let lines: Vec<_> = entry.lines().map(str::trim).collect();
+    let at = |line: &str| lines.iter().position(|&l| l == line).unwrap();
+    let run = at("[fastopt] while (stop == RUNNING)");
+    assert_eq!(lines[run + 1..run + 3], ["{", "missed_set = 0u;"]);
+    let missed = at("missed = address;");
+    assert_eq!(
+        lines[missed - 2],
+        "if (dword.y == 0u && missed_set == 0u)",
+        "and no other line sets it"
+    );
+    assert_eq!(entry.matches("missed = address;").count(), 1);
+    for within in [
+        "mem_dword_in(byte_address(buffer.xy, at), buffer_holds(buffer, at, DWORD_BYTES));",
+        "mem_dword_in(at.xy, at.z == RANGE_IN);",
+        "missed_set = within ? missed_set : before;",
+    ] {
+        assert_eq!(entry.matches(within).count(), 1, "{within}");
+    }
+    let report = &lines[at("void report_miss()")..];
+    let report = &report[..report.iter().position(|&l| l == "}").unwrap()];
+    let cases = report.iter().filter_map(|line| line.strip_prefix("case "));
+    let statuses: Vec<usize> = cases
+        .map(|status| status.trim_end_matches("u:").parse().unwrap())
+        .collect();
+    let slots: Vec<_> = statuses.iter().map(|n| FIRST_REASON_SLOT + n - 1).collect();
+    assert_eq!(slots, crate::not_given_stop_slots(stops));
+}
+
+#[test]
+fn a_wide_entrys_learned_commits_and_their_call_stand_where_fxc_does_not_read_them() {
+    // Step 123: FXC refuses an array of buffers indexed by a lane's value,
+    // so the declaration, the search and its one call are for shader model
+    // 6 alone; what stays names neither.
+    let words = program(&[&STORE_X2[..], &ADD_GLC].concat());
+    let entry = |lowered: Lowered| lowered.compute_waves(GROUP_THREADS).unwrap();
+    let text = entry(lower_compute_wide(&words, STEP_LIMIT));
+    assert!(text.contains(&format!(
+        "static const uint LAUNCH_LEARNED = {}u;",
+        launch_region(COMPUTE_REGIONS) + 2
+    )));
+    assert!(text.contains(&format!(
+        "static const uint LEARNED_MOST = {COMPUTE_LEARNED}u;"
+    )));
+    let (guarded, fxc) = guarded(&text);
+    for line in [
+        "ByteAddressBuffer learned[LEARNED_MOST] : register(t0, space1);",
+        "uint2 learned_dword(uint2 address)",
+        "[loop] for (uint by = LEARNED_MOST / 2u; by > 0u; by >>= 1u)",
+        // A header past the count is read from the list's start.
+        "return launch[LAUNCH_LEARNED + at];",
+        "uint header = at < count ? 1u + at * REGION_DWORDS : 0u;",
+        "uint found = count != 0u ? 1u + last * REGION_DWORDS : 0u;",
+        "learned[NonUniformResourceIndex(last)].Load(index * DWORD_BYTES);",
+        "dword = learned_dword(address);",
+    ] {
+        assert!(guarded.contains(line), "{line}");
+    }
+    holds_no_table(&fxc);
+    let default = entry(lower_compute(&words, STEP_LIMIT));
+    assert!(!default.contains("learned") && !default.contains("#if"));
+    assert!(!default.contains("LEARNED"));
 }
 
 #[test]

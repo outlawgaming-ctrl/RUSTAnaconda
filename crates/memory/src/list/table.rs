@@ -44,7 +44,7 @@
 
 use super::indirect::{Argument, ViewWrite, Writer};
 use super::replay::{groups_in_all, may_be_shown, FirstDispatches, FirstMeshIndirects};
-use super::view::{BufferView, DESCRIPTOR_BYTES};
+use super::view::{descriptor_bytes, BufferView, DESCRIPTOR_BYTES};
 use super::{
     u32_at, Bound, Command, ComputeForm, ProgramSlots, ProgramWrites, Recording,
     MESH_ARGUMENT_BYTES, WORD_BYTES,
@@ -65,10 +65,11 @@ pub const DESCRIPTORS_READ: usize = 8;
 /// The bytes read of each table by default.
 pub const TABLE_READ_BYTES: u64 = (DESCRIPTORS_READ * DESCRIPTOR_BYTES) as u64;
 
-/// The most descriptors read of one table, 8 KiB: a program whose rows
+/// The most descriptors read of one table, 16 KiB: a program whose rows
 /// name a slot past them has that slot left unread, logged once a program
-/// (docs/shader-draw-form.md §12.4 step 41).
-pub const SLOTS_READ_MOST: usize = 256;
+/// (docs/shader-draw-form.md §12.4 steps 41 and 135). The highest slot seen
+/// named is 260; a table is read only as far as its program names.
+pub const SLOTS_READ_MOST: usize = 512;
 
 /// How many descriptors the queue reads of the table at root parameter
 /// `index` for a dispatch whose program kept `slots` on its recording:
@@ -307,17 +308,26 @@ impl WriteTargets {
     /// name the buffer the title's GPU writes through it. A texture's view
     /// is noted as not served too, though its T# is written: the T# does
     /// not say that it is written (docs/shader-draw-form.md §12.4 step 83).
-    /// "Not served" below holds both.
+    /// "Not served" below holds both. A served one takes away the note of
+    /// either kind, as [`Self::read_view_created`]'s does: only the last view
+    /// created there is in the descriptor (step 122).
     // Every unserved descriptor copy notes its destinations here too, so
     // a copy of an unserved descriptor is unserved where it lands
     // (§12.4 step 40). shortcut: a copy into no heap the device made
     // notes only its first destination; upgrade when copies are served.
     pub fn view_created(&mut self, descriptor: u64, served: bool) {
         if served {
-            self.unserved_views.remove(&descriptor);
+            self.served(descriptor);
         } else {
             self.unserved_views.insert(descriptor);
         }
+    }
+
+    /// Takes away what was noted of the view that `descriptor` held before
+    /// the one now made there.
+    fn served(&mut self, descriptor: u64) {
+        self.unserved_views.remove(&descriptor);
+        self.unserved_reads.remove(&descriptor);
     }
 
     /// Notes a buffer or shader-resource view creation into the
@@ -330,7 +340,7 @@ impl WriteTargets {
     // copies are noted through view_created.
     pub fn read_view_created(&mut self, descriptor: u64, served: bool) {
         if served {
-            self.unserved_reads.remove(&descriptor);
+            self.served(descriptor);
         } else {
             self.unserved_reads.insert(descriptor);
         }
@@ -341,6 +351,12 @@ impl WriteTargets {
     fn unserved_in(&self, base: u64, bytes: u64) -> bool {
         let end = base.saturating_add(bytes);
         self.unserved_views.range(base..end).next().is_some()
+    }
+
+    /// Whether the last view made or copied into the descriptor at title
+    /// address `descriptor` is one the host did not serve.
+    pub fn unserved(&self, descriptor: u64) -> bool {
+        self.unserved_views.contains(&descriptor) || self.unserved_reads.contains(&descriptor)
     }
 
     /// Whether a writable view read from a table so far overlaps the
@@ -447,17 +463,34 @@ pub struct ReadDescriptor {
 }
 
 impl ReadDescriptor {
+    /// The descriptor of the dwords `raw`, its buffer checked against
+    /// `checked` when there are any to check it against.
+    pub(super) fn of(
+        raw: [u32; DESCRIPTOR_DWORDS],
+        checked: Option<&WriteTargets>,
+    ) -> ReadDescriptor {
+        let v_sharp = std::array::from_fn::<_, V_DWORDS, _>(|i| raw[i]);
+        let decoded = match scalar_descriptor(v_sharp) {
+            Ok(buffer) => {
+                let bytes = buffer.bound.map_or(u64::from(u32::MAX), u64::from);
+                TableDescriptor::Buffer {
+                    base: buffer.base,
+                    bytes,
+                    overlaps: checked.map(|t| t.overlaps(buffer.base, bytes)),
+                }
+            }
+            Err(_) => TableDescriptor::NotBuffer,
+        };
+        ReadDescriptor { raw, decoded }
+    }
+
     /// The view the host's record in it says
     /// ([`BufferView::from_descriptor`]), or `None` for bytes the host did
     /// not write.
-    fn recorded(&self) -> Option<BufferView> {
+    pub(super) fn recorded(&self) -> Option<BufferView> {
         // On the stack: it is asked more than once for each descriptor of
         // every dispatch whose tables are read.
-        let mut bytes = [0u8; DESCRIPTOR_BYTES];
-        for (dword, out) in self.raw.iter().zip(bytes.chunks_exact_mut(WORD_BYTES)) {
-            out.copy_from_slice(&dword.to_le_bytes());
-        }
-        BufferView::from_descriptor(&bytes)
+        BufferView::from_descriptor(&descriptor_bytes(self.raw))
     }
 
     /// The writable view the host's record in it says (dword 4 holds
@@ -558,19 +591,7 @@ impl TableRead {
                 .chunks_exact(DESCRIPTOR_BYTES)
                 .map(|d| {
                     let raw = std::array::from_fn(|i| u32_at(d, i * WORD_BYTES));
-                    let v_sharp = std::array::from_fn::<_, V_DWORDS, _>(|i| raw[i]);
-                    let decoded = match scalar_descriptor(v_sharp) {
-                        Ok(buffer) => {
-                            let bytes = buffer.bound.map_or(u64::from(u32::MAX), u64::from);
-                            TableDescriptor::Buffer {
-                                base: buffer.base,
-                                bytes,
-                                overlaps: checked.map(|t| t.overlaps(buffer.base, bytes)),
-                            }
-                        }
-                        Err(_) => TableDescriptor::NotBuffer,
-                    };
-                    ReadDescriptor { raw, decoded }
+                    ReadDescriptor::of(raw, checked)
                 })
                 .collect::<Vec<_>>()
         });
@@ -615,6 +636,18 @@ impl TableRead {
         writes.sort_unstable();
         writes.dedup();
         Some(writes)
+    }
+
+    /// The first of `slots` that holds a view the host made read only: a
+    /// store through it would land, as a wave reads no tag, and be named by
+    /// nothing above (docs/shader-draw-form.md §12.4 step 118).
+    pub fn read_only_in(&self, slots: SlotMask) -> Option<u16> {
+        let descriptors = self.descriptors.as_deref().unwrap_or_default();
+        let read_only = |d: &ReadDescriptor| d.recorded().is_some_and(|view| !view.writable);
+        (0..SlotMask::SLOTS)
+            .zip(descriptors)
+            .find(|&(slot, descriptor)| slots.contains(slot) && read_only(descriptor))
+            .map(|(slot, _)| slot)
     }
 
     /// Every writable view in its slots, each in every buffer marked
@@ -1004,6 +1037,8 @@ mod tests {
     use super::*;
     use crate::list::fixtures::compute;
     use crate::list::replay::DISPATCHES_LOGGED_EACH;
+    use crate::list::shader_view::Shape;
+    use crate::list::view::NullView;
     use anaconda_pipeline::launch::{NO_SLOTS_NAMED, ROOT_PARAMETERS, WRITE_SLOT_TABLES};
     use anaconda_wave::memory::RAW_BOUNDED;
 
@@ -1426,6 +1461,21 @@ mod tests {
             assert_eq!(slot.unknown_slots, past_read, "{words:x?}");
             assert_eq!(slot.writes_through(SLOT_4), Some(Vec::new()), "{words:x?}");
         }
+        // So do the views of no resource the host makes, which no record
+        // stands for: a buffer's, and a texture's, whose T# is no buffer's
+        // descriptor (§12.4 step 122).
+        for (null, no_bytes) in [
+            (NullView::Buffer, true),
+            (NullView::Image(Shape::Plane), false),
+        ] {
+            let slot = read(&with_slot(&bytes, 4, &null.descriptor()), &targets);
+            let held = &slot.descriptors.as_ref().unwrap()[4];
+            assert_eq!(held.names_no_bytes(), no_bytes, "{null:?}");
+            assert_eq!(held.recorded(), None, "{null:?}");
+            assert_eq!(slot.unknown_slots, past_read, "{null:?}");
+            assert_eq!(slot.writes_through(SLOT_4), Some(Vec::new()), "{null:?}");
+            assert_eq!(slot.read_only_in(SLOT_4), None, "{null:?}");
+        }
         let one_record = read(&no_records([0x124, 0, 1, 0], 0), &targets);
         assert!(!one_record.descriptors.as_ref().unwrap()[4].names_no_bytes());
         assert_eq!(one_record.writes_through(SLOT_4), None);
@@ -1703,6 +1753,36 @@ mod tests {
         assert_eq!(part.descriptors.as_ref().map(Vec::len), Some(1));
     }
 
+    /// What this proves: a view made over a slot takes away the note of the
+    /// one the slot held before, of either kind, so a view of no resource over
+    /// a texture's unordered one is no slot unserved and hides no write, and
+    /// the texture's over it is one again.
+    #[test]
+    fn a_served_view_takes_away_the_note_of_the_one_before_it() {
+        type Created = fn(&mut WriteTargets, u64, bool);
+        let (unordered, read): (Created, Created) =
+            (WriteTargets::view_created, WriteTargets::read_view_created);
+        let null = table_bytes(&[NullView::Image(Shape::Plane).descriptor().to_vec()]);
+        for before in [unordered, read] {
+            for after in [unordered, read] {
+                let mut targets = WriteTargets::default();
+                before(&mut targets, 0xabc0, false);
+                let noted = |targets: &WriteTargets| {
+                    let table = TableRead::of(0, 0xabc0, Some(&null), targets, false);
+                    (table.slot_unserved(0), table.writes_through(SlotMask(1)))
+                };
+                assert!(noted(&targets).0 && targets.unserved(0xabc0));
+                after(&mut targets, 0xabc0, true);
+                assert_eq!(noted(&targets), (false, Some(Vec::new())));
+                assert!(!targets.unserved(0xabc0));
+                // And a slot beside it keeps its own.
+                before(&mut targets, 0xabc0, false);
+                after(&mut targets, 0xabc0 + DESCRIPTOR_BYTES as u64, true);
+                assert!(noted(&targets).0);
+            }
+        }
+    }
+
     #[test]
     fn an_unserved_slot_is_found_past_the_first_eight() {
         const HANDLE: u64 = 0x10_0000;
@@ -1771,7 +1851,7 @@ mod tests {
         named[1] = 3;
         r.set_program_slots(2, slots(named));
         // Program 3 names a slot past the most read.
-        named[0] = 300;
+        named[0] = SLOTS_READ_MOST as u16 + 1;
         r.set_program_slots(3, slots(named));
         let (first, meshes) = (&mut FirstDispatches::new(), &mut FirstMeshIndirects::new());
         let wanted = wanted_tables(&r, first, meshes);
@@ -1785,6 +1865,9 @@ mod tests {
                 (0x7000_0000, DESCRIPTORS_READ),
             ])
         );
+        // The highest slot seen named is read (step 135).
+        let high = slots([261; ROOT_PARAMETERS]);
+        assert_eq!(descriptors_wanted(Some(&high), 0), 261);
         // No entry, or a parameter past any root signature's: eight.
         assert_eq!(descriptors_wanted(None, 0), DESCRIPTORS_READ);
         let all = slots([SLOTS_READ_MOST as u16; ROOT_PARAMETERS]);

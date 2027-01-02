@@ -93,6 +93,137 @@ fn the_wave_entry_launches_each_wave_as_mesh_launch_does() {
 }
 
 #[test]
+fn a_mesh_lowerings_waves_read_eight_regions_and_agree_with_lower_on_the_rest() {
+    // buffer_load_dword v8, v1, s[0:3], 0 offen; buffer_store_dwordx2
+    // v[4:5], v1, s[0:3], 0 offen, which stops by name in both.
+    let program = [0xe030_1000, 0x8000_0801, 0xe074_1000, 0x8000_0401, ENDPGM];
+    let (two, eight) = (
+        lower(&program, STEP_LIMIT),
+        lower_mesh(&program, STEP_LIMIT),
+    );
+    assert_eq!((two.memory_regions(), eight.memory_regions()), (2, 8));
+    assert_eq!(eight.stops(), two.stops());
+    assert!(!two.stops().is_empty(), "the load's and the store's");
+    assert_eq!(eight.layout, two.layout);
+    assert_eq!(eight.cost, two.cost);
+    assert_eq!(assembly(&eight), assembly(&two));
+    assert_eq!(eight.miss_dwords(), 0, "it does not learn");
+    let waves = eight.mesh_waves().unwrap();
+    for (n, register) in [0, 3, 71, 72, 73, 74, 75, 76].into_iter().enumerate() {
+        let buffer = region_buffer(n);
+        for line in [
+            format!("StructuredBuffer<uint> {buffer} : register(t{register});"),
+            format!("return {buffer}[index];"),
+        ] {
+            assert_eq!(waves.matches(&line).count(), 1, "{line}");
+        }
+    }
+    assert!(!waves.contains("RWByteAddressBuffer"), "read only");
+    assert!(!waves.contains("memory8") && !waves.contains("missed"));
+    // `launch`, the shared functions' tables and every image.
+    let images = usize::from(crate::IMAGE_REGISTER);
+    let images = images..images + crate::IMAGES_READ;
+    let other = [1, crate::SHAPE_ROWS_REGISTER, crate::SHAPE_ARGS_REGISTER];
+    assert!(READ_MEMORY_REGISTERS
+        .iter()
+        .all(|r| !other.contains(r) && !images.contains(&usize::from(*r))));
+}
+
+#[test]
+fn only_the_low_regions_of_a_mesh_lowering_answer_a_32_bit_address() {
+    let waves = lower_mesh(&[ENDPGM], STEP_LIMIT).mesh_waves().unwrap();
+    // The count is where `wide_launch` puts it, after the last header.
+    for line in [
+        constant("MEMORY_REGIONS", COMPUTE_REGIONS),
+        constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
+        "uint answering = address.y == 0u ? launch[LAUNCH_LOW_REGIONS] : MEMORY_REGIONS;"
+            .to_string(),
+    ] {
+        assert!(waves.contains(&line), "{line}");
+    }
+    // Each region is tried once, the last first, so that the first one
+    // that gives an address has the last word.
+    let steps = waves.lines().map(str::trim);
+    let steps = steps.skip_while(|line| *line != "uint2 at;").skip(1);
+    let headers = [
+        "LAUNCH_REGION",
+        "LAUNCH_REGION1",
+        "LAUNCH_REGION2",
+        "LAUNCH_REGION2 + 3u",
+        "LAUNCH_REGION2 + 6u",
+        "LAUNCH_REGION2 + 9u",
+        "LAUNCH_REGION2 + 12u",
+        "LAUNCH_REGION2 + 15u",
+    ];
+    let expected = (0..COMPUTE_REGIONS).rev().flat_map(|n| {
+        [
+            format!("at = region_index({}, address);", headers[n]),
+            format!("at = {n}u < answering ? at : uint2(0u, 0u);"),
+            format!(
+                "value = at.y != 0u ? {}_load(at.x) : value;",
+                region_buffer(n)
+            ),
+            "given |= at.y;".to_string(),
+        ]
+    });
+    let last = "return given != 0u ? uint2(value, 1u) : uint2(0u, 0u);";
+    let expected: Vec<_> = expected.chain([last.to_string()]).collect();
+    assert_eq!(steps.take(expected.len()).collect::<Vec<_>>(), expected);
+    let regions = [crate::Region::NONE; 2];
+    let block = crate::wide_draw_launch(&[], None, &regions, 2, None, 0);
+    assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
+    assert_eq!(block.last(), Some(&2));
+}
+
+#[test]
+fn a_storing_vertexs_dwords_are_found_by_region_and_written_through_one_buffer() {
+    let launch = crate::LaneLaunch {
+        wide: true,
+        stores: true,
+        ..crate::LaneLaunch::default()
+    };
+    let lowered = crate::lower_lane_with(&[ENDPGM], STEP_LIMIT, launch);
+    let given = crate::Launch {
+        vertex_index: Some(0),
+    };
+    let entry = lowered.vertex(&given).unwrap();
+    // Where `give_written` puts it, past the count of low regions.
+    for line in [
+        constant("LAUNCH_LOW_REGIONS", launch_region(COMPUTE_REGIONS)),
+        constant("LAUNCH_WRITTEN_REGION", launch_region(COMPUTE_REGIONS) + 1),
+        "RWByteAddressBuffer stores_to : register(u1);".to_string(),
+        "stores_to.Store(place.x * DWORD_BYTES, value);".to_string(),
+    ] {
+        assert_eq!(entry.matches(&line).count(), 1, "{line}");
+    }
+    let steps = entry.lines().map(str::trim);
+    let steps = steps.skip_while(|line| *line != "uint2 at;").skip(1);
+    let expected = (0..COMPUTE_REGIONS).rev().flat_map(|n| {
+        let (header, buffer) = (region_header(n), region_buffer(n));
+        [
+            format!("at = region_index({header}, address);"),
+            format!("at = {n}u < answering ? at : uint2(0u, 0u);"),
+            format!(
+                "found = at.y != 0u ? uint3({buffer}_load(at.x), at.x, {}u) : found;",
+                n + 1
+            ),
+        ]
+    });
+    let expected: Vec<_> = expected.chain(["return found;".to_string()]).collect();
+    assert_eq!(steps.take(expected.len()).collect::<Vec<_>>(), expected);
+    // A wide lane that only reads is as it was.
+    let reading = crate::LaneLaunch {
+        stores: false,
+        ..launch
+    };
+    let reading = crate::lower_lane_with(&[ENDPGM], STEP_LIMIT, reading);
+    let reading = reading.vertex(&given).unwrap();
+    for gone in ["LAUNCH_WRITTEN_REGION", "RWByteAddressBuffer", "mem_found"] {
+        assert!(!reading.contains(gone), "{gone}");
+    }
+}
+
+#[test]
 fn the_assembly_entry_reads_the_waves_by_the_crates_constants() {
     let lowered = exporting();
     let hlsl = assembly(&lowered).unwrap();

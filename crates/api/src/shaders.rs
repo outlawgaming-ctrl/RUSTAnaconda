@@ -48,8 +48,8 @@ use anaconda_pipeline::launch::{
 };
 use anaconda_pipeline::{
     carried, depth_unnamed, dual_source, host_topology, input_layout_bytes, parse,
-    rectangle_cull_ignored, Blob, Carried, InputElement, Rasterizer, Stage, Subobject,
-    APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES,
+    rectangle_cull_ignored, Blend, Blob, Carried, InputElement, Rasterizer, Stage, Subobject,
+    APPEND_ALIGNED, INPUT_ELEMENT_BYTES, MAX_RENDER_TARGETS, MOST_SEMANTIC_BYTES, OPAQUE,
     TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE,
 };
 use anaconda_shader::container::{
@@ -1326,9 +1326,15 @@ fn draw_pipeline<'a>(
             geometry_slots,
         ],
         stop_names: [&stop_names[0], &stop_names[1]],
+        learns: [Some(vertex), pixel.as_ref()].map(|entry| entry?.learns.as_deref()),
         fetch,
         interpolates: pixel.as_ref().is_some_and(|p| p.launch_assumed()),
         images: [&vertex.images, pixel.as_ref().map_or(&[], |p| &p.images)],
+        table_slots: [
+            &vertex.table_slots,
+            pixel.as_ref().map_or(&[], |p| &p.table_slots),
+        ],
+        written: vertex.written.as_ref().and_then(|site| site.as_ref().ok()),
         mesh: vertex
             .mesh
             .as_ref()
@@ -1377,8 +1383,14 @@ fn make_described(
     }
     let fetch = fetch_facts(entries.0.fetch.as_ref());
     let unwritten = unwritten(entries, &state);
-    if entries.1.is_some() && dual_source(&carried.blend) && unwritten.contains(&1) {
-        return Err("state not carried: dual-source blend with no second colour".into());
+    if let (true, Some(why)) = (
+        entries.1.is_some(),
+        colour_missing(&carried.blend, state.targets.len(), &unwritten),
+    ) {
+        return Err(format!("state not carried: {why}"));
+    }
+    if stores_twice(entries, &state, &carried.rasterizer) {
+        return Err(format!("state not carried: {STORES_TWICE}"));
     }
     let carried = unwritten_masked(carried, &unwritten);
     let geometry = geometry(entries, &state).map_err(|e| format!("geometry not made: {e}"))?;
@@ -1420,6 +1432,10 @@ impl Descriptions for Described {
             lower: Box::new(move || lowered_program(program, code.bytes())),
         })
     }
+
+    fn unserved(&self, descriptor: u64) -> bool {
+        crate::device::write_targets().unserved(descriptor)
+    }
 }
 
 /// The entry of compute program `program`, lowered from its `code`
@@ -1455,9 +1471,11 @@ fn host_program(entry: ComputeEntry, dumped: bool) -> ComputeProgram {
         assumes: MadeDispatch {
             depth_assumed: entry.depth_assumed,
             past_bound_zero: entry.past_bound_zero,
+            approximate: entry.approximate,
             lds_assumed: entry.lds_assumed,
             placeholder: false,
             loaded: false,
+            footprint_assumed: false,
         },
     }
 }
@@ -1470,6 +1488,34 @@ fn unwritten(entries: &Entries, state: &State) -> Vec<u8> {
         // At most eight targets, so each index fits a byte.
         None => (0..state.targets.len()).map(|t| t as u8).collect(),
     }
+}
+
+/// Why `blend` cannot be made with a pixel entry of `targets` render targets
+/// that leaves `unwritten`: it reads a colour the entry does not give.
+fn colour_missing(blend: &Blend, targets: usize, unwritten: &[u8]) -> Option<&'static str> {
+    if dual_source(blend) && unwritten.contains(&1) {
+        return Some("dual-source blend with no second colour");
+    }
+    // The entry gives zeros there, so no sample would be covered.
+    let no_first = targets == 0 || unwritten.contains(&0);
+    (blend.alpha_to_coverage && no_first).then_some("alpha to coverage with no first colour")
+}
+
+/// Why a pipeline of which [`stores_twice`] is true is not made.
+const STORES_TWICE: &str = "a pixel on a rectangle's diagonal would write its images twice";
+
+/// Whether a pixel of `entries` that writes an image may run twice for one
+/// rectangle, of which the host draws two triangles: on their shared edge,
+/// where both cover some of its samples, or any of it for a conservative
+/// rasterizer, or both draw the edge itself, in wireframe. With none of these
+/// just one of them covers its centre.
+fn stores_twice(entries: &Entries, state: &State, rasterizer: &Rasterizer) -> bool {
+    let pixel = entries.1.as_ref();
+    state.topology == TOPOLOGY_RECTANGLE
+        && (rasterizer.conservative != 0
+            || rasterizer.fill_mode != OPAQUE.rasterizer.fill_mode
+            || state.samples > 1)
+        && pixel.is_some_and(|pixel| pixel.images.iter().any(|image| image.stored))
 }
 
 /// `carried` with no write to the render targets the pixel entry leaves
@@ -2102,6 +2148,37 @@ pub(crate) mod tests {
         assert_eq!(masks, [0xf, 0, 0xf, 0xf, 0xf, 0xf, 0xf, 0xf]);
     }
 
+    /// A blend that reads a colour the pixel entry does not give is refused
+    /// by name, and one that reads none of it is not.
+    #[test]
+    fn a_blend_that_needs_a_missing_colour_is_refused() {
+        let plain = anaconda_pipeline::OPAQUE.blend;
+        let covered = Blend {
+            alpha_to_coverage: true,
+            ..plain
+        };
+        let first = Some("alpha to coverage with no first colour");
+        for (blend, targets, unwritten, want) in [
+            (&covered, 1, &[][..], None),
+            (&covered, 2, &[1], None),
+            (&covered, 2, &[0], first),
+            (&covered, 0, &[], first),
+            (&plain, 2, &[0, 1], None),
+            (&plain, 0, &[], None),
+        ] {
+            let got = colour_missing(blend, targets, unwritten);
+            assert_eq!(got, want, "{targets} targets, {unwritten:?} unwritten");
+        }
+        let mut dual = plain;
+        dual.targets[0].blend = true;
+        // D3D12_BLEND_SRC1_COLOR.
+        dual.targets[0].source = 16;
+        assert!(dual_source(&dual));
+        assert_eq!(colour_missing(&dual, 2, &[0]), None);
+        let second = Some("dual-source blend with no second colour");
+        assert_eq!(colour_missing(&dual, 2, &[1]), second);
+    }
+
     /// An unaligned range of the most pages, as a served view of 64 KiB
     /// spans, answers from the working set once its pages are touched; one
     /// page more goes to the region query.
@@ -2310,6 +2387,7 @@ pub(crate) mod tests {
     }
 
     use crate::device::PIPELINE_DESC_BYTES;
+    use anaconda_pipeline::launch::StageMap;
     use anaconda_pipeline::TOPOLOGY_LINE;
     use anaconda_shader::input::SignatureElement;
 
@@ -2805,13 +2883,19 @@ pub(crate) mod tests {
     static MESH_CODE: [u8; 8] = *b"meshlet!";
 
     /// A mesh stream whose entries are already made: an assembly entry
-    /// with its compute pass, and a pixel entry.
+    /// with its compute pass, and a pixel entry, which name a slot each.
     fn described_mesh() -> Vec<u8> {
         let mesh = DrawEntry {
             stops: vec![anaconda_shader::Stop::NotRun],
+            table_slots: vec![(3, 1)],
+            learns: Some(vec![6, 7]),
             ..handing_on("assembly", Some("waves"))
         };
-        let pixel = Held::new(text_entry("pixel", None));
+        let pixel = Held::new(DrawEntry {
+            table_slots: vec![(4, 2)],
+            learns: Some(vec![8]),
+            ..text_entry("pixel", None)
+        });
         let made = entries(Held::new(mesh), Some(pixel));
         seed(&MESH_CODE, true, Ok(None), None, made);
         as_mesh(graphics_stream(&MESH_CODE, FLOAT4, 0))
@@ -2832,9 +2916,12 @@ pub(crate) mod tests {
         let start = "mesh pipeline: draw entries: vertex made";
         assert!(line.starts_with(start), "{line}");
         // Its description hands the GPU side the compute pass with the
-        // assembly and pixel entries.
+        // assembly and pixel entries, the slots each stage's entry is given
+        // regions of, and the stops that teach it a commit.
         let mut made = None;
         let n = Described.make(bound.description, &mut |p| {
+            assert_eq!(p.table_slots, [&[(3, 1)][..], &[(4, 2)][..]]);
+            assert_eq!(p.learns, [Some(&[6, 7][..]), Some(&[8][..])]);
             let mesh = p.mesh.map(|m| (text_of(m.waves), m.wave_dwords));
             // Its stop slots are named as a mesh entry's.
             let stops = [anaconda_shader::Stop::NotRun];
@@ -2864,7 +2951,6 @@ pub(crate) mod tests {
     /// render targets of `targets`, whose entries are already made: the
     /// vertex or mesh entry of `code` alone, launched from no SGPR.
     fn described_depth_only(code: &'static [u8], mesh: bool, targets: &[u32]) -> Vec<u8> {
-        use anaconda_pipeline::launch::StageMap;
         let entry = DrawEntry {
             user_sgprs: Ok(StageMap {
                 user_sgprs: 9,
@@ -3026,9 +3112,10 @@ pub(crate) mod tests {
             ..handing_on("", None)
         };
         let setup = Setup {
-            read: vec![HANDED_ON],
+            read: vec![(HANDED_ON, 1)],
             diff10: vec![(HANDED_ON, 1)],
             diff20: Vec::new(),
+            halves: Vec::new(),
         };
         let interpolating = entries(
             Held::new(entry(None)),
@@ -3082,6 +3169,12 @@ pub(crate) mod tests {
         );
         assert!(pipeline.interpolates);
         assert_eq!(pipeline.stop_slots[2], GeometryStop::ALL.len());
+        // A flat pixel's launch is assumed too by its record's mark.
+        let mut narrow = entry(None);
+        narrow.wave = anaconda_shader::Wave::Wave32;
+        let narrow = entries(Held::new(entry(None)), Some(Held::new(narrow)));
+        let pipeline = draw_pipeline(&narrow, None, &triangles, &carried, None, &no_names);
+        assert!(pipeline.interpolates);
         let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None, &no_names);
         assert!(!pipeline.interpolates);
         // One that runs its pixel's whole quad, whatever it reads, is launched
@@ -3098,25 +3191,117 @@ pub(crate) mod tests {
         // It carries where each entry loads its images' T#s.
         let [read, sampled] = [0x40, 0x20].map(|offset| image(offset, false));
         let [mut reading, mut sampling] = [entry(None), entry(None)];
-        reading.images = vec![read];
-        sampling.images = vec![sampled];
+        reading.images = vec![read.clone()];
+        sampling.images = vec![sampled.clone()];
         let sampling = entries(Held::new(reading), Some(Held::new(sampling)));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None, &no_names);
         assert_eq!(pipeline.images, [&[read], &[sampled]]);
+        // And where its vertices' V# has its base from, when it has a place.
+        let launch = anaconda_shader::LaneLaunch {
+            stores: true,
+            wide: true,
+            ..Default::default()
+        };
+        // buffer_store_dword v0, v0, s[0:3], 0 idxen
+        let stores = [0xe070_2000, 0x8000_0000, 0xbf81_0000];
+        let stores = anaconda_shader::lower_lane_with(&stores, 1, launch);
+        let site = stores.written().expect("a store");
+        assert!(site.is_ok());
+        for written in [None, Some(site), Some(&Err("no place".to_string()))] {
+            let written = written.cloned();
+            let mut storing = entry(None);
+            storing.written = written.clone();
+            let storing = entries(Held::new(storing), Some(Held::new(entry(None))));
+            let pipeline = draw_pipeline(&storing, None, &triangles, &carried, None, &no_names);
+            assert_eq!(pipeline.written.cloned(), written.and_then(Result::ok));
+            assert_eq!(pipeline.wide(), pipeline.written.is_some());
+        }
+    }
+
+    #[test]
+    fn a_description_says_whether_the_host_served_a_descriptors_last_view() {
+        // A descriptor no other test names.
+        let at = 0x6fed_cba0_0040;
+        assert!(!Described.unserved(at));
+        for served in [false, true] {
+            crate::device::write_targets().view_created(at, served);
+            assert_eq!(Described.unserved(at), !served);
+        }
     }
 
     /// [`described_stream`] of the depth format `depth` under a rectangle
     /// list, asking for cull mode `cull`.
     fn rectangle_stream(cull: u32, depth: u32) -> Vec<u8> {
-        // The state records with the rectangle list's topology record in
-        // place of the triangle's, their last.
+        let mut stream = described_stream(depth);
+        stream.extend(rectangle_records(cull));
+        stream
+    }
+
+    /// The state records of cull mode `cull` with the rectangle list's
+    /// topology record in place of the triangle's, their last.
+    fn rectangle_records(cull: u32) -> Vec<u8> {
         let triangle = record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_TRIANGLE]);
         let mut state = state_records(cull);
         state.truncate(state.len() - triangle.len());
         state.extend(record(PRIMITIVE_TOPOLOGY, &[TOPOLOGY_RECTANGLE]));
-        let mut stream = described_stream(depth);
-        stream.extend(state);
-        stream
+        state
+    }
+
+    /// What this proves: a rectangle list whose pixels write an image is
+    /// refused where the host's two triangles may run one pixel twice, and
+    /// only there.
+    #[test]
+    fn a_rectangle_that_would_write_an_image_twice_is_refused() {
+        // D3D12's conservative rasterization on and fill modes, and the sample
+        // description record's tag.
+        const ON: u32 = 1;
+        const WIREFRAME: u32 = 2;
+        const SOLID: u32 = 3;
+        const SAMPLE_DESC: u32 = 17;
+        let pixel = |stored| DrawEntry {
+            images: vec![image(0x40, stored)],
+            ..handing_on("pixel", None)
+        };
+        let of = |pixel: Option<DrawEntry>| {
+            entries(Held::new(handing_on("entry", None)), pixel.map(Held::new))
+        };
+        let (writes, reads) = (of(Some(pixel(true))), of(Some(pixel(false))));
+        for (entries, topology, conservative, fill_mode, samples, want) in [
+            (&writes, TOPOLOGY_RECTANGLE, ON, SOLID, 1, true),
+            (&writes, TOPOLOGY_RECTANGLE, 0, WIREFRAME, 1, true),
+            (&writes, TOPOLOGY_RECTANGLE, 0, SOLID, 4, true),
+            (&writes, TOPOLOGY_RECTANGLE, 0, SOLID, 1, false),
+            (&writes, TOPOLOGY_TRIANGLE, ON, WIREFRAME, 4, false),
+            (&reads, TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
+            (&of(None), TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
+        ] {
+            let state = State {
+                targets: Vec::new(),
+                depth: 0,
+                topology,
+                samples,
+                carried: Err("not asked".to_string()),
+            };
+            let rasterizer = Rasterizer {
+                conservative,
+                fill_mode,
+                ..OPAQUE.rasterizer
+            };
+            let got = stores_twice(entries, &state, &rasterizer);
+            assert_eq!(got, want, "{topology}, {rasterizer:?}, {samples} samples");
+        }
+        // And so its description is not handed over.
+        static CODE: [u8; 8] = *b"twostore";
+        let made = of(Some(pixel(true)));
+        seed(&CODE, false, Ok(None), None, made);
+        for (samples, want) in [(1, Ok(3)), (4, Err(STORES_TWICE))] {
+            let mut stream = graphics_stream(&CODE, FLOAT4, 0);
+            stream.extend(rectangle_records(CULL_NONE));
+            stream.extend(record(SAMPLE_DESC, &[samples, 0]));
+            let number = bound(stream).expect("described").description;
+            let want = want.map_err(|why| format!("state not carried: {why}"));
+            assert_eq!(Described.make(number, &mut |_| Ok(3)), want);
+        }
     }
 
     #[test]
@@ -3401,15 +3586,13 @@ pub(crate) mod tests {
 
     /// An image of the T# at byte `offset` from launch SGPR 0's address.
     fn image(offset: u32, stored: bool) -> anaconda_shader::ImageUse {
-        let site = anaconda_shader::ImageSite {
-            sgpr: 0,
-            paired: false,
-            offset,
-        };
         anaconda_shader::ImageUse {
-            site,
+            site: anaconda_shader::ImageSite::through(0, false, offset),
+            shape: anaconda_memory::list::shader_view::Shape::Plane,
             stored,
+            texels: anaconda_memory::list::shader_view::Texels::Either,
             sampled: false,
+            levels: false,
         }
     }
 
@@ -3420,9 +3603,13 @@ pub(crate) mod tests {
             stops: Vec::new(),
             handed_on: Vec::new(),
             user_sgprs: Err(LaunchRefusal::NotRead),
+            table_slots: Vec::new(),
             setup: None,
+            wave: anaconda_shader::Wave::Wave64,
             fetch: None,
             images: Vec::new(),
+            written: None,
+            learns: None,
             unwritten: Vec::new(),
             mesh: waves.map(|waves| anaconda_shader::container::MeshEntry {
                 waves_hlsl: waves.to_string(),
@@ -3528,10 +3715,10 @@ pub(crate) mod tests {
         named[2] = SLOTS_READ_MOST as u16;
         assert_eq!(slots_past_read(&named), None, "the last slot read");
         named[2] = SLOTS_READ_MOST as u16 + 1;
-        named[5] = 300;
+        named[5] = 600;
         assert_eq!(
             slots_past_read(&named).unwrap(),
-            "rows name table 2 slot 256, table 5 slot 299, past the 256 slots read of a table: those stay unread"
+            "rows name table 2 slot 512, table 5 slot 599, past the 512 slots read of a table: those stay unread"
         );
     }
 
@@ -3589,7 +3776,12 @@ pub(crate) mod tests {
         let again = Described.compute(program).err().unwrap();
         assert!(again.ends_with("or taken before"), "{again}");
         let made = (lowering.lower)().unwrap();
-        assert_eq!((made.program, made.group), (LOADS.to_vec(), 64.into()));
+        // Its stage record gives it 3 VGPRs.
+        let group = anaconda_shader::GroupForm {
+            vgprs: 3,
+            ..64.into()
+        };
+        assert_eq!((made.program, made.group), (LOADS.to_vec(), group));
         let [slot] = made.not_given_stops[..] else {
             panic!("its one load: {:?}", made.stop_names);
         };
@@ -3608,12 +3800,13 @@ pub(crate) mod tests {
         };
         // No assumption, then each alone.
         for flags in [
-            [false; 3],
-            [true, false, false],
-            [false, true, false],
-            [false, false, true],
+            [false; 4],
+            [true, false, false, false],
+            [false, true, false, false],
+            [false, false, true, false],
+            [false, false, false, true],
         ] {
-            let [depth_assumed, past_bound_zero, lds_assumed] = flags;
+            let [depth_assumed, past_bound_zero, lds_assumed, approximate] = flags;
             let entry = ComputeEntry {
                 hlsl: "entry".to_string(),
                 stops: Vec::new(),
@@ -3627,6 +3820,7 @@ pub(crate) mod tests {
                 depth_assumed,
                 past_bound_zero,
                 lds_assumed,
+                approximate,
                 shape_image: vec![3, 0, 0, 0, 7],
                 shape_rows: 2,
                 group: 128.into(),
@@ -3651,8 +3845,10 @@ pub(crate) mod tests {
                     depth_assumed,
                     past_bound_zero,
                     lds_assumed,
+                    approximate,
                     placeholder: false,
                     loaded: false,
+                    footprint_assumed: false,
                 },
             };
             assert_eq!(host_program(entry, true), program);

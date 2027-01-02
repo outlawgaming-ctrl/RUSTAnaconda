@@ -23,15 +23,18 @@
 //! Dispatches of groups in x, y and z, of threads in one to three
 //! dimensions, launch and run each thread as the interpreter does
 //! (§12.4 step 82).
+//! Passes of groups of one to eight waves of 32 lanes, by FXC and by DXC,
+//! leave what the interpreter does (§12.4 step 88), and so do groups of 1,024
+//! threads in waves of each size (step 133).
 
 use super::{compile, run_writing, turn, wide_root_signature};
 use crate::corpus::compute::{
     appended, counted_by_reason, grid_program, head, interpreted_grid, interpreted_groups,
-    interpreted_threads, interpreted_within, many_instances, region_images, region_wave,
-    regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS, GROUPS,
-    GROUP_APPENDS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS, GROUP_PAIRS, GROUP_SGPR,
-    GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT, GROUP_WRITES, LAST_REGION_COPY, REFUSED_SINE,
-    REGIONS, THREE_REGION_WRITES,
+    interpreted_threads, interpreted_within, many_instances, narrow_passes, region_images,
+    region_wave, regions_interpreted_within, stopped_by_reason, Group, APPEND_ENTRIES, GRIDS,
+    GROUPS, GROUP_APPENDS, GROUP_ATOMICS, GROUP_EXCHANGE, GROUP_FLAGS, GROUP_GATHERS,
+    GROUP_HALF_WRITTEN, GROUP_PAIRS, GROUP_SGPR, GROUP_STOPS, GROUP_WAITS, GROUP_WAITS_STEP_LIMIT,
+    GROUP_WORDS, GROUP_WRITES, LAST_REGION_COPY, REFUSED_OPCODE, REGIONS, THREE_REGION_WRITES,
 };
 use crate::corpus::{memory, STEP_LIMIT};
 use anaconda_d3d12::gpu::blit::blob_bytes;
@@ -41,9 +44,9 @@ use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_shader::{
-    lower_compute, lower_compute_shared, lower_compute_wide, memory_image, shape_table_entries,
-    DrawStop, GroupForm, Lowered, Region, Stop, COMPUTE_REGIONS, ENTRY, FXC_SHAPE_ENTRIES, PROFILE,
-    STATIC_SHAPE_BYTES,
+    lower_compute, lower_compute_shared, lower_compute_sized, lower_compute_wide, memory_image,
+    shape_table_entries, DrawStop, GroupForm, Lowered, Region, Stop, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, ENTRY, FXC_SHAPE_ENTRIES, PROFILE, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::memory::Memory;
@@ -84,7 +87,7 @@ fn group_pass(
     let launch =
         lowered
             .layout
-            .compute_launch(&head(), &regions[..given], 0, GROUP_SGPR, dispatched);
+            .compute_launch(&head(), &regions[..given], 0, GROUP_SGPR, dispatched, &[]);
     let groups = dispatched.iter().product::<u32>() as usize;
     let before = vec![0; groups * waves * lowered.layout.wave_dwords()];
     let image = memory_image(&memory);
@@ -302,8 +305,8 @@ fn a_compute_pass_counts_each_stopped_wave_by_its_reason() {
     let [_, memory, stops] = pass(&gpu, &lowered, &fxc_code(&lowered, GROUP_THREADS));
     let tally = HatchTally::new();
     let reached = lowered.draw_outcome(&stops, &tally);
-    let sine = DrawStop::Program(lowered.stops()[0].clone());
-    assert_eq!(reached, [(sine, GROUPS)]);
+    let refused = DrawStop::Program(lowered.stops()[0].clone());
+    assert_eq!(reached, [(refused, GROUPS)]);
     assert_eq!(tally.get(Hatch::ShaderStopped), 1);
     assert_eq!(memory, crate::corpus::memory().dwords, "nothing written");
 }
@@ -330,10 +333,14 @@ fn regions_as_interpreted(program: &[u32], lowering: fn(&[u32], u32) -> Lowered,
     let wave = region_wave();
     let before = lowered.layout.store(&wave);
     // The state entry reads only the block's tail: its regions' headers.
-    let launch =
-        lowered
-            .layout
-            .compute_launch(&Wave64::new(), &REGIONS[..regions], 0, GROUP_SGPR, [1; 3]);
+    let launch = lowered.layout.compute_launch(
+        &Wave64::new(),
+        &REGIONS[..regions],
+        0,
+        GROUP_SGPR,
+        [1; 3],
+        &[],
+    );
     let mut images = region_images();
     images[0].extend(PAST_FIRST);
     let bound: Vec<&[u32]> = images[..regions].iter().map(Vec::as_slice).collect();
@@ -390,16 +397,28 @@ fn a_wave_reads_the_last_region_and_writes_it_and_the_first_in_place() {
 /// offset.
 #[test]
 fn typed_stores_that_share_a_function_write_as_the_interpreter() {
+    // buffer_store_format_x v<4 + n % 4>, v1, s[0:3], 0 offen offset:<4n>.
+    shares_and_runs_as_interpreted(|n| [0xe010_1000 | (4 * n), 0x8000_0001 | ((4 + n % 4) << 8)]);
+}
+
+/// What this proves (§12.4 step 119): the same of typed loads.
+#[test]
+fn typed_loads_that_share_a_function_read_as_the_interpreter() {
+    // buffer_load_format_x v<4 + n>, v1, s[0:3], 0 offen offset:<4n>.
+    shares_and_runs_as_interpreted(|n| [0xe000_1000 | (4 * n), 0x8000_0001 | ((4 + n) << 8)]);
+}
+
+/// Checks that eight of `access`, which names a typed access in the
+/// descriptor's format, one unsigned dword, share a function and run on
+/// WARP as the interpreter runs them.
+fn shares_and_runs_as_interpreted(access: fn(u32) -> [u32; 2]) {
     let (descriptor, _) = LAST_REGION_COPY.split_at(6);
-    // buffer_store_format_x v<4 + n % 4>, v1, s[0:3], 0 offen offset:<4n>,
-    // in the descriptor's format, one unsigned dword.
-    let store = |n: u32| [0xe010_1000 | (4 * n), 0x8000_0001 | ((4 + n % 4) << 8)];
-    let stores: Vec<u32> = (0..8).flat_map(store).collect();
-    let program = [descriptor, &stores, &[0xbf81_0000]].concat();
+    let accesses: Vec<u32> = (0..8).flat_map(access).collect();
+    let program = [descriptor, &accesses, &[0xbf81_0000]].concat();
     let lowered = lower_compute(&program, MANY_STEP_LIMIT);
     assert!(lowered.hlsl().contains("shape_args["), "shared functions");
     let (_, ended, _) = regions_interpreted_within(&program, MANY_STEP_LIMIT);
-    assert!(ended.is_ok(), "every store runs: {ended:?}");
+    assert!(ended.is_ok(), "every access runs: {ended:?}");
     regions_as_interpreted(&program, lower_compute, MANY_STEP_LIMIT);
 }
 
@@ -487,8 +506,8 @@ fn many_cases_of_a_shape_at_the_largest_fxc_tables_run_as_the_interpreter_by_bot
             .and_then(|adapter| GpuContext::new(&adapter)));
     // Every wave stops at the refusal after the additions; without it,
     // the program ends and its steps are compared.
-    let most = most_fxc_takes(Some(REFUSED_SINE));
-    many_instances_as_interpreted(&gpu, most, Some(REFUSED_SINE), true);
+    let most = most_fxc_takes(Some(REFUSED_OPCODE));
+    many_instances_as_interpreted(&gpu, most, Some(REFUSED_OPCODE), true);
     many_instances_as_interpreted(&gpu, most, None, true);
 }
 
@@ -504,9 +523,12 @@ fn many_cases_of_a_shape_past_the_static_tables_run_as_the_interpreter_from_buff
             .and_then(|adapter| GpuContext::new(&adapter)));
     // Two rows an addition or more: past the static tables.
     let count = (STATIC_SHAPE_BYTES / 16) as u32;
-    let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), MANY_STEP_LIMIT);
+    let lowered = lower_compute_shared(
+        &many_instances(count, Some(REFUSED_OPCODE)),
+        MANY_STEP_LIMIT,
+    );
     assert!(!lowered.shape_image().0.is_empty(), "the tables in buffers");
-    many_instances_as_interpreted(&gpu, count, Some(REFUSED_SINE), false);
+    many_instances_as_interpreted(&gpu, count, Some(REFUSED_OPCODE), false);
 }
 
 #[test]
@@ -515,27 +537,36 @@ fn many_cases_of_a_shape_past_the_fxc_tables_run_as_the_interpreter_by_dxc() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let past = most_fxc_takes(Some(REFUSED_SINE)) + 1;
-    many_instances_as_interpreted(&gpu, past, Some(REFUSED_SINE), false);
+    let past = most_fxc_takes(Some(REFUSED_OPCODE)) + 1;
+    many_instances_as_interpreted(&gpu, past, Some(REFUSED_OPCODE), false);
 }
 
 /// The threads a group of the group passes: one wave, two, and three of
 /// which the last is partial.
 const GROUP_PASS_THREADS: [usize; 3] = [LANES, 2 * LANES, 2 * LANES + 9];
 
-/// Checks WARP passes of each group-shared program of the corpus, in the
+/// The group-shared programs of the corpus, each with its step limit, but
+/// for those of 16-bit accesses, which have a test of their own.
+const GROUP_PASSES: [(&[u32], u32); 6] = [
+    (GROUP_EXCHANGE, STEP_LIMIT),
+    (GROUP_FLAGS, STEP_LIMIT),
+    (GROUP_PAIRS, STEP_LIMIT),
+    (GROUP_ATOMICS, STEP_LIMIT),
+    (GROUP_WAITS, STEP_LIMIT),
+    (GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
+];
+
+/// Checks WARP passes of each group-shared program of `programs`, in the
 /// lowering and the shared-function lowering, in groups of each of
 /// [`GROUP_PASS_THREADS`], each at its step limit, against
 /// `anaconda_wave::group::Group`'s runs
 /// (§12.4 step 35), each entry compiled by `compile`.
-fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u8>) {
-    for (program, step_limit) in [
-        (GROUP_EXCHANGE, STEP_LIMIT),
-        (GROUP_FLAGS, STEP_LIMIT),
-        (GROUP_PAIRS, STEP_LIMIT),
-        (GROUP_WAITS, STEP_LIMIT),
-        (GROUP_WAITS, GROUP_WAITS_STEP_LIMIT),
-    ] {
+fn group_passes_as_interpreted(
+    gpu: &GpuContext,
+    programs: &[(&[u32], u32)],
+    compile: impl Fn(&str) -> Vec<u8>,
+) {
+    for &(program, step_limit) in programs {
         for lowered in [
             lower_compute(program, step_limit),
             lower_compute_shared(program, step_limit),
@@ -553,12 +584,24 @@ fn group_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u
 }
 
 #[test]
+fn a_group_pass_of_16_bit_accesses_leaves_what_the_group_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let programs = [GROUP_WORDS, GROUP_HALF_WRITTEN].map(|program| (program, STEP_LIMIT));
+    group_passes_as_interpreted(&gpu, &programs, |hlsl| {
+        blob_bytes(&compile(hlsl, PROFILE).unwrap()).to_vec()
+    });
+}
+
+#[test]
 fn a_group_pass_compiled_by_fxc_leaves_what_the_group_interpreter_does() {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    group_passes_as_interpreted(&gpu, |hlsl| {
+    group_passes_as_interpreted(&gpu, &GROUP_PASSES, |hlsl| {
         blob_bytes(&compile(hlsl, PROFILE).unwrap()).to_vec()
     });
 }
@@ -571,12 +614,49 @@ fn a_group_pass_compiled_by_dxc_leaves_what_the_group_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let dxc = require_dxc!(dxc::loaded());
     let target = dxc_profile(PROFILE).unwrap();
-    group_passes_as_interpreted(&gpu, |hlsl| dxc.compile(hlsl, ENTRY, target).unwrap());
+    group_passes_as_interpreted(&gpu, &GROUP_PASSES, |hlsl| {
+        dxc.compile(hlsl, ENTRY, target).unwrap()
+    });
+}
+
+/// Checks WARP passes of groups in waves of 32 lanes, and of the most threads
+/// ([`narrow_passes`]), against the interpreter's (§12.4 steps 88 and 133),
+/// each entry compiled by `compile`.
+fn narrow_passes_as_interpreted(gpu: &GpuContext, compile: impl Fn(&str) -> Vec<u8>) {
+    for (program, form, groups) in narrow_passes() {
+        let lowered = lower_compute_sized(program, form.wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        let code = compile(&lowered.compute_waves(form).unwrap());
+        let passed = group_pass(gpu, &lowered, &code, form.waves(), groups);
+        let interpreted = interpreted_grid(program, form, groups, STEP_LIMIT);
+        compared(&lowered, &passed, interpreted);
+    }
+}
+
+#[test]
+fn a_pass_of_waves_of_32_lanes_compiled_by_fxc_leaves_what_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    narrow_passes_as_interpreted(&gpu, |hlsl| {
+        blob_bytes(&compile(hlsl, PROFILE).unwrap()).to_vec()
+    });
+}
+
+#[test]
+fn a_pass_of_waves_of_32_lanes_compiled_by_dxc_leaves_what_the_interpreter_does() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let dxc = require_dxc!(dxc::loaded());
+    let target = dxc_profile(PROFILE).unwrap();
+    narrow_passes_as_interpreted(&gpu, |hlsl| dxc.compile(hlsl, ENTRY, target).unwrap());
 }
 
 /// What this proves (§12.4 step 82): each thread of a dispatch of groups
 /// in x, y and z is launched with the numbers the interpreter gives it,
-/// and stores where the interpreter's does, by FXC.
+/// and stores where the interpreter's does, by FXC, in both wave sizes.
 #[test]
 fn a_pass_of_groups_in_y_and_z_leaves_what_the_interpreter_does() {
     let _turn = turn();
@@ -585,9 +665,9 @@ fn a_pass_of_groups_in_y_and_z_leaves_what_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     for (form, groups) in GRIDS {
         let program = grid_program(form, groups);
-        let lowered = lower_compute(&program, STEP_LIMIT);
-        let waves = form.threads_in_all().div_ceil(LANES);
-        let passed = group_pass(&gpu, &lowered, &fxc_code(&lowered, form), waves, groups);
+        let lowered = lower_compute_sized(&program, form.wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        let code = fxc_code(&lowered, form);
+        let passed = group_pass(&gpu, &lowered, &code, form.waves(), groups);
         let interpreted = interpreted_grid(&program, form, groups, STEP_LIMIT);
         compared(&lowered, &passed, interpreted);
     }

@@ -2,21 +2,13 @@
 // docs/shader-draw-form.md §12.4 step 46), in place of regions.hlsl's:
 // one test of each region's header, up to MEMORY_REGIONS, through
 // region_header, region_place and region_load, which the entry declares
-// with its regions (compute.rs, written_memory). This is the only prelude
-// text kept twice: regions.hlsl stays as every other entry had it, byte
-// for byte, so their compiled code and the drivers' caches of it do not
-// change.
-
-// The last address mem_dword gave nothing for, and whether there is one:
-// the entry reports it once its wave stops (compute.rs, REPORT_MISS;
-// docs/shader-draw-form.md §12.4 step 56). The last, not the first: a
-// load wholly past its bound still asks for its dword and reads 0, and
-// the load that stops the wave is the last one asked.
-static uint2 missed = uint2(0u, 0u);
-static uint missed_set = 0u;
+// with its regions (compute.rs, written_memory). regions.hlsl stays as
+// every other entry had it, byte for byte, so their compiled code and the
+// drivers' caches of it do not change.
 
 // The dword of the memory at `address`, with y 1 when it is given and
-// dword-aligned, else 0 and 0: from the first region that gives it. The
+// dword-aligned, else 0 and 0: from the first region that gives it, else
+// from the learned commit that holds it. The
 // last region is tried first, so an earlier one that gives it replaces
 // it. A root view has no bounds, and the compiler may run both sides of a
 // select, so each read stays inside its region (index 0 when not given;
@@ -33,8 +25,9 @@ uint2 mem_dword(uint2 address)
     }
     if (given == 0u)
     {
-        missed = address;
-        missed_set = 1u;
+        uint2 dword = learned_or_missed(address);
+        value = dword.x;
+        given = dword.y;
     }
     return given != 0u ? uint2(value, 1u) : uint2(0u, 0u);
 }

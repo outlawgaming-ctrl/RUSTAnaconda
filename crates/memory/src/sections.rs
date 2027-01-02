@@ -50,8 +50,8 @@ pub enum Access {
     /// address is in, as how far the draw reads is not known), or an index
     /// buffer (all of it).
     GpuRead = 1,
-    /// The GPU wrote it: a dispatch's writable region (the section its
-    /// address is in), or a value write.
+    /// The GPU wrote it: the writable region of a dispatch or of a draw's
+    /// vertices (the section its address is in), or a value write.
     GpuWrite = 2,
     /// The CPU wrote it, as an `Unmap` with written bytes said.
     CpuWrite = 4,

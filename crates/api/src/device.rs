@@ -290,6 +290,17 @@ const OM_SET_STENCIL_REF: usize = 24;
 /// PC: each of the 14 call sites read passes one unordered access barrier on
 /// a null resource, as did the 24 calls runs 327, 329 and 330 logged.
 const RESOURCE_BARRIER: usize = 26;
+/// `BeginQuery(query heap, type, u32 index)`, PC slot 52 (run 334).
+const BEGIN_QUERY: usize = 28;
+/// `EndQuery(query heap, type, u32 index)`, PC slot 53 (run 334).
+const END_QUERY: usize = 29;
+/// `ResolveQueryData(query heap, type, u32 start, u32 count, buffer, u64
+/// offset)`, PC slot 54 (run 334).
+const RESOLVE_QUERY_DATA: usize = 30;
+/// The slots whose unserved calls leave their list unmarked: no draw,
+/// clear or copy depends on a query, and what a refused one leaves behind
+/// is a result not known (docs/shader-draw-form.md §12.4 step 126).
+const QUERY_SLOTS: [usize; 3] = [BEGIN_QUERY, END_QUERY, RESOLVE_QUERY_DATA];
 /// Depth bounds, two floats in xmm1 and xmm2 (run 92).
 const SET_DEPTH_BOUNDS: usize = 70;
 /// A console-only bit of the bound pipeline, in edx (run 92).
@@ -443,34 +454,26 @@ fn not_served(
     if kind == LIST_KIND && is_kind(this as *const c_void, LIST_KIND) {
         if list::unmarked(n) {
             with_run(|r| r.hatches.add(Hatch::ListCallUnmarked));
-        } else if !list::records_its_unset(this as *const list::List, n) {
+        } else if !QUERY_SLOTS.contains(&n)
+            && !list::records_its_unset(this as *const list::List, n)
+        {
             list::mark(this as *const list::List, n);
         }
     }
-    // Counted first: the index buffer's cap counts its non-null views.
-    let evidence = trace::evidence_logged(kind, n, seen.before, &args);
-    // Last, so a call logged for another reason takes no late turn.
-    if seen.logged()
-        || trace::view_creation_logged(kind, n, seen.before)
-        || evidence
-        || trace::late_unserved_logged(kind, n)
-    {
+    // Asked again only here: a refused call, never a served one.
+    let refused = (kind == DEVICE_KIND)
+        .then(|| {
+            let replays = with_run(view::replays) == Some(true);
+            let refuse_unchecked = view::early_views_refused();
+            view::RefusedView::of(n, replays, refuse_unchecked, this as *const Object, args)
+        })
+        .flatten();
+    if trace::unserved_logged(kind, n, &args, &seen, refused) {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
         eprintln!("[graphics] {line} not served, callers {}", callers());
         if kind == DEVICE_KIND {
-            // Asked again only here: a logged call, never a served one.
-            let refused = (n == CREATE_VIEW_AT_ADDRESS).then(|| {
-                let replays = with_run(view::replays) == Some(true);
-                let refuse_unchecked = view::early_views_refused();
-                view::view_at_address_refusal(
-                    replays,
-                    refuse_unchecked,
-                    this as *const Object,
-                    args,
-                )
-            });
             let line = view::unserved_view_line(
                 n,
                 &args,
@@ -648,8 +651,9 @@ struct Resource {
     desc: [u8; RESOURCE_DESC_BYTES],
     /// Made over title memory (`CreateResourceAtAddress`), not host memory.
     title: bool,
-    /// A buffer barrier gave it unordered access, or a list copy from such
-    /// a buffer landed in it: the title's GPU may write it
+    /// A buffer barrier gave it unordered access, a list copy from such a
+    /// buffer landed in it or a query resolve names it: the title's GPU may
+    /// write it
     /// (docs/shader-draw-form.md §12.4 step 6). The [`WrittenBy`] bits of
     /// each way it was marked. Only ever set: the object is leaked and
     /// shared by the title's threads.
@@ -897,7 +901,9 @@ pub fn resource_counts() -> ResourceCounts {
 enum WrittenBy {
     /// A buffer barrier record gave it unordered access.
     Barrier = 1,
-    /// A list copy from a buffer the title's GPU may write landed in it.
+    /// A list copy from a buffer the title's GPU may write landed in it, or
+    /// a query resolve (list slot 30) names it: the CPU writes it out of
+    /// order with replay.
     Copy = 2,
 }
 
@@ -914,7 +920,7 @@ pub fn write_target_counts() -> Option<TargetCounts> {
 }
 
 /// [`WRITE_TARGETS`], locked.
-fn write_targets() -> std::sync::MutexGuard<'static, WriteTargets> {
+pub(crate) fn write_targets() -> std::sync::MutexGuard<'static, WriteTargets> {
     WRITE_TARGETS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1841,8 +1847,16 @@ fn root_layout(address: u64, size: u64) -> Result<RootLayout, String> {
     anaconda_pipeline::root_signature::parse(&blob).map_err(|e| format!("layout not read: {e}"))
 }
 
-/// `CreateQueryHeap(desc, riid, out)`: the description is the type, count
-/// and node mask.
+/// A query heap: the object, then its description (the type, the number of
+/// queries and the node mask) when it was read; list slots 28 to 30 check
+/// it.
+#[repr(C)]
+struct QueryHeap {
+    object: Object,
+    desc: Option<[u32; 3]>,
+}
+
+/// `CreateQueryHeap(desc, riid, out)`.
 extern "win64" fn create_query_heap(
     _this: *const Object,
     desc: *const [u32; 3],
@@ -1850,8 +1864,14 @@ extern "win64" fn create_query_heap(
     out: *mut *const c_void,
 ) -> u32 {
     // SAFETY: the title's description, when not null.
-    let desc = unsafe { desc.as_ref() };
-    made(QUERY_HEAP_KIND, iid, format!("description {desc:?}"), out)
+    let desc = unsafe { desc.as_ref() }.copied();
+    made_as(
+        QUERY_HEAP_KIND,
+        iid,
+        format!("description {desc:?}"),
+        out,
+        |object| QueryHeap { object, desc },
+    )
 }
 
 /// A command signature: the object, then the argument types its
@@ -2598,6 +2618,9 @@ const fn list_vtable() -> Vtable {
     v.0[COPY_BUFFER_REGION] = list::copy_buffer_region as *const ();
     v.0[BARRIER] = list::barrier as *const ();
     v.0[RESOURCE_BARRIER] = list::resource_barrier as *const ();
+    v.0[BEGIN_QUERY] = list::begin_query as *const ();
+    v.0[END_QUERY] = list::end_query as *const ();
+    v.0[RESOLVE_QUERY_DATA] = list::resolve_query_data as *const ();
     v.0[EXECUTE_INDIRECT] = list::execute_indirect as *const ();
     v.0[DISPATCH_MESH] = list::dispatch_mesh as *const ();
     v
@@ -3661,6 +3684,9 @@ mod tests {
             *mut *const c_void,
         ) -> u32 = unsafe { std::mem::transmute(slot(device, CREATE_QUERY_HEAP)) };
         assert_eq!(query(&DEVICE, &[1, 8, 1], &[0; 16], &mut out), S_OK);
+        // The heap keeps its description, for the list's query calls.
+        // SAFETY: a query heap just made, alive for the process.
+        assert_eq!(unsafe { &*out.cast::<QueryHeap>() }.desc, Some([1, 8, 1]));
         let command: extern "win64" fn(
             *const Object,
             *const [u8; 16],

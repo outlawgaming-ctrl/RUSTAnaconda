@@ -1,10 +1,11 @@
 //! The loads, stores and level-zero samples and gathers, and addresses
 //! each in a VGPR of its own.
 
+use super::shape::{value, wave_of, CLAMPED};
 use super::*;
 use std::collections::BTreeSet;
 
-const LOAD: Line = (
+pub(super) const LOAD: Line = (
     "image_load v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
     &[0xf0001f08, 0x00020400],
 );
@@ -12,7 +13,7 @@ const LOAD_XZ_NSA: Line = (
     "image_load v[4:5], [v0, v2], s[8:15] dmask:0x5 dim:SQ_RSRC_IMG_2D unorm",
     &[0xf000150a, 0x00020400, 0x00000002],
 );
-const STORE: Line = (
+pub(super) const STORE: Line = (
     "image_store v[4:7], v[0:1], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D unorm",
     &[0xf0201f08, 0x00020400],
 );
@@ -40,8 +41,26 @@ const GATHER_LZ_Z_NSA: Line = (
     "image_gather4_lz v[4:7], [v0, v2], s[8:15], s[16:19] dmask:0x4 dim:SQ_RSRC_IMG_2D",
     &[0xf11c040a, 0x00820400, 0x00000002],
 );
+const GATHER_O: Line = (
+    "image_gather4_lz_o v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x1 dim:SQ_RSRC_IMG_2D",
+    &[0xf15c0108, 0x00820400],
+);
+const GATHER_O_Z_A16: Line = (
+    "image_gather4_lz_o v[4:7], [v3, v0], s[8:15], s[16:19] dmask:0x4 dim:SQ_RSRC_IMG_2D a16",
+    &[0xf15c040a, 0x40820403, 0x00000000],
+);
+const GATHER_O_ARRAY: Line = (
+    "image_gather4_lz_o v[4:7], [v3, v0, v1, v2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D_ARRAY",
+    &[0xf15c022a, 0x00820403, 0x00020100],
+);
+const GATHER_ARRAY: Line = (
+    "image_gather4_lz v[4:7], v[0:2], s[8:15], s[16:19] dmask:0x2 dim:SQ_RSRC_IMG_2D_ARRAY",
+    &[0xf11c0228, 0x00820400],
+);
 /// The accesses, each in one form.
-const ALL: [Line; 5] = [SAMPLE, SAMPLE_LZ, GATHER_LZ, LOAD, STORE];
+const ALL: [Line; 7] = [
+    SAMPLE, SAMPLE_B, SAMPLE_L, SAMPLE_LZ, GATHER_LZ, LOAD, STORE,
+];
 
 /// A bilinear S#, clamped to the last texel.
 const BILINEAR: [u32; 4] = [
@@ -54,7 +73,7 @@ const BILINEAR: [u32; 4] = [
 /// A wave as [`wave`]'s with a bilinear S#, given writable memory, lane `l`
 /// at the integer coordinates `at(l)`, and v1's in v2 too, where the NSA
 /// lines look.
-fn placed(at: impl Fn(usize) -> (u32, u32)) -> Wave64 {
+pub(super) fn placed(at: impl Fn(usize) -> (u32, u32)) -> Wave64 {
     let mut wave = wave(plain_t(), BILINEAR, |_| (0.0, 0.0));
     wave.writable = true;
     for lane in 0..LANES {
@@ -77,12 +96,12 @@ fn between(at: impl Fn(usize) -> (f32, f32)) -> Wave64 {
     })
 }
 
-fn active() -> impl Iterator<Item = usize> {
+pub(super) fn active() -> impl Iterator<Item = usize> {
     (0..LANES).filter(|lane| SOME_LANES >> lane & 1 == 1)
 }
 
 /// The data VGPRs `line` leaves in lane `lane`, `count` of them.
-fn data(wave: &Wave64, lane: usize, count: u8) -> Vec<u32> {
+pub(super) fn data(wave: &Wave64, lane: usize, count: u8) -> Vec<u32> {
     (4..4 + count).map(|reg| wave.vgpr(reg, lane)).collect()
 }
 
@@ -220,7 +239,7 @@ fn a_stored_small_float_is_rounded_towards_zero() {
 }
 
 /// The image of `wave` after a run.
-fn texels(wave: &Wave64) -> &[[u32; CHANNELS]] {
+pub(super) fn texels(wave: &Wave64) -> &[[u32; CHANNELS]] {
     &wave.images[0].texels
 }
 
@@ -303,7 +322,12 @@ fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
     // Whatever EXEC holds: it is the wave's rule.
     read_only.exec = 0;
     assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
-    assert_eq!(Wave64::refusal(&decoded(STORE)), Some(store::READ_ONLY));
+    // A vertex's wave that stores to buffers writes no image either.
+    read_only.stores = true;
+    assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
+    for refusal in [Wave64::refusal, Wave64::vertex_refusal] {
+        assert_eq!(refusal(&decoded(STORE)), Some(store::READ_ONLY));
+    }
     assert_eq!(Wave64::writable_refusal(&decoded(STORE)), None);
 
     for sel in [[6, 5, 4, 7], [4, 5, 6, 1], [4, 4, 4, 4]] {
@@ -377,21 +401,30 @@ fn a_store_keeps_the_channels_its_format_holds() {
         let before = wave.images.clone();
         assert_eq!(refusal(run(&mut wave, STORE)), why, "{format}");
         let named = Texture::of(wave.images[0].t);
-        assert_eq!(named.check_op(ImageOp::Store), Err(why));
+        assert_eq!(named.check_op(ImageOp::Store, Shape::Plane), Err(why));
         assert!(wave.images == before);
     }
-    for (format, _) in STORED_FORMATS {
-        assert!(KNOWN_FORMATS.contains(&format), "{format}");
+    let (floats, integers) = STORED_FORMATS.split_at(STORED_FORMATS.len() - INTEGER_FORMATS.len());
+    for (format, _) in floats {
+        assert!(KNOWN_FORMATS.contains(format), "{format}");
     }
+    assert!(integers
+        .iter()
+        .map(|(format, _)| *format)
+        .eq(INTEGER_FORMATS));
     // The known formats no store runs to: 8_8_8_8_SRGB and the blocks.
     let read_only = [130, 169, 170, 173, 174, 175, 176, 177, 178, 181, 182];
-    assert_eq!(KNOWN_FORMATS.len(), STORED_FORMATS.len() + read_only.len());
+    assert_eq!(KNOWN_FORMATS.len(), floats.len() + read_only.len());
     for format in read_only {
         let t = Texture { format, ..t };
         for op in [ImageOp::Sample, ImageOp::SampleZero, ImageOp::Load] {
-            assert_eq!(t.check_op(op), Ok(()), "{format} {op:?}");
+            assert_eq!(t.check_op(op, Shape::Plane), Ok(()), "{format} {op:?}");
         }
-        assert_eq!(t.check_op(ImageOp::Store), Err(TEXTURE_FORM), "{format}");
+        assert_eq!(
+            t.check_op(ImageOp::Store, Shape::Plane),
+            Err(TEXTURE_FORM),
+            "{format}"
+        );
     }
 }
 
@@ -487,6 +520,73 @@ fn a_gather_gives_one_channel_of_four_texels_from_the_lower_left_round() {
 }
 
 #[test]
+fn a_gathers_offsets_move_its_texels_across_and_down() {
+    // The taps of (0, 0) moved: signed, each of six bits, those beside them
+    // and the third byte of no use.
+    let held = |x: i32, y: i32| (x as u32 & 0x3f) | (y as u32 & 0x3f) << 8 | 0xff00_c0c0;
+    for (x, y) in [
+        (0, 0),
+        (1, 0),
+        (2, -1),
+        (-1, 1),
+        (3, 0),
+        (31, 31),
+        (-32, -32),
+    ] {
+        let mut wave = between(|_| (0.0, 0.0));
+        for lane in 0..LANES {
+            let [u, v] = [0, 1].map(|reg| wave.vgpr(reg, lane));
+            for (reg, of) in (0..).zip([held(x, y) | 0x3f << 16, u, v]) {
+                wave.set_vgpr(reg, lane, of);
+            }
+        }
+        run(&mut wave, GATHER_O).unwrap();
+        let inside = |at: i32, size: u32| at.clamp(0, size as i32 - 1) as u32;
+        let want = [(0, 1), (1, 1), (1, 0), (0, 0)]
+            .map(|(i, j)| texel(inside(x + i, WIDTH), inside(y + j, HEIGHT), 0));
+        for lane in active() {
+            assert_eq!(data(&wave, lane, 4), want, "({x}, {y})");
+        }
+        assert_eq!(data(&wave, 1, 4), [UNTOUCHED; 4], "a lane not active");
+    }
+    // Beside 16-bit coordinates, both 0.5: between texels 1 and 2 across.
+    let mut halves = between(|_| (0.0, 0.0));
+    for lane in 0..LANES {
+        halves.set_vgpr(0, lane, 0x3800_3800);
+        halves.set_vgpr(3, lane, held(1, 0));
+    }
+    run(&mut halves, GATHER_O_Z_A16).unwrap();
+    let want = [(2, 1), (3, 1), (3, 0), (2, 0)].map(|(x, y)| texel(x, y, 2));
+    assert_eq!(data(&halves, 0, 4), want);
+}
+
+#[test]
+fn a_gather_of_an_array_is_of_the_layer_its_third_coordinate_names() {
+    let middle = 0.5f32.to_bits();
+    for (layer, named) in [(-1.0f32, 0), (0.0, 0), (1.2, 1), (2.5, 2), (9.0, 2)] {
+        let moved = 1 | 0x3f << 8;
+        let mut wave = wave_of(Shape::Layers, CLAMPED, |_| {
+            [middle, middle, layer.to_bits(), moved]
+        });
+        let mut over = wave.clone();
+        run(&mut wave, GATHER_ARRAY).unwrap();
+        run(&mut over, GATHER_O_ARRAY).unwrap();
+        let round = |x: u32, y: u32| {
+            [(x, y + 1), (x + 1, y + 1), (x + 1, y), (x, y)]
+                .map(|(x, y)| value(0, [x, y, named]).to_bits())
+        };
+        for lane in active() {
+            assert_eq!(data(&wave, lane, 4), round(1, 1), "layer {layer}");
+            assert_eq!(data(&over, lane, 4), round(2, 0), "layer {layer}, moved");
+        }
+    }
+    let nan = wave_of(Shape::Layers, CLAMPED, |_| {
+        [middle, middle, f32::NAN.to_bits()]
+    });
+    refused(nan, GATHER_ARRAY, float::NAN, "a NaN layer");
+}
+
+#[test]
 fn each_access_is_refused_by_name_and_writes_nothing() {
     let backwards = t_words(2 * WIDTH, 2 * HEIGHT, [4, 5, 6, 7], (1, 0), 9);
     let array = t_words(WIDTH, HEIGHT, [4, 5, 6, 7], (0, 0), 13);
@@ -570,8 +670,13 @@ fn a_load_and_the_level_zero_reads_take_the_base_level_of_several() {
         wrong.images = vec![image(t, 2 * WIDTH + 1, 2 * HEIGHT + 1)];
         refused(wrong, line, NOT_GIVEN, line.0);
     }
-    // The levels an image_sample may choose are all asked for.
-    for (line, why) in [(SAMPLE, NOT_GIVEN), (STORE, LEVELS)] {
+    // The levels a sample may pick are all asked for.
+    for (line, why) in [
+        (SAMPLE, NOT_GIVEN),
+        (SAMPLE_B, NOT_GIVEN),
+        (SAMPLE_L, NOT_GIVEN),
+        (STORE, LEVELS),
+    ] {
         let wave = of_several_levels(inside(line));
         let before = wave.images.clone();
         let mut ran = wave.clone();

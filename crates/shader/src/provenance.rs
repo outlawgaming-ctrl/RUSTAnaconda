@@ -1,6 +1,7 @@
 //! Where a program's scalar values come from (docs/shader-draw-form.md §10;
 //! the shader resources plan, D2 and D5). A report, but for one use:
-//! lowering reads it for where an image access's T# is loaded from
+//! lowering reads it for where an image access's T# is loaded from, by the
+//! scalar loads and operations the host runs before the draw
 //! ([`ImageSources`], docs/shader-draw-form.md §11.10).
 //!
 //! One dataflow pass over the cases a survey reaches gives each SGPR dword,
@@ -16,11 +17,13 @@
 //! distinct buffers, images and samplers a shader names.
 //!
 //! The pass knows only what `anaconda-wave` models and the ISA states
-//! (CREDITS.md); anything else it meets gives `Unknown`, never a guess:
+//! (CREDITS.md); anything else it meets gives `Unknown`, never a guess,
+//! with what it rests on ([`Leaf`]):
 //!
 //! - A scalar operation gives `Uniform` only when the interpreter runs it
 //!   as a function of its sources (`scalar::PURE`, `s_mulk_i32`,
-//!   `s_bfe_u32`, `s_bitset*`) and every source, SCC included where the
+//!   `s_bfe_u32`, `s_bitset*`, and the `s_cmpk_*`, which write SCC alone)
+//!   and every source, SCC included where the
 //!   ISA names it as an input, is `Launch`, `Const`, `Uniform` or `Loaded`
 //!   through an address that is not unknown. A `Uniform` value names the
 //!   instruction that made it, so two different ones meeting where paths
@@ -51,18 +54,18 @@ use anaconda_pipeline::launch::{SlotMask, SLOT_DWORDS};
 use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
-use anaconda_wave::float::Basis;
-use anaconda_wave::image::ImageSite;
+use anaconda_wave::float::{Basis, Output};
+use anaconda_wave::image::{BufferSite, ImageSite, Load, LoadBase, Step, Word, TEXTURE_SGPRS};
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
-use anaconda_wave::memory::{ScalarLoad, DWORD_BYTES};
+use anaconda_wave::memory::{ScalarBase, ScalarLoad, DWORD_BYTES};
 use anaconda_wave::scalar::{
-    hardware_register, immediate, mode_write, register_write, Pure, ADD_CONSTANT, CLEAR_BIT,
-    CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXTRACT_FIELD,
-    EXTRACT_SIGNED_FIELD, MODE_REGISTER, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT,
-    SET_BIT_64,
+    exec_op, hardware_register, immediate, mode_write, register_write, Pure, ADD_CONSTANT,
+    CLEAR_BIT, CLEAR_BIT_64, COMPARE_CONSTANT, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64,
+    COUNTER_WAITS, EXTRACT_FIELD, EXTRACT_SIGNED_FIELD, MODE_REGISTER, MOVE_CONSTANT,
+    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
 };
-use anaconda_wave::vector::{lanewise, split, Lanewise};
+use anaconda_wave::vector::{lanewise, rests_on_half_mode, split, Lanewise, SWAP};
 use anaconda_wave::{base_name, Refusal, SGPRS};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -83,7 +86,8 @@ pub(crate) const READS_SCC: [&str; 2] = ["s_addc_u32", "s_subb_u32"];
 pub(crate) const SELECTS: [&str; 2] = ["s_cselect_b32", "s_cselect_b64"];
 /// The scalar operations, beside [`PURE`], that the interpreter runs as a
 /// function of their sources and destination (`scalar.rs`). Of them only
-/// `s_addk_i32` writes SCC ([`writes_scc`]).
+/// `s_addk_i32` writes SCC ([`writes_scc`]). The `s_cmpk_*`, which write
+/// nothing else, are followed apart ([`COMPARE_CONSTANT`]).
 const READS_DESTINATION: [&str; 6] = [
     MULTIPLY_CONSTANT,
     ADD_CONSTANT,
@@ -94,9 +98,6 @@ const READS_DESTINATION: [&str; 6] = [
 ];
 /// The scalar field extracts, which write SCC (`scalar.rs`).
 const EXTRACT_FIELDS: [&str; 2] = [EXTRACT_FIELD, EXTRACT_SIGNED_FIELD];
-/// How the SOPK compares' names start. Their SDST operand is a source:
-/// they write SCC only (ISA XML).
-const COMPARE_CONSTANT: &str = "s_cmpk_";
 /// The copies: what they write is what they read.
 const COPIES: [&str; 2] = ["s_mov_b32", "s_mov_b64"];
 /// The conditional copies: what they write is what they read or what the
@@ -107,6 +108,84 @@ pub(crate) const CONDITIONAL_COPIES: [&str; 2] = [CONDITIONAL_MOVE, CONDITIONAL_
 const INDEXED_WRITES: [&str; 3] = ["s_movreld_b32", "s_movreld_b64", "s_movrelsd_2_b32"];
 /// The jumps to a register's address: a call and a jump.
 const JUMPS: [&str; 2] = [CALL_REGISTER, JUMP_REGISTER];
+
+/// The scalar loads and operations between the launch and an image access's
+/// T#, its own load among them, that the host runs at most for one: it runs
+/// them at each draw.
+const STEPS_MOST: usize = 32;
+/// The operation [`MULTIPLY_CONSTANT`] is, of its destination and its
+/// constant: one of [`PURE`].
+const MULTIPLY: &str = "s_mul_i32";
+
+/// What a value rests on that the host cannot work out before a draw, for
+/// the log (docs/shader-draw-form.md §12.4 step 108). Of several the last
+/// named here is kept: what may be lane data, which no host work can find
+/// before the draw, outweighs what the pass could be taught to follow.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Leaf {
+    /// Each dword is followed, but the T# is not one load's eight in order.
+    NotOneLoad,
+    /// More than [`STEPS_MOST`] loads and operations.
+    TooLong,
+    /// A scalar instruction or operand not followed.
+    Scalar,
+    /// M0 or EXEC, which the pass does not follow.
+    ExecOrM0,
+    /// VCC, which it does not follow either.
+    Vcc,
+    /// Whatever a call with no callee linked left.
+    Call,
+    /// A value that differs by the path taken or changes in a loop.
+    Paths,
+    /// What a vector instruction gave, such as `v_readfirstlane_b32`: lane
+    /// data, or a value of the whole draw that only passed through a VGPR,
+    /// which the pass does not tell apart.
+    Vector,
+}
+
+impl Leaf {
+    /// Every kind, in order.
+    pub(crate) const ALL: [Leaf; 8] = [
+        Leaf::NotOneLoad,
+        Leaf::TooLong,
+        Leaf::Scalar,
+        Leaf::ExecOrM0,
+        Leaf::Vcc,
+        Leaf::Call,
+        Leaf::Paths,
+        Leaf::Vector,
+    ];
+
+    /// What the base of a V# rests on that the host cannot follow
+    /// ([`ImageSources::buffer`]), as the draw line names it.
+    pub(crate) const fn of_a_base(self) -> &'static str {
+        match self {
+            Leaf::TooLong => "more than 32 scalar steps",
+            Leaf::NotOneLoad | Leaf::Scalar => "a scalar instruction not followed",
+            Leaf::ExecOrM0 => "M0 or EXEC",
+            Leaf::Vcc => "VCC",
+            Leaf::Call => "what a call left",
+            Leaf::Paths => "the path taken or a loop",
+            Leaf::Vector => "a vector instruction's result",
+        }
+    }
+
+    /// What an image access whose T# rests on this stops with.
+    pub(crate) const fn refusal(self) -> Refusal {
+        Refusal::Unestablished(match self {
+            Leaf::NotOneLoad => return DESCRIPTOR_NOT_TRACED,
+            Leaf::TooLong => {
+                "an image access whose T# is more than 32 scalar steps from the launch"
+            }
+            Leaf::Scalar => "an image access whose T# rests on a scalar instruction not followed",
+            Leaf::ExecOrM0 => "an image access whose T# rests on M0 or EXEC",
+            Leaf::Vcc => "an image access whose T# rests on VCC",
+            Leaf::Call => "an image access whose T# rests on what a call left",
+            Leaf::Paths => "an image access whose T# differs by the path taken or in a loop",
+            Leaf::Vector => "an image access whose T# rests on a vector instruction's result",
+        })
+    }
+}
 
 /// What an SGPR dword holds, as far as the pass can tell.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -132,14 +211,15 @@ pub(crate) enum Origin {
     /// but no chain of loads.
     Uniform { at: usize, dword: usize },
     /// Anything else, among it what lane data, compare masks or EXEC
-    /// made.
-    Unknown,
+    /// made, by what it rests on.
+    Unknown(Leaf),
 }
 
 impl Origin {
     /// What a dword holds where paths with `self` and `other` join: the
     /// value they agree on, the return addresses of all the calls, one
-    /// site's dword through the less known address, or unknown.
+    /// site's dword through the less known address, or unknown, by the last
+    /// kind of the two and of [`Leaf::Paths`].
     fn join(&self, other: &Origin) -> Origin {
         match (self, other) {
             (one, two) if one == two => one.clone(),
@@ -169,17 +249,27 @@ impl Origin {
                 dword: *dword,
                 address: *address.max(other),
             },
-            _ => Origin::Unknown,
+            _ => {
+                let leaves = [self, other].into_iter().filter_map(Origin::leaf);
+                Origin::Unknown(leaves.fold(Leaf::Paths, Leaf::max))
+            }
         }
     }
 
-    /// Whether a scalar operation from this gives a value the same for
-    /// the whole draw.
-    fn is_uniform(&self) -> bool {
+    /// What this rests on that is not known the same for the whole draw;
+    /// `None` when a scalar operation from it gives a value that is.
+    fn leaf(&self) -> Option<Leaf> {
         match self {
-            Origin::Launch(_) | Origin::Const(_) | Origin::Uniform { .. } => true,
-            Origin::Loaded { address, .. } => *address != Address::Unknown,
-            Origin::Link { .. } | Origin::Unknown => false,
+            Origin::Unknown(leaf)
+            | Origin::Loaded {
+                address: Address::Unknown(leaf),
+                ..
+            } => Some(*leaf),
+            Origin::Link { .. } => Some(Leaf::Scalar),
+            Origin::Launch(_)
+            | Origin::Const(_)
+            | Origin::Uniform { .. }
+            | Origin::Loaded { .. } => None,
         }
     }
 }
@@ -192,9 +282,9 @@ pub(crate) enum Address {
     Static,
     /// Else the same for the whole draw: each dword of base and offset is.
     Uniform,
-    /// Anything else. The dwords loaded are counted as uses of the site
-    /// but are no value the pass can name.
-    Unknown,
+    /// Anything else, by what it rests on. The dwords loaded are counted as
+    /// uses of the site but are no value the pass can name.
+    Unknown(Leaf),
 }
 
 /// The class of a register tuple: `launch` (a run of launch SGPRs in
@@ -210,23 +300,17 @@ fn class(tuple: &[Origin]) -> &'static str {
                 .all(|(n, origin)| of(origin) == Some((key, n)))
         })
     };
-    let any = |address| {
-        tuple
-            .iter()
-            .any(|origin| matches!(origin, Origin::Loaded { address: at, .. } if *at == address))
-    };
-    if tuple.contains(&Origin::Unknown) || any(Address::Unknown) {
+    let any = |of: fn(&Origin) -> bool| tuple.iter().any(of);
+    let link = |origin: &Origin| matches!(origin, Origin::Link { .. });
+    if tuple.iter().any(|o| !link(o) && o.leaf().is_some()) {
         "unknown"
-    } else if tuple
-        .iter()
-        .any(|origin| matches!(origin, Origin::Link { .. }))
-    {
+    } else if any(link) {
         "link"
-    } else if any(Address::Uniform)
-        || tuple
-            .iter()
-            .any(|origin| matches!(origin, Origin::Uniform { .. }))
-    {
+    } else if any(|origin| {
+        let address = Address::Uniform;
+        matches!(origin, Origin::Uniform { .. })
+            || matches!(origin, Origin::Loaded { address: at, .. } if *at == address)
+    }) {
         "uniform"
     } else if ordered(|origin| match origin {
         Origin::Launch(sgpr) => Some((0, *sgpr)),
@@ -311,7 +395,7 @@ impl State {
     fn launch() -> State {
         State {
             sgprs: (0..SGPRS).map(Origin::Launch).collect(),
-            scc: Origin::Unknown,
+            scc: Origin::Unknown(Leaf::Scalar),
             mode: Mode::Launch,
         }
     }
@@ -319,8 +403,8 @@ impl State {
     /// After a call with no callee linked: nothing known.
     fn unknown() -> State {
         State {
-            sgprs: vec![Origin::Unknown; SGPRS],
-            scc: Origin::Unknown,
+            sgprs: vec![Origin::Unknown(Leaf::Call); SGPRS],
+            scc: Origin::Unknown(Leaf::Call),
             mode: Mode::Unknown,
         }
     }
@@ -342,7 +426,8 @@ impl State {
 
     /// What operand `op` of `inst` reads, a dword each.
     fn read(&self, inst: &Instruction, op: &Operand) -> Vec<Origin> {
-        let unknown = |count: u8| vec![Origin::Unknown; usize::from(count)];
+        let not_followed = Origin::Unknown(Leaf::Scalar);
+        let unknown = |count: u8| vec![not_followed.clone(); usize::from(count)];
         match op.value {
             Value::Sgpr {
                 first,
@@ -351,7 +436,7 @@ impl State {
             } => {
                 let first = usize::from(first);
                 (first..first + usize::from(count))
-                    .map(|sgpr| self.sgprs.get(sgpr).cloned().unwrap_or(Origin::Unknown))
+                    .map(|sgpr| self.sgprs.get(sgpr).unwrap_or(&not_followed).clone())
                     .collect()
             }
             Value::Sgpr { count, .. } | Value::Ttmp { count, .. } => unknown(count),
@@ -359,7 +444,16 @@ impl State {
                 reg: Special::Null,
                 count,
             } => vec![Origin::Const(0); usize::from(count)],
-            Value::Special { count, .. } => unknown(count),
+            Value::Special { reg, count } => {
+                let leaf = match reg {
+                    Special::VccLo | Special::VccHi | Special::Vccz => Leaf::Vcc,
+                    Special::ExecLo | Special::ExecHi | Special::Execz | Special::M0 => {
+                        Leaf::ExecOrM0
+                    }
+                    _ => Leaf::Scalar,
+                };
+                vec![Origin::Unknown(leaf); usize::from(count)]
+            }
             _ => match Source::of(inst, op) {
                 Ok((Source::Constant(bits), wide)) => {
                     let dwords = [bits as u32, (bits >> u32::BITS) as u32];
@@ -381,7 +475,7 @@ impl State {
                 misaligned: false,
             } => {
                 let first = usize::from(first);
-                let values = values.chain(iter::repeat(Origin::Unknown));
+                let values = values.chain(iter::repeat(Origin::Unknown(Leaf::Scalar)));
                 for (sgpr, value) in (first..first + usize::from(count)).zip(values) {
                     if let Some(slot) = self.sgprs.get_mut(sgpr) {
                         *slot = value;
@@ -389,7 +483,7 @@ impl State {
                 }
             }
             // Which registers such a write reaches is not established.
-            Value::Sgpr { .. } => self.sgprs.fill(Origin::Unknown),
+            Value::Sgpr { .. } => self.sgprs.fill(Origin::Unknown(Leaf::Scalar)),
             _ => {}
         }
     }
@@ -418,15 +512,22 @@ impl State {
             return;
         }
         self.mode = self.mode_after(inst, name);
-        if INDEXED_WRITES.contains(&name) {
-            self.sgprs.fill(Origin::Unknown);
+        let indexed = INDEXED_WRITES.contains(&name);
+        let unknown = Origin::Unknown(match inst.encoding {
+            _ if indexed || exec_op(inst).is_some() => Leaf::ExecOrM0,
+            _ if scalar => Leaf::Scalar,
+            Encoding::Smem => Leaf::Scalar,
+            _ => Leaf::Vector,
+        });
+        if indexed {
+            self.sgprs.fill(unknown.clone());
         }
         for dst in destinations(inst) {
-            self.write(dst, iter::empty());
+            self.write(dst, iter::repeat(unknown.clone()));
         }
         if scalar {
             // The operation may set SCC; how is not followed.
-            self.scc = Origin::Unknown;
+            self.scc = unknown;
         }
     }
 
@@ -447,12 +548,10 @@ impl State {
             )
         });
         if !register && matches!(class(&base), "launch" | "loaded" | "const") {
-            Address::Static
-        } else if base.iter().chain(&offset).all(Origin::is_uniform) {
-            Address::Uniform
-        } else {
-            Address::Unknown
+            return Address::Static;
         }
+        let leaf = base.iter().chain(&offset).filter_map(Origin::leaf).max();
+        leaf.map_or(Address::Uniform, Address::Unknown)
     }
 
     /// A scalar operation the pass follows; false for any other.
@@ -507,25 +606,25 @@ impl State {
             self.write(dst, iter::once(Origin::Const(i32::from(constant) as u32)));
             return true;
         }
-        if pure.is_none() && !EXTRACT_FIELDS.contains(&name) && !READS_DESTINATION.contains(&name) {
+        // A compare with a constant reads its SDST operand and writes none.
+        let compares = name.starts_with(COMPARE_CONSTANT);
+        let reads_destination = compares || READS_DESTINATION.contains(&name);
+        if pure.is_none() && !EXTRACT_FIELDS.contains(&name) && !reads_destination {
             return false;
         }
         let dst = inst.operand(Field::Sdst);
         let mut sources: Vec<Origin> = [Field::Ssrc0, Field::Ssrc1]
             .iter()
             .filter_map(|&field| inst.operand(field))
-            .chain(dst.filter(|_| READS_DESTINATION.contains(&name)))
+            .chain(dst.filter(|_| reads_destination))
             .flat_map(|op| self.read(inst, op))
             .collect();
         if READS_SCC.contains(&name) {
             sources.push(self.scc.clone());
         }
-        let uniform = sources.iter().all(Origin::is_uniform);
-        let made = |dword| match uniform {
-            true => Origin::Uniform { at, dword },
-            false => Origin::Unknown,
-        };
-        if let Some(dst) = dst {
+        let leaf = sources.iter().filter_map(Origin::leaf).max();
+        let made = |dword| leaf.map_or(Origin::Uniform { at, dword }, Origin::Unknown);
+        if let Some(dst) = dst.filter(|_| !compares) {
             self.write(dst, (0..).map(made));
         }
         if writes_scc(name) {
@@ -547,13 +646,14 @@ impl State {
         second: &Operand,
     ) -> Vec<Origin> {
         let second = self.read(inst, second);
-        let scc = self.scc.is_uniform();
-        let made = |(dword, (one, two)): (usize, (Origin, &Origin))| match (one, two) {
-            (one, two) if one == *two => one,
-            (one, two) if scc && one.is_uniform() && two.is_uniform() => {
-                Origin::Uniform { at, dword }
+        let made = |(dword, (one, two)): (usize, (Origin, &Origin))| {
+            let leaf = [&self.scc, &one, two].into_iter().filter_map(Origin::leaf);
+            match (one.join(two), leaf.max()) {
+                (Origin::Unknown(_), None) => Origin::Uniform { at, dword },
+                // No path differs here: what the choice rests on says why.
+                (Origin::Unknown(_), Some(leaf)) => Origin::Unknown(leaf),
+                (agreed, _) => agreed,
             }
-            (one, two) => one.join(two),
         };
         let pairs = self.read(inst, first).into_iter().zip(&second);
         pairs.enumerate().map(made).collect()
@@ -599,22 +699,26 @@ fn sets_scc(op: Pure) -> bool {
 
 /// Whether the scalar operation named `name` that the interpreter runs as
 /// a function of its sources writes SCC: one of [`PURE`] that sets it, a
-/// field extract, or `s_addk_i32` (its signed overflow).
+/// field extract, `s_addk_i32` (its signed overflow), or a compare with a
+/// constant.
 pub(crate) fn writes_scc(name: &str) -> bool {
     let pure = PURE.iter().find(|(n, _)| *n == name);
     pure.map_or(
-        EXTRACT_FIELDS.contains(&name) || name == ADD_CONSTANT,
+        EXTRACT_FIELDS.contains(&name)
+            || name == ADD_CONSTANT
+            || name.starts_with(COMPARE_CONSTANT),
         |(_, op)| sets_scc(*op),
     )
 }
 
 /// The operands `inst` writes: a scalar load's data, none for a SOPK
-/// compare or counter wait, or the destinations before an instruction's
-/// sources. A source taken for one is only made `Unknown`.
+/// compare or counter wait, both of an exchange, or the destinations before an
+/// instruction's sources. A source taken for one is only made `Unknown`.
 pub(crate) fn destinations(inst: &Instruction) -> Vec<&Operand> {
     match inst.encoding {
         Encoding::Smem => inst.operand(Field::Sdata).into_iter().collect(),
         Encoding::Sopk if reads_sdst_only(base_name(inst.info.name)) => Vec::new(),
+        _ if base_name(inst.info.name) == SWAP => inst.operands.iter().collect(),
         _ => split(inst).0.iter().collect(),
     }
 }
@@ -692,7 +796,7 @@ pub(crate) fn reads<'a>(
     name: &'a str,
 ) -> impl Iterator<Item = (&'a Operand, Use)> {
     let written = destinations(inst);
-    let reads_destination = READS_DESTINATION.contains(&name);
+    let reads_destination = name == SWAP || READS_DESTINATION.contains(&name);
     inst.operands
         .iter()
         .filter(move |op| reads_destination || !written.iter().any(|dst| std::ptr::eq(*dst, *op)))
@@ -726,7 +830,8 @@ pub struct Provenance {
     /// Each read of a return address by something but a copy or a return,
     /// as `read by <mnemonic>`.
     pub links: Tally,
-    /// The mode at each float operation that rounds or runs a stand-in.
+    /// The mode at each float operation whose result rests on it
+    /// ([`rounds`]).
     pub modes: Tally,
     /// The most distinct static resource tuples.
     pub most: Most,
@@ -749,8 +854,8 @@ fn site_dwords(sites: &BTreeMap<usize, usize>) -> Vec<usize> {
     sites.keys().copied().collect()
 }
 
-/// Where the image accesses of `cases`, a lowering's, load their T#s: the
-/// pass, run once for them all.
+/// Where the image accesses of `cases`, a lowering's, load their T#s, and its
+/// buffer writes have their V#s' bases from: the pass, run once for them all.
 pub(crate) struct ImageSources<'a> {
     cases: &'a BTreeMap<usize, Reached>,
     site_dwords: Vec<usize>,
@@ -768,52 +873,189 @@ impl<'a> ImageSources<'a> {
     }
 
     /// Where the access at dword `at` loads its T#, from SGPR `texture` on:
-    /// one scalar load's run of eight dwords whose address is static and
-    /// whose base is a launch SGPR pair, or a launch SGPR and a constant 0
-    /// high half ([`DESCRIPTOR_NOT_TRACED`] otherwise).
-    pub(crate) fn site(&self, at: usize, texture: usize) -> Result<ImageSite, Refusal> {
-        let state = self.states.get(&at).ok_or(DESCRIPTOR_NOT_TRACED)?;
+    /// one scalar load's run of eight dwords, and the scalar loads and
+    /// operations that make its address, each the same for the whole draw
+    /// back to the launch SGPRs and constants. Else what the T# rests on that
+    /// is not.
+    ///
+    /// Not [`loaded_whole`], which takes a load at an offset register for none:
+    /// the passes over a table's slots rest on that, and would book what
+    /// goes through any slot to the first.
+    pub(crate) fn site(&self, at: usize, texture: usize) -> Result<ImageSite, Leaf> {
+        let state = self.states.get(&at).ok_or(Leaf::NotOneLoad)?;
         let t = state.sgprs.get(texture..texture + T_DWORDS);
-        let t = t.ok_or(DESCRIPTOR_NOT_TRACED)?;
-        // The address is checked here, whatever the pass calls it: a base of
-        // a launch SGPR with the next or with a high half of 0 (uniform to the
-        // pass, not static), and no offset register.
-        let loaded = loaded_whole(self.cases, &self.site_dwords, &self.states, t);
-        let site = loaded.and_then(|whole| {
-            let paired = match whole.high {
-                Origin::Const(0) => false,
-                Origin::Launch(high) if high == whole.sgpr + 1 => true,
-                _ => return None,
-            };
-            Some(ImageSite {
-                sgpr: u8::try_from(whole.sgpr).ok()?,
-                paired,
-                offset: u32::try_from(whole.offset).ok()?,
-            })
-        });
-        site.ok_or(DESCRIPTOR_NOT_TRACED)
+        let t = t.ok_or(Leaf::NotOneLoad)?;
+        if let Some(leaf) = t.iter().filter_map(Origin::leaf).max() {
+            return Err(leaf);
+        }
+        let (site, first) = one_run(t).ok_or(Leaf::NotOneLoad)?;
+        let mut walk = Walk::of(self);
+        let Step::Load(whole) = walk.instruction(self.site_dwords[site])? else {
+            return Err(Leaf::NotOneLoad);
+        };
+        // Its own eight dwords, so that one T# is one image however much its
+        // load reads beside it.
+        let past = first as u32 * DWORD_BYTES as u32;
+        let load = Load {
+            offset: whole.offset.checked_add(past).ok_or(Leaf::Scalar)?,
+            count: TEXTURE_SGPRS,
+            ..whole
+        };
+        let steps = walk.steps.into();
+        Ok(ImageSite { steps, load })
+    }
+
+    /// Where the buffer write at dword `at` has the base of its V#, in SGPR
+    /// `descriptor` and the next, from: the steps that make the two, as
+    /// [`site`](ImageSources::site)'s, or what one rests on that is not the
+    /// same for the whole draw.
+    pub(crate) fn buffer(&self, at: usize, descriptor: usize) -> Result<BufferSite, Leaf> {
+        let state = self.states.get(&at).ok_or(Leaf::Scalar)?;
+        let held = state.sgprs.get(descriptor..descriptor + 2);
+        let [low, high] = held.ok_or(Leaf::Scalar)? else {
+            return Err(Leaf::Scalar);
+        };
+        let mut walk = Walk::of(self);
+        let base = [walk.word(low)?, walk.word(high)?];
+        let steps = walk.steps.into();
+        Ok(BufferSite { steps, base })
     }
 }
 
-/// Where a descriptor was loaded whole ([`loaded_whole`]): off the launch
-/// SGPR `sgpr`, with `high` the high half of the address, at byte
-/// `offset`.
-struct LoadedWhole {
-    sgpr: usize,
-    high: Origin,
-    offset: u64,
+/// The walk from an image access's T#, or a buffer write's V#, back to the
+/// launch: the steps its address is made in, each instruction's once.
+struct Walk<'a> {
+    sources: &'a ImageSources<'a>,
+    steps: Vec<Step>,
+    /// The step of each instruction walked, by its dword.
+    made: BTreeMap<usize, u8>,
+    /// Instructions whose sources are being walked. Each is a step to come, so
+    /// counting them keeps the walk no deeper than the list is long.
+    open: usize,
 }
 
-/// Where the descriptor `tuple` was loaded, by `cases`, their sites'
-/// dwords ([`site_dwords`]) and the pass's `states`: one scalar load's
-/// run of its dwords in order, with no offset register, whose base's low
-/// half is a launch SGPR unchanged. `None` otherwise.
-fn loaded_whole(
-    cases: &BTreeMap<usize, Reached>,
-    site_dwords: &[usize],
-    states: &BTreeMap<usize, State>,
-    tuple: &[Origin],
-) -> Option<LoadedWhole> {
+impl<'a> Walk<'a> {
+    fn of(sources: &'a ImageSources<'a>) -> Self {
+        Walk {
+            sources,
+            steps: Vec::new(),
+            made: BTreeMap::new(),
+            open: 0,
+        }
+    }
+
+    /// Where the host takes `origin` from, its steps added to the list.
+    fn word(&mut self, origin: &Origin) -> Result<Word, Leaf> {
+        let (at, dword) = match *origin {
+            Origin::Launch(sgpr) => return Ok(Word::Launch(sgpr as u8)),
+            Origin::Const(value) => return Ok(Word::Constant(value)),
+            Origin::Loaded {
+                address: Address::Static | Address::Uniform,
+                site,
+                dword,
+            } => (self.sources.site_dwords[site], dword),
+            Origin::Uniform { at, dword } => (at, dword),
+            _ => return Err(origin.leaf().unwrap_or(Leaf::Scalar)),
+        };
+        let step = match self.made.get(&at) {
+            Some(&step) => step,
+            None => {
+                let made = self.instruction(at)?;
+                let step = self.steps.len() as u8;
+                self.steps.push(made);
+                self.made.insert(at, step);
+                step
+            }
+        };
+        Ok(match dword {
+            SCC_DWORD => Word::Scc(step),
+            dword => Word::Of(step, dword as u8),
+        })
+    }
+
+    /// The dwords operand `field` of `inst` reads in `state`, a constant 0
+    /// for each past its end.
+    fn words<const N: usize>(
+        &mut self,
+        state: &State,
+        inst: &Instruction,
+        field: Field,
+    ) -> Result<[Word; N], Leaf> {
+        let mut words = [Word::Constant(0); N];
+        if let Some(op) = inst.operand(field) {
+            for (word, origin) in words.iter_mut().zip(state.read(inst, op)) {
+                *word = self.word(&origin)?;
+            }
+        }
+        Ok(words)
+    }
+
+    /// The step the instruction at dword `at` is: a scalar load, or an
+    /// operation the host runs as the interpreter does, each a function of
+    /// its sources.
+    fn instruction(&mut self, at: usize) -> Result<Step, Leaf> {
+        self.open += 1;
+        if self.steps.len() + self.open > STEPS_MOST {
+            return Err(Leaf::TooLong);
+        }
+        let case = self.sources.cases.get(&at);
+        let inst = case.and_then(|reached| reached.case.inst.as_ref());
+        let found = inst.zip(self.sources.states.get(&at));
+        let (inst, state) = found.ok_or(Leaf::Scalar)?;
+        let name = base_name(inst.info.name);
+        let step = if is_load(inst) {
+            let load = ScalarLoad::of(inst, name).map_err(|_| Leaf::Scalar)?;
+            let base = match load.base {
+                ScalarBase::Pointer(_) => {
+                    LoadBase::Pointer(self.words(state, inst, Field::Sbase)?)
+                }
+                ScalarBase::Descriptor(_) => {
+                    LoadBase::Descriptor(self.words(state, inst, Field::Sbase)?)
+                }
+            };
+            let [register] = self.words(state, inst, Field::Soffset)?;
+            Step::Load(Load {
+                base,
+                offset: load.offset,
+                register,
+                count: load.count,
+            })
+        } else if name == MULTIPLY_CONSTANT {
+            let factor = immediate(inst).map_err(|_| Leaf::Scalar)?;
+            let factor = [i32::from(factor) as u32, 0].map(Word::Constant);
+            Step::Operation {
+                name: MULTIPLY,
+                sources: [self.words(state, inst, Field::Sdst)?, factor],
+                scc: Word::Constant(0),
+            }
+        } else {
+            // shortcut: no `s_bitset*`, `s_cmov*`, `s_cmpk_*`, `s_addk_i32`
+            // or `s_bfe_i32`; run them here once a run's stops ask for a
+            // scalar instruction.
+            let pure = PURE.iter().map(|(name, _)| *name);
+            let mut run = pure.chain([EXTRACT_FIELD]);
+            let name = run.find(|run| *run == name).ok_or(Leaf::Scalar)?;
+            let scc = match READS_SCC.contains(&name) || SELECTS.contains(&name) {
+                true => self.word(&state.scc)?,
+                false => Word::Constant(0),
+            };
+            Step::Operation {
+                name,
+                sources: [
+                    self.words(state, inst, Field::Ssrc0)?,
+                    self.words(state, inst, Field::Ssrc1)?,
+                ],
+                scc,
+            }
+        };
+        self.open -= 1;
+        Ok(step)
+    }
+}
+
+/// The scalar load site whose run of dwords in order `tuple` is, and which of
+/// them is the first.
+fn one_run(tuple: &[Origin]) -> Option<(usize, usize)> {
     let Some(&Origin::Loaded {
         site,
         dword: first,
@@ -830,19 +1072,36 @@ fn loaded_whole(
                 address,
             }
     });
-    if !one_run {
-        return None;
-    }
+    one_run.then_some((site, first))
+}
+
+/// Where a descriptor was loaded whole ([`loaded_whole`]): off the launch
+/// SGPR `sgpr`, at byte `offset`.
+struct LoadedWhole {
+    sgpr: usize,
+    offset: u64,
+}
+
+/// Where the descriptor `tuple` was loaded, by `cases`, their sites'
+/// dwords ([`site_dwords`]) and the pass's `states`: one scalar load's
+/// run of its dwords in order, with no offset register, whose base's low
+/// half is a launch SGPR unchanged. `None` otherwise.
+fn loaded_whole(
+    cases: &BTreeMap<usize, Reached>,
+    site_dwords: &[usize],
+    states: &BTreeMap<usize, State>,
+    tuple: &[Origin],
+) -> Option<LoadedWhole> {
+    let (site, first) = one_run(tuple)?;
     let (load, base) = site_load(cases, site_dwords, states, site)?;
     if load.soffset.is_some() {
         return None;
     }
-    let [Origin::Launch(sgpr), high] = base.as_slice() else {
+    let [Origin::Launch(sgpr), _] = base.as_slice() else {
         return None;
     };
     Some(LoadedWhole {
         sgpr: *sgpr,
-        high: high.clone(),
         offset: u64::from(load.offset) + first as u64 * DWORD_BYTES,
     })
 }
@@ -880,7 +1139,9 @@ const TABLE_SLOT_BYTES: u64 = SLOT_DWORDS as u64 * DWORD_BYTES;
 /// [`writes_within_tables`] does not follow (an instruction not decoded,
 /// a jump or call to a register, a path behind a call with no callee
 /// linked). So a slot outside the set is one the program reads no buffer
-/// from through its table, whatever it holds.
+/// from through its table, whatever it holds, unless it takes a scalar
+/// or global load's address from it: that is no descriptor and is not
+/// followed.
 // shortcut: a launch SGPR that is no table is assumed not to alias a
 // table's records. Once the view heap's base is loaded into its own
 // launch SGPR (the kind 5 view heap, compute replay plan PR B), a load
@@ -1121,20 +1382,24 @@ fn is_return(tuple: &[Origin]) -> bool {
 
 /// Whether `inst` is a float operation whose result rests on the mode:
 /// one that rounds, or a stand-in's (`float::Basis`), an interpolation
-/// among them (`input::INTERPOLATED_AS`), and the mixed-precision fused
-/// multiply-add (`anaconda_wave::mix`), which rounds its f32 result.
+/// among them (`input::INTERPOLATED_AS`), the mixed-precision fused
+/// multiply-adds (`anaconda_wave::mix`), which round their result, one with
+/// an output modifier (`float::Output`), and arithmetic of half floats or of
+/// doubles, a conversion or a pack (`vector::rests_on_half_mode`).
 fn rounds(inst: &Instruction, name: &str) -> bool {
-    let mixes = inst.encoding == Encoding::Vop3p && name == anaconda_wave::mix::NAME;
+    let mixes = anaconda_wave::mix::result(name).is_some();
     let vector = matches!(
         inst.encoding,
-        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3
+        Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p
     );
-    let interpolates = inst.encoding == Encoding::Vintrp
-        && matches!(Interpolated::of(inst, name), Ok(read) if !matches!(read.read, Read::Mov(_)));
+    let interpolates =
+        matches!(Interpolated::of(inst, name), Ok(read) if !matches!(read.read, Read::Mov(_)));
     mixes
         || interpolates
         || vector
-            && matches!(lanewise(name), Some((Lanewise::Float(op), _)) if op.basis != Basis::Exact)
+            && (rests_on_half_mode(name)
+                || matches!(lanewise(name), Some((Lanewise::Float(op), _))
+                    if op.basis != Basis::Exact || Output::of(inst).omod != 0))
 }
 
 /// The state on entry to each case of `cases` that a path from the first

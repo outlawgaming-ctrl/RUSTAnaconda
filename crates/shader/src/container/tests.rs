@@ -10,6 +10,8 @@ use anaconda_pipeline::launch::{
     WRITE_SLOTS_HEAP,
 };
 use anaconda_rdna::decode;
+use anaconda_wave::image::{Load, LoadBase, Step, Word};
+use std::sync::Arc;
 
 /// A record long enough for its decoded fields and its tables' counts.
 const FILLED_RECORD_BYTES: usize = 0x60;
@@ -18,8 +20,8 @@ const FILLED_RECORD_BYTES: usize = 0x60;
 const NOP: u32 = 0xbf80_0000;
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
-/// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
-const HALF_SINE: u32 = 0x7e00_c101;
+/// `v_frexp_mant_f16_e32 v0, v1`, which the interpreter refuses.
+const REFUSED: u32 = 0x7e00_b301;
 /// Bytes of the stage record before the code in the test shaders: the
 /// title's records are longer than the two fields read.
 const RECORD_BYTES: usize = 0x40;
@@ -39,6 +41,20 @@ fn container_of(shader: &[u8]) -> Vec<u8> {
 
 fn container(program: &[u32]) -> Vec<u8> {
     container_of(&fssm(&[PIXEL_STAGE], &code(program)))
+}
+
+/// `container`, its stage record marked `mark` where one of a program for
+/// waves of 32 lanes holds [`WAVE_32_MARK`].
+fn marked(container: &[u8], mark: u32) -> Vec<u8> {
+    let dxil = part(container, DXIL_TAG, "").unwrap().unwrap();
+    let rows = block_rows(dxil).unwrap();
+    let packed = block(dxil, rows, XDAT_PACKED_SHADER, "");
+    let mut shader = unpack(packed.unwrap().unwrap()).unwrap();
+    let at = FSSM_HEADER + RECORD_AT + USER_SGPRS_AT;
+    let field = u32_at(&shader, at, "").unwrap();
+    put(&mut shader, at, field & !LOW_HALF | mark);
+    let psv0 = part(container, PSV0_TAG, "").unwrap().unwrap();
+    container_with_psv0(&shader, psv0)
 }
 
 /// `container` with the dword at `at` of its first `needle` replaced.
@@ -443,16 +459,16 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
     );
     // The survey line names the stop whole and goes on past it.
     assert_eq!(
-        report(&container(&[HALF_SINE, ENDPGM]), true),
+        report(&container(&[REFUSED, ENDPGM]), true),
         (
-            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_sin_f16_e32 x1"
+            "hardware stage 5, 2 dwords, 0 instructions lowered, stops at: v_frexp_mant_f16_e32 x1"
                 .to_string(),
             vec![
                 "survey: hardware stage 5, 2 dwords, 2 instructions reached | first stops: \
-                 dword 0: v_sin_f16_e32 v0, v1: opcode not run by the reference interpreter | \
-                 stops: v_sin_f16_e32 x1"
+                 dword 0: v_frexp_mant_f16_e32 v0, v1: opcode not run by the reference interpreter | \
+                 stops: v_frexp_mant_f16_e32 x1"
                     .to_string(),
-                evidence(&[HALF_SINE, ENDPGM])
+                evidence(&[REFUSED, ENDPGM])
             ]
         )
     );
@@ -467,10 +483,10 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
     // Not asked for: the program is not lowered, so nothing is said of its
     // stops, and no survey is made.
     assert_eq!(
-        report(&container(&[HALF_SINE, ENDPGM]), false),
+        report(&container(&[REFUSED, ENDPGM]), false),
         (
             "hardware stage 5, 2 dwords".to_string(),
-            vec![evidence(&[HALF_SINE, ENDPGM])]
+            vec![evidence(&[REFUSED, ENDPGM])]
         )
     );
 }
@@ -486,10 +502,10 @@ fn a_pipelines_draw_entries_are_made_or_say_why_not() {
     );
     // Each made entry names what stops its program, counted by its stop
     // table, which has a row for each place the lane form stops.
-    let stopping = container(&[HALF_SINE, ENDPGM]);
+    let stopping = container(&[REFUSED, ENDPGM]);
     assert_eq!(
         report_of(&stopping, &pixel, &one),
-        "draw entries: vertex made (stops at: v_sin_f16_e32 x2), pixel made (runs whole)"
+        "draw entries: vertex made (stops at: v_frexp_mant_f16_e32 x2), pixel made (runs whole)"
     );
     // A pixel entry draws to at most seven targets.
     let line = report_of(&shader, &patched_pixel(8), &[ColourFormat::R32; 8]);
@@ -559,10 +575,24 @@ fn pixel_entry_of(program: &[u32]) -> DrawEntry {
     pixel_entry(&pixel, &targets, 0, None, StepLimits::BUILT_IN).unwrap()
 }
 
+/// A pixel program that needs its quad and, of 20 attributes or more, has
+/// a state past the bound of one: [`RIGHT_OF_ROW`](crate::tests::RIGHT_OF_ROW),
+/// `v_mov_b32_e32 vN, v2` to every VGPR, an export of v0 to v3 to every
+/// colour target but mrt0 and every parameter, and the four channels of
+/// `attributes` attributes read by `v_interp_mov_f32_e32 v2, p0`.
+fn large_in_quad(attributes: u32) -> Vec<u32> {
+    use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST};
+    let moves = (0..256).map(|reg| 0x7e00_0302 | reg << 17);
+    let targets = (1..=EXP_MRT_LAST).chain(EXP_PARAM_FIRST..=EXP_PARAM_LAST);
+    let exports = targets.flat_map(|to| [0xf800_000f | u32::from(to) << 4, 0x0302_0100]);
+    let channels = (0..attributes * 4).map(|channel| 0xc80a_0002 | channel << 8);
+    let program = crate::tests::RIGHT_OF_ROW.into_iter().chain(moves);
+    program.chain(exports).chain(channels).collect()
+}
+
 #[test]
 fn a_pixel_runs_its_whole_quad_only_where_it_needs_it_and_its_state_fits() {
     use crate::tests::RIGHT_OF_ROW;
-    use anaconda_rdna::{EXP_MRT_LAST, EXP_PARAM_FIRST, EXP_PARAM_LAST};
     let held = |entry: &DrawEntry| {
         let lanes = [1, 4].map(|n| format!("static const uint HELD = {n}u;"));
         let held = lanes.map(|line| entry.hlsl.contains(&line));
@@ -580,24 +610,14 @@ fn a_pixel_runs_its_whole_quad_only_where_it_needs_it_and_its_state_fits() {
     };
     assert_eq!(held(&pixel_entry_of(&[NOP])), 1);
     assert_eq!(held(&pixel_entry_of(&RIGHT_OF_ROW)), 4);
-    // `v_mov_b32_e32 vN, v2` to every VGPR, an export of v0 to v3 to every
-    // colour target but mrt0 and every parameter, and the four channels of
-    // `attributes` attributes read by `v_interp_mov_f32_e32 v2, p0`.
-    let wide = |attributes: u32| {
-        let moves = (0..256).map(|reg| 0x7e00_0302 | reg << 17);
-        let targets = (1..=EXP_MRT_LAST).chain(EXP_PARAM_FIRST..=EXP_PARAM_LAST);
-        let exports = targets.flat_map(|to| [0xf800_000f | u32::from(to) << 4, 0x0302_0100]);
-        let channels = (0..attributes * 4).map(|channel| 0xc80a_0002 | channel << 8);
-        let program = RIGHT_OF_ROW.into_iter().chain(moves);
-        pixel_entry_of(&program.chain(exports).chain(channels).collect::<Vec<_>>())
-    };
-    assert_eq!(held(&wide(0)), 4);
-    assert_eq!(held(&wide(20)), 1, "its state is past the bound");
+    assert_eq!(held(&pixel_entry_of(&large_in_quad(0))), 4);
+    let past = pixel_entry_of(&large_in_quad(20));
+    assert_eq!(held(&past), 1, "its state is past the bound");
 }
 
 #[test]
 fn each_draw_entry_keeps_its_programs_stop_table() {
-    let stopping = container(&[HALF_SINE, ENDPGM]);
+    let stopping = container(&[REFUSED, ENDPGM]);
     let whole = patched_pixel(1);
     let (vertex, pixel) = draw_entries(
         &stopping,
@@ -607,8 +627,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
         StepLimits::BUILT_IN,
     );
     let (vertex, pixel) = (vertex.unwrap(), pixel.unwrap());
-    let refused =
-        |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_sin_f16_e32"));
+    let refused = |stop: &Stop| matches!(stop, Stop::Program(e) if e.to_string().contains("v_frexp_mant_f16_e32"));
     assert!(!vertex.stops.is_empty(), "{:?}", vertex.stops);
     assert!(vertex.stops.iter().all(refused), "{:?}", vertex.stops);
     assert!(pixel.stops.is_empty());
@@ -617,7 +636,7 @@ fn each_draw_entry_keeps_its_programs_stop_table() {
 
 #[test]
 fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
-    let code = code(&[HALF_SINE, ENDPGM]);
+    let code = code(&[REFUSED, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let vertex = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
     let (vertex, pixel) = draw_entries(
@@ -654,7 +673,7 @@ fn each_draw_entry_carries_its_launch_pair_or_why_not_and_its_stop_slots() {
     );
     assert_eq!(unread.unwrap().user_sgprs, Err(LaunchRefusal::NotRead));
     // The stops buffer's dwords are the lowered program's.
-    let lowered = crate::lower_lane(&[HALF_SINE, ENDPGM], VERTEX_STEP_LIMIT);
+    let lowered = crate::lower_lane(&[REFUSED, ENDPGM], VERTEX_STEP_LIMIT);
     assert!(!vertex.stops.is_empty());
     assert_eq!(vertex.stop_slots(), lowered.draw_stop_slots());
     assert_eq!(pixel.stop_slots(), 2, "the step limit and no meaning");
@@ -671,7 +690,7 @@ type Pairs = (Vec<Vec<u8>>, Vec<Vec<u8>>, Vec<Vec<ColourFormat>>);
 /// Vertex containers, pixel containers and target formats whose pairs
 /// make and refuse entries in each way the tests above show.
 fn pairs_corpus() -> Pairs {
-    let stopping = code(&[HALF_SINE, ENDPGM]);
+    let stopping = code(&[REFUSED, ENDPGM]);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &stopping);
     let launched = container_of(&fssm_with(&[VERTEX_SLOT], &record, &stopping, &tail));
     // `s_wqm_b64 exec, exec; v_mov_b32_e32 v1, 7`, then the export.
@@ -681,7 +700,7 @@ fn pairs_corpus() -> Pairs {
     let helpers = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code(&program), &[]));
     let vertices = vec![
         container(&[NOP, ENDPGM]),
-        container(&[HALF_SINE, ENDPGM]),
+        container(&[REFUSED, ENDPGM]),
         container(&[quad[0], quad[1], ENDPGM]),
         launched,
         b"DXBC".to_vec(),
@@ -1144,6 +1163,54 @@ fn a_pixel_entry_lowers_the_export_its_targets_format_patches_in() {
     assert!(!packed.contains(&flags(false)), "{packed}");
 }
 
+/// What this proves (§12.4 step 88): a pixel's record says the size of the
+/// wave its lane is of, as a compute program's does, and one that says no
+/// known size has no entry.
+#[test]
+fn a_pixel_entry_is_a_lane_of_the_waves_its_record_marks() {
+    let vertex = container(&[NOP, ENDPGM]);
+    // Of v2: v0 and v1 hold I and J, which are assumed in themselves.
+    let compare = [COMPARE_TO_S3[0], COMPARE_TO_S3[1] + (2 << 9)];
+    let pixel_of = |program: &[&[u32]]| {
+        let code = code(&[program.concat(), vec![ENDPGM]].concat());
+        let record = pixel_record(IDENTITY_DWORDS as u32);
+        container_of(&fssm_with(&[PIXEL_STAGE], &record, &code, &[]))
+    };
+    let whole = pixel_of(&[&compare]);
+    let made = |pixel: &[u8]| pixel_entry(pixel, &[], 0, None, StepLimits::BUILT_IN);
+    let said = |pixel: &[u8]| report_of(&vertex, pixel, &[]);
+    let misaligned = |entry: &DrawEntry| {
+        let mut stops = entry.stops.iter().map(Stop::to_string);
+        stops.any(|stop| stop.contains("a misaligned SGPR tuple"))
+    };
+    // In waves of 64 lanes the compare's mask does not start at s3.
+    let wide = made(&whole).unwrap();
+    assert_eq!((wide.wave, wide.launch_assumed()), (Wave::Wave64, false));
+    assert!(misaligned(&wide));
+    assert!(!said(&whole).contains("waves of"), "{}", said(&whole));
+    let marked_32 = marked(&whole, WAVE_32_MARK);
+    let narrow = made(&marked_32).unwrap();
+    assert_eq!((narrow.wave, narrow.launch_assumed()), (Wave::Wave32, true));
+    assert!(!misaligned(&narrow));
+    assert!(
+        said(&marked_32).ends_with(", waves of 32 lanes)"),
+        "{}",
+        said(&marked_32)
+    );
+    // And so is the wave of its whole quad, where it needs that (§11.7).
+    let quad = pixel_of(&[&crate::tests::RIGHT_OF_ROW, &compare]);
+    for (quad, wide) in [(marked(&quad, WAVE_32_MARK), false), (quad, true)] {
+        let entry = made(&quad).unwrap();
+        assert!(entry.stop_names().last().unwrap().contains("whose quad"));
+        assert!(entry.launch_assumed());
+        assert_eq!(misaligned(&entry), wide);
+    }
+    assert_eq!(
+        made(&marked(&whole, 0x4)),
+        Err("not made: marked 0x4, no known wave size".to_string())
+    );
+}
+
 #[test]
 fn a_pixel_record_says_where_each_target_is_patched_and_what_the_code_ships() {
     // The patch in the program's second dword, the identity counted.
@@ -1354,7 +1421,7 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail));
     let (made, handed_on) = mesh_entry(&primitive, StepLimits::BUILT_IN);
     let made = made.unwrap();
-    let lowered = lower(&program, MESH_STEP_LIMIT);
+    let lowered = crate::lower_mesh(&program, MESH_STEP_LIMIT);
     assert_eq!(handed_on, Some(vec![2]));
     assert_eq!(made.handed_on, [2]);
     assert_eq!(made.hlsl, crate::assembly(&lowered).unwrap());
@@ -1369,6 +1436,22 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert!(launch.is_ok());
     assert_eq!(made.user_sgprs, launch);
     assert_eq!((made.fetch, made.setup), (None, None));
+    // The slots its rows name come with its waves; one past 64 Ki
+    // descriptors could not be given a region, so its launch is refused.
+    let with_rows = |slot_row| {
+        let rows = [[3, 0, 1, 0, 8], slot_row];
+        let (record, tail) = record_with_rows(FILLED_RECORD_BYTES, &code, &rows);
+        let shader = fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail);
+        mesh_entry(&container_of(&shader), StepLimits::BUILT_IN)
+            .0
+            .unwrap()
+    };
+    let named = with_rows([3, 16, 1, 0, 0x109]);
+    assert!(named.user_sgprs.is_ok(), "{:?}", named.user_sgprs);
+    assert_eq!(named.table_slots, [(0, 0), (1, 2)]);
+    let past = with_rows([3, 8 << 16, 1, 0, 0x109]);
+    assert!(past.user_sgprs.is_err(), "{:?}", past.user_sgprs);
+    assert_eq!(past.table_slots, []);
     // Its record would be refused as a vertex shader's.
     assert_eq!(vertex_inputs(&primitive, true), Ok(None));
     assert!(vertex_inputs(&primitive, false).is_err());
@@ -1387,6 +1470,38 @@ fn a_primitive_shader_gets_a_mesh_entry_and_any_other_stage_none() {
     assert_eq!(handed_on, None);
     let (vertex, _) = vertex_entry(&vertex, None, StepLimits::BUILT_IN);
     assert_eq!(vertex.unwrap().mesh, None);
+}
+
+/// What this proves (§12.4 step 88): a vertex or primitive entry, which
+/// runs waves of 64 lanes alone, is not made of a program marked for any
+/// other, and the mark of a vertex program that calls a fetch is no size.
+#[test]
+fn a_vertex_or_primitive_program_marked_for_other_waves_gets_no_entry() {
+    let code = code(&[ENDPGM]);
+    let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
+    let container = |slot| container_of(&fssm_with(&[slot], &record, &code, &tail));
+    let (vertex, primitive) = (container(VERTEX_SLOT), container(PRIMITIVE_STAGE));
+    let made = |mark| {
+        [
+            vertex_entry(&marked(&vertex, mark), None, StepLimits::BUILT_IN),
+            mesh_entry(&marked(&primitive, mark), StepLimits::BUILT_IN),
+        ]
+    };
+    for mark in [0, FETCH_MARK] {
+        for (entry, handed_on) in made(mark) {
+            assert_eq!(entry.unwrap().wave, Wave::Wave64, "{mark:#x}");
+            assert!(handed_on.is_some(), "{mark:#x}");
+        }
+    }
+    for mark in [WAVE_32_MARK, WAVE_32_MARK | FETCH_MARK, 0x40] {
+        let why = format!(
+            "not made: marked {mark:#x}, where a vertex or primitive entry runs waves of 64 \
+             lanes alone"
+        );
+        for refused in made(mark) {
+            assert_eq!(refused, (Err(why.clone()), None));
+        }
+    }
 }
 
 /// `s_barrier`.
@@ -1466,7 +1581,11 @@ fn a_compute_program_of_one_wave_a_group_gets_its_entry() {
     assert_eq!(made.stop_names, crate::draw_stop_names(lowered.stops()));
     assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
     assert_eq!(made.waves_a_group, 1);
-    assert!(!made.lds_assumed);
+    assert!(!made.lds_assumed && !made.approximate);
+    // An instruction whose result is not established (step 131):
+    // `s_getpc_b64 s[0:1]`.
+    let own_address = compute_container(&[0xbe80_1f00, ENDPGM], &one_wave);
+    assert!(entry_as_refused(&own_address).unwrap().approximate);
     assert!(made.shape_image.is_empty(), "small tables stay in the text");
     assert_eq!(made.shape_rows, 0);
     // The filled record's ten user SGPRs and its one row, a root view.
@@ -1483,7 +1602,7 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     // A barrier, then an LDS read (§12.4 step 35).
     let program = [BARRIER, LDS_READ[0], LDS_READ[1], ENDPGM];
     let lowered = crate::lower_compute(&program, COMPUTE_STEP_LIMIT);
-    for (threads, waves) in [(64, 1), (128, 2), (200, 4), (256, 4)] {
+    for (threads, waves) in [(64, 1), (128, 2), (200, 4), (256, 4), (1024, 16)] {
         let psv0 = psv0(PSV0_INFO_SIZE, [threads, 1, 1]);
         let made =
             compute_entry(&compute_container(&program, &psv0), StepLimits::BUILT_IN).unwrap();
@@ -1492,7 +1611,12 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
         assert!(made.lds_assumed);
         assert!(made.hlsl.contains("groupshared uint lds[LDS_DWORDS];"));
         // Its wide entry, made from what the entry keeps (§12.4 step 46).
-        assert_eq!(made.group, (threads as usize).into());
+        // The record gives each lane 3 VGPRs (step 116).
+        let form = GroupForm {
+            vgprs: 3,
+            ..(threads as usize).into()
+        };
+        assert_eq!(made.group, form);
         let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
         assert_eq!(
             compute_entry_wide(&made.program, made.group, made.step_limit),
@@ -1502,10 +1626,14 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     // A wide entry for more threads than an entry runs together is
     // refused as compute_waves refuses it.
     let wide = crate::lower_compute_wide(&program, COMPUTE_STEP_LIMIT);
-    let refused = wide.compute_waves(257).unwrap_err();
+    let refused = wide.compute_waves(1025).unwrap_err();
     assert_eq!(
-        compute_entry_wide(&program, 257.into(), COMPUTE_STEP_LIMIT),
+        compute_entry_wide(&program, 1025.into(), COMPUTE_STEP_LIMIT),
         Err(format!("not made: {refused}"))
+    );
+    assert_eq!(
+        refused.to_string(),
+        "a compute group of 1025 threads, not 1 to 1024"
     );
     // A barrier alone shares the group but assumes no LDS size.
     let one_wave = psv0(PSV0_INFO_SIZE, [64, 1, 1]);
@@ -1516,11 +1644,11 @@ fn a_group_shared_program_of_one_or_more_waves_gets_its_group_entry() {
     .unwrap();
     assert!(!made.lds_assumed && made.hlsl.contains("AT_BARRIER"));
     // Groups of more threads than an entry runs together are refused.
-    let past = psv0(PSV0_INFO_SIZE, [257, 1, 1]);
+    let past = psv0(PSV0_INFO_SIZE, [1025, 1, 1]);
     assert_eq!(
         compute_entry(&compute_container(&program, &past), StepLimits::BUILT_IN),
         Err(ComputeNotMade::GroupShared(
-            "[257, 1, 1] threads a group, more than 4 waves".to_string()
+            "[1025, 1, 1] threads a group, more than 1024".to_string()
         ))
     );
 }
@@ -1533,17 +1661,210 @@ fn compute_container_with_rows(
     rows: &[[u32; TABLE_ROW_DWORDS]],
 ) -> Vec<u8> {
     let code = code(program);
-    let (mut record, _) = filled_record(COMPUTE_RECORD_BYTES, &code);
-    let tail_at = after_code(COMPUTE_RECORD_BYTES, &code);
-    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    let (mut record, tail) = record_with_rows(COMPUTE_RECORD_BYTES, &code, rows);
     put(&mut record, USER_SGPRS_AT, user_sgprs << HIGH_HALF_SHIFT);
     put(&mut record, LAUNCH_WORD_AT, launch_word(user_sgprs, 1, 1));
-    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
-    let second_at = tail_at + rows.len() as u64 * row_bytes;
-    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
-    let tail = bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat());
     let shader = fssm_with(&[COMPUTE_TEST_SLOT], &record, &code, &tail);
     container_with_psv0(&shader, &psv0(PSV0_INFO_SIZE, [64, 1, 1]))
+}
+
+/// As [`filled_record`], its user-SGPR table holding `rows`.
+fn record_with_rows(
+    len: usize,
+    code: &[u8],
+    rows: &[[u32; TABLE_ROW_DWORDS]],
+) -> (Vec<u8>, Vec<u8>) {
+    let (mut record, _) = filled_record(len, code);
+    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
+    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
+    let second_at = after_code(len, code) + rows.len() as u64 * row_bytes;
+    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
+    (
+        record,
+        bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat()),
+    )
+}
+
+/// What this proves (§12.4 steps 93 and 104): a vertex or pixel entry is
+/// given every region, and the slots its rows name, when they name the table
+/// of a root parameter other than 0, that one alone too, or the view heap;
+/// with rows of table 0 only, a row of kind 6 beside them too,
+/// its text is the one of no row. A slot no region can be given for refuses
+/// the launch of a stage that would be wide, and changes nothing of one
+/// that is not; rows that name the heap and no slot refuse it too. So too
+/// for a pixel run as its whole quad (step 91), one too
+/// large for that, and one of waves of 32 lanes (step 88): each keeps its
+/// form either way.
+#[test]
+fn a_draw_entry_is_wide_when_its_rows_name_a_later_table() {
+    // v_mov_b32_e32 v0, 0; v_mov_b32_e32 v1, 3: one shape.
+    let moves = [0x7e00_0280, 0x7e02_0283];
+    let in_quad = [&moves[..], &crate::tests::RIGHT_OF_ROW].concat();
+    let large = [&moves[..], &large_in_quad(20)].concat();
+    let row = |parameter: u32, slot: u32, sgpr: u32| [3, slot * 8, 1, 0, parameter << 8 | sgpr];
+    const HEAP: [u32; TABLE_ROW_DWORDS] = [5, 0, 1, 0, 9];
+    for (stage, program, mark, lanes, held) in [
+        (VERTEX_SLOT, &moves[..], 0, 64, 1),
+        (PIXEL_STAGE, &moves, 0, 64, 1),
+        (PIXEL_STAGE, &moves, WAVE_32_MARK, 32, 1),
+        (PIXEL_STAGE, &in_quad, 0, 64, 4),
+        (PIXEL_STAGE, &in_quad, WAVE_32_MARK, 32, 4),
+        (PIXEL_STAGE, &large, 0, 64, 1),
+    ] {
+        let code = code(&[program, &[ENDPGM]].concat());
+        let made = |rows: &[_]| {
+            let (mut record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, rows);
+            put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+            let container = container_of(&fssm_with(&[stage], &record, &code, &tail));
+            let container = marked(&container, mark);
+            let entry = match stage {
+                PIXEL_STAGE => pixel_entry(&container, &[], 0, None, StepLimits::BUILT_IN),
+                _ => vertex_entry(&container, None, StepLimits::BUILT_IN).0,
+            };
+            let entry = entry.unwrap();
+            for constant in [format!("LANES = {lanes}u"), format!("HELD = {held}u")] {
+                let line = format!("static const uint {constant};");
+                assert!(entry.hlsl.contains(&line), "{line} {rows:?}");
+            }
+            entry
+        };
+        let regions = |entry: &DrawEntry| {
+            let declared = |register: &&u8| entry.hlsl.contains(&format!("(t{register})"));
+            crate::READ_MEMORY_REGISTERS.iter().filter(declared).count()
+        };
+        let narrow = made(&[]);
+        assert_eq!((regions(&narrow), &narrow.table_slots[..]), (2, &[][..]));
+        assert!(!narrow.hlsl.contains("shape_args["), "{}", narrow.hlsl);
+        let first = made(&[row(0, 0, 8), row(0, 5, 8)]);
+        assert!(first
+            .user_sgprs
+            .as_ref()
+            .is_ok_and(|map| map.sources.len() == 1));
+        assert!(first.hlsl == narrow.hlsl, "rows of table 0 change the text");
+        assert_eq!(first.table_slots, []);
+        let sampler_heap = made(&[row(0, 0, 8), [6, 0, 1, 0, 9]]);
+        assert!(sampler_heap.hlsl == narrow.hlsl, "a row of kind 6");
+        for (rows, slots) in [
+            (&[row(0, 0, 8), row(1, 2, 9)][..], &[(0, 0), (1, 2)][..]),
+            (&[row(1, 2, 9)], &[(1, 2)]),
+            (&[row(0, 0, 8), HEAP], &[(0, 0)]),
+        ] {
+            let wide = made(rows);
+            assert!(wide.user_sgprs.is_ok(), "{:?}", wide.user_sgprs);
+            assert_eq!((regions(&wide), &wide.table_slots[..]), (8, slots));
+            assert!(wide.hlsl.contains("shape_args["), "{}", wide.hlsl);
+        }
+        const PAST: u32 = 1 << 16;
+        let past = made(&[row(0, 0, 8), row(1, PAST, 9)]);
+        let refused = LaunchRefusal::Reserved {
+            dword: 1,
+            value: PAST * 8,
+        };
+        assert_eq!(past.user_sgprs, Err(refused));
+        assert_eq!(past.table_slots, []);
+        assert!(past.hlsl == narrow.hlsl, "a refused stage's text");
+        assert_eq!(made(&[row(0, PAST, 8)]), made(&[row(0, 0, 8)]));
+        let heap_alone = made(&[HEAP]);
+        let refused = Err(LaunchRefusal::HeapWithoutTable);
+        assert_eq!(heap_alone.user_sgprs, refused);
+        assert!(heap_alone.hlsl == narrow.hlsl, "a refused stage's text");
+    }
+}
+
+/// The wide draw entries of a program that loads, its rows naming also `row`:
+/// a vertex's, one that stores too, a pixel's and a mesh shader's, each with
+/// the text its waves run.
+fn wide_entries(row: [u32; TABLE_ROW_DWORDS]) -> [(DrawEntry, String); 4] {
+    // s_load_dwordx4 s[0:3], s[8:9], 0x20; buffer_load_dword v8, v1, s[0:3],
+    // 0 offen; and a store through the same V#.
+    let loads = [0xf408_0004, 0xfa00_0020, 0xe030_1000, 0x8000_0801];
+    let stores = [&loads[..], &STORE_S0].concat();
+    let rows = [[3, 0, 1, 0, 8], row];
+    let made = |stage, program: &[u32]| {
+        let code = code(&[program, &[ENDPGM]].concat());
+        let (mut record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, &rows);
+        put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+        let container = container_of(&fssm_with(&[stage], &record, &code, &tail));
+        let entry = match stage {
+            PIXEL_STAGE => pixel_entry(&container, &[], 0, None, StepLimits::BUILT_IN),
+            PRIMITIVE_STAGE => mesh_entry(&container, StepLimits::BUILT_IN).0,
+            _ => vertex_entry(&container, None, StepLimits::BUILT_IN).0,
+        };
+        let entry = entry.unwrap();
+        let waves = entry.mesh.as_ref().map(|mesh| mesh.waves_hlsl.clone());
+        let text = waves.unwrap_or_else(|| entry.hlsl.clone());
+        (entry, text)
+    };
+    [
+        made(VERTEX_SLOT, &loads),
+        made(VERTEX_SLOT, &stores),
+        made(PIXEL_STAGE, &loads),
+        made(PRIMITIVE_STAGE, &loads),
+    ]
+}
+
+/// What this proves (§12.4 step 134): a wide draw entry whose rows name the
+/// view heap, and no other, learns: each of its loads that no region serves is
+/// searched for in the table of learned commits, which FXC does not read; and
+/// it reports what its stopped wave was not given, once, after all its stop
+/// slots, its stop counted first and its pixel not yet discarded.
+#[test]
+fn a_draw_entry_learns_when_its_rows_name_the_view_heap() {
+    use crate::compute::tests::{guarded, holds_no_table, reports_what_stopped_it};
+    for (entry, text) in wide_entries([5, 0, 1, 0, 9]) {
+        let slots = crate::not_given_stop_slots(&entry.stops);
+        assert!(!slots.is_empty());
+        assert_eq!(entry.learns, Some(slots));
+        let flag = entry.stop_slots();
+        assert!(text.contains(&format!("static const uint STOP_MISS_FLAG = {flag}u;")));
+        let (guarded, fxc) = guarded(&text);
+        for line in [
+            "StructuredBuffer<uint> learned_list : register(t0, space2);",
+            "return learned_list[at];",
+            "static const uint LEARNED_MOST = 1024u;",
+            "ByteAddressBuffer learned[LEARNED_MOST] : register(t0, space1);",
+            "dword = learned_dword(address);",
+        ] {
+            let of = if line.contains("LEARNED_MOST =") {
+                &fxc
+            } else {
+                &guarded
+            };
+            assert_eq!(of.matches(line).count(), 1, "{line}");
+        }
+        holds_no_table(&fxc);
+        reports_what_stopped_it(&text, &entry.stops);
+        // Said of an address alone that could name a commit, and by no entry
+        // FXC compiled, which has no table.
+        let teaches = "missed_set != 0u && missed.y != 0u && (missed.x & 3u) == 0u)";
+        assert_eq!(guarded.matches(teaches).count(), 1);
+        assert!(!fxc.contains("STOP_MISS_FLAG]"));
+        // Declared once and called once.
+        assert_eq!(text.matches("report_miss()").count(), 2);
+        let called = text.rfind("report_miss();").unwrap();
+        let counted = text.rfind("count_stop();");
+        assert_eq!(counted.is_none(), entry.mesh.is_some(), "the assembly's");
+        assert!(counted.map_or(true, |at| at < called));
+        assert!(text.rfind("discard;").map_or(true, |at| called < at));
+        assert!(text.rfind("run").unwrap() < called);
+    }
+    for (entry, text) in wide_entries([3, 16, 1, 0, 0x109]) {
+        assert_eq!(entry.learns, None);
+        for learning in ["missed", "learned", "LEARNED", "STOP_MISS_FLAG", "space"] {
+            assert!(!text.contains(learning), "{learning}");
+        }
+    }
+}
+
+#[test]
+fn a_wide_draw_entry_that_does_not_learn_is_what_it_was_before_any_did() {
+    // Pinned on the text before step 134.
+    let texts = wide_entries([3, 16, 1, 0, 0x109]).map(|(_, text)| text);
+    assert_eq!(
+        crate::tests::digest(&texts.concat()),
+        7_543_136_744_315_222_675,
+        "{texts:?}"
+    );
 }
 
 #[test]
@@ -1917,15 +2238,114 @@ const TABLE_T_SHARP_SLOT_2: [u32; 2] = [0xf40c_0202, 0xfa00_0040];
 /// `image_sample v[0:3], v[4:5], s[8:15], s[16:19]`: reads the T# at s8.
 const SAMPLE_S8: [u32; 2] = [0xf080_0f08, 0x0082_0004];
 /// The image a program reads through it.
-const SLOT_2_READ: ImageUse = ImageUse {
-    site: anaconda_wave::image::ImageSite {
-        sgpr: 4,
-        paired: true,
-        offset: 0x40,
-    },
-    stored: false,
-    sampled: true,
-};
+fn slot_2_read() -> ImageUse {
+    ImageUse {
+        shape: anaconda_wave::image::Shape::Plane,
+        site: anaconda_wave::image::ImageSite::through(4, true, 0x40),
+        stored: false,
+        texels: anaconda_wave::image::Texels::Floats,
+        sampled: true,
+        levels: true,
+    }
+}
+/// The vertex entry of `program`, whose record's table holds `rows`.
+fn vertex_of(program: &[u32], rows: &[[u32; TABLE_ROW_DWORDS]]) -> DrawEntry {
+    let code = code(&[program, &[ENDPGM]].concat());
+    let (record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, rows);
+    let container = container_of(&fssm_with(&[VERTEX_SLOT], &record, &code, &tail));
+    let (entry, _) = vertex_entry(&container, None, StepLimits::BUILT_IN);
+    entry.unwrap()
+}
+
+/// What this proves (§12.4 step 130): the entry of a vertex program that
+/// stores through a V# its launch leads to is given every region and one it
+/// may write, whatever its rows name, and names where the V#'s base is from;
+/// one whose V# the host cannot follow, or that stores through two, stops at
+/// its stores as before and says why in the draw's line.
+#[test]
+fn a_vertex_entry_stores_only_where_the_host_can_follow_its_descriptor() {
+    // s_load_dwordx4 s[0:3], s[8:9], 0x20: the table's second slot.
+    let loaded = [&[0xf408_0004, 0xfa00_0020][..], &STORE_S0].concat();
+    let table = [3, 8, 1, 0, 8];
+    let site = BufferSite {
+        steps: Arc::new([Step::Load(Load {
+            base: LoadBase::Pointer([Word::Launch(8), Word::Launch(9)]),
+            offset: 0x20,
+            register: Word::Constant(0),
+            count: 4,
+        })]),
+        base: [Word::Of(0, 0), Word::Of(0, 1)],
+    };
+    let writes = |entry: &DrawEntry| {
+        let regions = entry.hlsl.contains("(t76)");
+        let written = entry.hlsl.contains("RWByteAddressBuffer stores_to");
+        assert_eq!(regions, written, "every region, and one of them written");
+        written
+    };
+    let read_only = READ_ONLY.to_string();
+    let refused = |entry: &DrawEntry| {
+        let mut stops = entry.stops.iter();
+        stops.any(|stop| stop.to_string().contains(&read_only))
+    };
+    for (rows, slots) in [(&[table][..], &[(0, 1)][..]), (&[], &[])] {
+        let entry = vertex_of(&loaded, rows);
+        assert_eq!(entry.written, Some(Ok(site.clone())));
+        assert_eq!(entry.table_slots, slots);
+        assert!(writes(&entry) && !refused(&entry), "{:?}", entry.stops);
+        let line = draw_line(Ok(&entry), Err(&String::new()));
+        assert!(line.contains("; stores)"), "{line}");
+    }
+    // v_readfirstlane_b32 s0, v0 after the load: a lane's own base. Then a
+    // store through the V# in s[0:3], and one through the next slot's.
+    let of_a_lane = [&loaded[..2], &[0x7e00_0500], &STORE_S0].concat();
+    let next = [&[0xf408_0004, 0xfa00_0040][..], &STORE_S0].concat();
+    for (program, why) in [
+        (of_a_lane, "its V# rests on a vector instruction's result"),
+        (
+            [&loaded[..], &next].concat(),
+            "stores through V#s from two places",
+        ),
+    ] {
+        let entry = vertex_of(&program, &[table]);
+        assert_eq!(entry.written, Some(Err(why.to_string())));
+        assert!(!writes(&entry) && refused(&entry), "{:?}", entry.stops);
+        assert_eq!(entry.table_slots, [], "narrow, as with no store");
+        let line = draw_line(Ok(&entry), Err(&String::new()));
+        assert!(
+            line.contains(&format!("; store not followed: {why})")),
+            "{line}"
+        );
+    }
+    // A store through the same V# twice is one place.
+    let twice = [&loaded[..], &STORE_S0].concat();
+    assert_eq!(vertex_of(&twice, &[table]).written, Some(Ok(site.clone())));
+    // An atomic's place does not count: every lane stops at it.
+    // buffer_atomic_add v0, v0, s[0:3], 0 idxen, through the next slot's V#.
+    let atomic = [0xf408_0004, 0xfa00_0040, 0xe0c8_2000, 0x8000_0000];
+    let atomic = vertex_of(&[&loaded[..], &atomic].concat(), &[table]);
+    assert_eq!(atomic.written, Some(Ok(site.clone())));
+    // A program with an image access is lowered twice, and stores both times.
+    let samples = [&loaded[..], &TABLE_T_SHARP_SLOT_2, &SAMPLE_S8].concat();
+    let samples = vertex_of(&samples, &[table]);
+    assert_eq!(samples.written, Some(Ok(site)));
+    assert!(
+        writes(&samples) && !refused(&samples),
+        "{:?}",
+        samples.stops
+    );
+    // Rows that name a slot past the most leave its regions unknown, so the
+    // launch is refused, on root parameter 0 too.
+    let reserved = vertex_of(&loaded, &[[3, 8 << 16, 1, 0, 8]]);
+    let launched = reserved.user_sgprs;
+    assert!(matches!(launched, Err(LaunchRefusal::Reserved { .. })));
+    assert_eq!(reserved.table_slots, []);
+    // An image's store alone is no buffer's: the entry is as it was.
+    // image_store v[0:3], v[4:5], s[8:15] dmask:0xf dim:SQ_RSRC_IMG_2D.
+    let image = vertex_of(&[0xf020_1f08, 0x0002_0004], &[table]);
+    assert!(!writes(&image) && refused(&image), "{:?}", image.stops);
+    assert_eq!((image.written, &image.table_slots[..]), (None, &[][..]));
+}
+
 /// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an
 /// offset register.
 const TABLE_V_SHARP_AT_S9: [u32; 2] = [0xf408_0202, 0x1200_0000];
@@ -1934,16 +2354,40 @@ const TABLE_V_SHARP_AT_S9: [u32; 2] = [0xf408_0202, 0x1200_0000];
 fn each_entry_hands_on_the_images_it_reads() {
     let program = [&TABLE_T_SHARP_SLOT_2[..], &SAMPLE_S8, &[ENDPGM]].concat();
     let (vertex, _) = vertex_entry(&container(&program), None, StepLimits::BUILT_IN);
-    assert_eq!(vertex.unwrap().images, [SLOT_2_READ]);
+    assert_eq!(vertex.unwrap().images, [slot_2_read()]);
     let code = code(&program);
     let (record, tail) = filled_record(FILLED_RECORD_BYTES, &code);
     let primitive = container_of(&fssm_with(&[PRIMITIVE_STAGE], &record, &code, &tail));
     let (mesh, _) = mesh_entry(&primitive, StepLimits::BUILT_IN);
-    assert_eq!(mesh.unwrap().images, [SLOT_2_READ]);
+    assert_eq!(mesh.unwrap().images, [slot_2_read()]);
     let rows = [[3, 0, 1, 0, 4], [0, 0, 1, 0, 0x105]];
     let compute = compute_container_with_rows(&program, 6, &rows);
     let compute = compute_entry(&compute, StepLimits::BUILT_IN);
-    assert_eq!(compute.unwrap().images, [SLOT_2_READ]);
+    assert_eq!(compute.unwrap().images, [slot_2_read()]);
+}
+
+/// What this proves (§12.4 step 116): each entry of one shader holds an index
+/// in M0 to the VGPRs its stage record gives.
+#[test]
+fn each_entry_ends_an_index_at_the_vgprs_its_record_gives() {
+    // v_movrels_b32_e32 v1, v0.
+    let code = code(&[0x7e02_8700, ENDPGM]);
+    let limits = StepLimits::BUILT_IN;
+    for stage in [VERTEX_SLOT, PIXEL_STAGE, PRIMITIVE_STAGE] {
+        let (mut record, tail) = filled_record(PIXEL_RECORD_BYTES, &code);
+        put(&mut record, VGPRS_AT, 7);
+        put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+        let container = container_of(&fssm_with(&[stage], &record, &code, &tail));
+        let entry = match stage {
+            PIXEL_STAGE => pixel_entry(&container, &[], 0, None, limits),
+            VERTEX_SLOT => vertex_entry(&container, None, limits).0,
+            _ => mesh_entry(&container, limits).0,
+        };
+        let entry = entry.unwrap();
+        let waves = entry.mesh.map_or(entry.hlsl, |mesh| mesh.waves_hlsl);
+        let past = format!("ld({}u) > 6u", crate::state::M0);
+        assert!(waves.contains(&past), "{stage}");
+    }
 }
 
 #[test]
@@ -1958,7 +2402,8 @@ fn a_named_slot_the_program_reads_no_buffer_from_is_a_non_buffer_slot() {
         )
         .unwrap();
         assert_eq!(made.table_slots, [(0, 0), (0, 2)]);
-        non_buffer_slots(&made.program, &made.launch, &made.table_slots)
+        let (launch, table_slots) = (&made.launch, &made.table_slots);
+        non_buffer_slots(&made.program, made.group.wave, launch, table_slots)
     };
     let store_at = |offset| [&table_v_sharp(offset)[..], &STORE_S8].concat();
     let sample = [&TABLE_T_SHARP_SLOT_2[..], &SAMPLE_S8].concat();
@@ -1999,7 +2444,12 @@ fn a_gather_s_slot_is_a_non_buffer_slot_and_its_entry_assumes_the_depth() {
     let gather = [&TABLE_T_SHARP_SLOT_2[..], &GATHER_S8, &store].concat();
     let entry = made(&gather).unwrap();
     assert_eq!(
-        non_buffer_slots(&entry.program, &entry.launch, &entry.table_slots),
+        non_buffer_slots(
+            &entry.program,
+            entry.group.wave,
+            &entry.launch,
+            &entry.table_slots
+        ),
         [(0, 2)]
     );
     assert!(entry.depth_assumed);
@@ -2057,15 +2507,15 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
     // More waves a group than an entry runs together, before its launch.
     // The last overflows a u64 product of the three counts.
     for threads in [
-        [257, 1, 1],
-        [512, 1, 1],
-        [32, 16, 1],
-        [8, 8, 8],
+        [1025, 1, 1],
+        [1024, 2, 1],
+        [32, 33, 1],
+        [16, 16, 8],
         [1 << 31, 1 << 31, 4],
     ] {
         assert_eq!(
             entry(&[], &psv0(PSV0_INFO_SIZE, threads)),
-            shared(&format!("{threads:?} threads a group, more than 4 waves"))
+            shared(&format!("{threads:?} threads a group, more than 1024"))
         );
     }
     // A launch word that is not followed: of another user SGPR count than
@@ -2097,23 +2547,15 @@ fn a_compute_program_is_refused_by_the_first_reason_in_order() {
         matches!(&refused, Err(ComputeNotMade::Undescribed(why)) if why.starts_with("launch word not read: ")),
         "{refused:?}"
     );
-    // A group of more than one dimension marked as of waves of 32 lanes;
-    // one in x alone is still made.
-    let mut marked = record.clone();
-    put(&mut marked, USER_SGPRS_AT, 10 << HIGH_HALF_SHIFT | 0x20);
-    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &marked, &code, &tail);
-    let of = |threads| {
-        entry_as_refused(&container_with_psv0(
-            &shader,
-            &psv0(PSV0_INFO_SIZE, threads),
-        ))
-        .map(|_| ())
-    };
-    for threads in [[8, 8, 1], [8, 1, 8]] {
-        let why = format!("{threads:?} threads a group marked 0x20, waves of 32 lanes");
-        assert_eq!(of(threads), Err(undescribed(&why)));
+    // A mark of no known wave size: what a fetching vertex record holds,
+    // and the known one with another bit.
+    for (mark, said) in [(0x4, "0x4"), (0x21, "0x21")] {
+        let container = marked(&compute_container(&[ENDPGM], &one_wave), mark);
+        assert_eq!(
+            entry_as_refused(&container),
+            Err(undescribed(&format!("marked {said}, no known wave size")))
+        );
     }
-    assert_eq!(of([64, 1, 1]), Ok(()));
     // Launch rows not read: a row kind no table has.
     let mut bad_row = tail.clone();
     bad_row[..DWORD].copy_from_slice(&0x7fu32.to_le_bytes());
@@ -2141,6 +2583,10 @@ fn a_group_of_any_dimensions_gets_the_launch_its_record_asks_for() {
         ([1, 1, 64], 0b101, 3, 1),
         ([16, 16, 1], 0b011, 2, 4),
         ([8, 8, 2], 0b111, 3, 2),
+        ([256, 2, 1], 0b011, 2, 8),
+        ([8, 8, 8], 0b111, 3, 8),
+        ([32, 32, 1], 0b011, 2, 16),
+        ([1024, 1, 1], 0b001, 1, 16),
     ] {
         let container = compute_container_launched(
             &[ENDPGM],
@@ -2149,14 +2595,117 @@ fn a_group_of_any_dimensions_gets_the_launch_its_record_asks_for() {
         );
         let made = compute_entry(&container, StepLimits::BUILT_IN).unwrap();
         let group = GroupForm {
+            wave: Wave::Wave64,
             threads: threads.map(|n| n as usize),
             thread_numbers: numbers as usize,
             group_numbers: [0, 1, 2].map(|axis| groups >> axis & 1 != 0),
+            vgprs: made.group.vgprs,
         };
         assert_eq!(made.group, group);
         assert_eq!(made.waves_a_group, waves, "{threads:?}");
         assert_eq!(made.hlsl, lowered.compute_waves(group).unwrap());
     }
+}
+
+/// `v_cmp_lt_u32_e64 s3, 15, v0` in a wave of 32 lanes. In one of 64 its
+/// mask is two SGPRs, and a pair does not start at s3.
+const COMPARE_TO_S3: [u32; 2] = [0xd4c1_0003, 0x0002_008f];
+
+/// What this proves (§12.4 step 88): a record marked as of waves of 32
+/// lanes gets, in any dimensions, entries and surveys of such waves.
+#[test]
+fn a_marked_compute_program_is_read_and_made_as_waves_of_32_lanes() {
+    let program = [&COMPARE_TO_S3[..], &[ENDPGM]].concat();
+    let regions = crate::COMPUTE_REGIONS_FIRST;
+    let narrow =
+        |regions| crate::lower_compute_sized(&program, Wave::Wave32, regions, COMPUTE_STEP_LIMIT);
+    let lowered = narrow(regions);
+    assert_eq!(lowered.stops(), []);
+    for (threads, waves) in [
+        ([1, 1, 1], 1),
+        ([32, 1, 1], 1),
+        ([33, 1, 1], 2),
+        ([64, 1, 1], 2),
+        ([8, 8, 1], 2),
+        ([8, 1, 8], 2),
+        ([16, 16, 1], 8),
+        ([256, 2, 1], 16),
+        ([8, 8, 8], 16),
+        ([32, 32, 1], 32),
+        ([1024, 1, 1], 32),
+    ] {
+        let whole = compute_container(&program, &psv0(PSV0_INFO_SIZE, threads));
+        let made = entry_as_refused(&marked(&whole, WAVE_32_MARK)).unwrap();
+        let group = GroupForm {
+            wave: Wave::Wave32,
+            threads: threads.map(|n| n as usize),
+            vgprs: 3,
+            ..1.into()
+        };
+        assert_eq!(made.group, group);
+        assert_eq!(made.waves_a_group, waves, "{threads:?}");
+        assert_eq!(made.wave_dwords, lowered.layout.wave_dwords());
+        assert_eq!(made.stops, []);
+        assert_eq!(made.hlsl, lowered.compute_waves(group).unwrap());
+        // The wide entry, made later from what the entry keeps.
+        assert_eq!(
+            compute_entry_wide(&made.program, made.group, made.step_limit),
+            Ok(narrow(crate::COMPUTE_REGIONS).compute_waves(group).unwrap())
+        );
+        // Without the mark it stops at the compare.
+        assert_eq!(entry_as_refused(&whole).unwrap().stops.len(), 1);
+    }
+    let one_wave = compute_container(&program, &psv0(PSV0_INFO_SIZE, [32, 1, 1]));
+    let marked_wave = |mark| {
+        read(&marked(&one_wave, mark))
+            .unwrap()
+            .evidence
+            .marked_wave()
+    };
+    assert_eq!(marked_wave(0), Ok(Wave::Wave64));
+    assert_eq!(marked_wave(WAVE_32_MARK), Ok(Wave::Wave32));
+    // Its report lowers and surveys it so too; one of no known size as
+    // waves of 64.
+    let reported = |container: &[u8]| report(container, true);
+    let (line, more) = reported(&marked(&one_wave, WAVE_32_MARK));
+    assert!(
+        line.ends_with("2 instructions lowered, runs whole"),
+        "{line}"
+    );
+    assert!(more[0].ends_with("2 instructions reached"), "{}", more[0]);
+    for unmarked in [one_wave.clone(), marked(&one_wave, 0x4)] {
+        let (line, more) = reported(&unmarked);
+        assert!(line.ends_with("stops at: v_cmp_lt_u32_e64 x1"), "{line}");
+        assert!(
+            more[0].contains("| stops: v_cmp_lt_u32_e64 x1"),
+            "{}",
+            more[0]
+        );
+    }
+}
+
+#[test]
+fn the_slots_of_a_marked_program_are_read_as_waves_of_32_lanes() {
+    // A table at s4 naming slots 0 and 2; the compare to s3, then a store
+    // through slot 2.
+    let rows = [[3, 0, 1, 0, 4], [3, 0x10, 1, 0, 4], [0, 0, 1, 0, 0x105]];
+    let store = [
+        &COMPARE_TO_S3[..],
+        &table_v_sharp(0x40),
+        &STORE_S8,
+        &[ENDPGM],
+    ]
+    .concat();
+    let whole = compute_container_with_rows(&store, 6, &rows);
+    let narrow = marked(&whole, WAVE_32_MARK);
+    let slots = |container: &[u8]| compute_writes(container, 0x100).slots;
+    assert_eq!(slots(&narrow), only(0, 1 << 2));
+    assert_eq!(slots(&marked(&whole, 0x4)), Err(WritesUnknown::NotRead));
+    assert_ne!(slots(&whole), slots(&narrow), "a pair from s3 writes s4");
+    let made = entry_as_refused(&narrow).unwrap();
+    let passed_over = |wave| non_buffer_slots(&made.program, wave, &made.launch, &made.table_slots);
+    assert_eq!(passed_over(made.group.wave), [(0, 0)]);
+    assert_ne!(passed_over(Wave::Wave64), [(0, 0)]);
 }
 
 #[test]
@@ -2182,6 +2731,16 @@ fn a_compute_launch_line_says_the_threads_rows_and_launch_made_or_not() {
     let line = word(launch_word(10, 0b101, 3));
     assert!(
         line.ends_with(", group numbers \"xz\", thread numbers \"xyz\""),
+        "{line}"
+    );
+    let line = compute_launch_line(&marked(&container, WAVE_32_MARK));
+    assert!(
+        line.contains(", thread numbers \"x\", waves of 32 lanes, PSV0 info"),
+        "{line}"
+    );
+    let line = compute_launch_line(&marked(&container, 0x4));
+    assert!(
+        line.contains(", launch not followed: marked 0x4, no known wave size, PSV0 info"),
         "{line}"
     );
     let line = word(launch_word(9, 1, 1));

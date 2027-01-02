@@ -1,8 +1,9 @@
 //! The host replayer of the title's recorded lists
 //! (docs/shader-draw-form.md §9.6, §9.9 step 10): each execute records the
-//! draws and clears that resolve into one host command list and submits
-//! it; the next execute, a heap's close or the frame's read-back first
-//! waits until the GPU has run it ([`Replayer::settle`], §12.4 step 23).
+//! draws and clears that resolve into one host command list, or several
+//! where a wait or the bound on one cuts it, and submits each; the next
+//! execute, a heap's close or the frame's read-back first waits until the
+//! GPU has run the last ([`Replayer::settle`], §12.4 step 23).
 //!
 //! The topology is a triangle list, the only one the decode hands on: a
 //! draw under the console's rectangle list comes as a triangle list under
@@ -24,12 +25,20 @@
 //! `Hatch::MeshLaunchAssumed`.
 //!
 //! A dispatch (compute replay plan C4) runs in passes of at most
-//! `COMPUTE_GROUPS_PER_PASS` groups, one wave a group: the program's
+//! `COMPUTE_GROUPS_PER_PASS` groups of one to 32 waves: the program's
 //! compute pipeline writes the title region its root table lies in, in
 //! place, through a UAV, between a transition from the common state to
 //! unordered access and back, and runs its waves in the resolver's
 //! `waves` buffer, with a UAV barrier after each pass. Each made one
 //! counts `Hatch::ComputeLaunchAssumed`.
+//!
+//! An occlusion query of the title (list slots 28 to 30,
+//! docs/shader-draw-form.md §12.4 step 126) is counted by a host query in
+//! each host list its draws go to, begun before the first of them there
+//! and ended with the title's query or the list, whichever is first. A
+//! resolve records nothing: it keeps which host queries hold its results,
+//! and the title's queue writes their sums once the GPU has run
+//! ([`Replayer::query_results`]).
 //!
 //! A recorded barrier (list slot 146) is applied in command order as a
 //! legacy barrier on the host resource the resolver names: a transition
@@ -40,25 +49,30 @@
 //! dispatch may have written is read once the host's work so far has run:
 //! the open list is submitted and the execute blocks on its fence's event
 //! (`Recorder::flush`, never a spin), only when a dispatch was made since
-//! the last wait. Each such wait counts `Hatch::IndirectFlush`, and
+//! the last wait, or one a draw made since then may have stored to
+//! ([`Arguments::written`]). Each such wait counts `Hatch::IndirectFlush`, and
 //! reads the stops of the dispatches it waited for, as the execute's end
 //! does: a buffer a stopped dispatch wrote is not read fresh. Each
 //! reason an argument is refused for is logged once a run, with its
 //! address, and so is the first count of 0 of each kind of dispatch.
 
-use super::blit::{buffer_desc, committed, transition};
+use super::blit::{aliasing, buffer_desc, committed, transition};
 use super::commands::Commands;
 use super::context::GpuContext;
 use super::draw::{
-    ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_MEMORY1_ROOT,
-    COMPUTE_MEMORY_ROOT, COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS,
-    GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT,
-    VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT, WAVES_ROOT,
+    ShapeTableBuffer, COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT, COMPUTE_LEARNED_ROOT,
+    COMPUTE_STOPS_ROOT, COMPUTE_WAVES_ROOT, COMPUTE_WRITABLE_MEMORY_ROOTS, DRAW_LEARNED_ROOTS,
+    DRAW_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT, MESH_LEARNED_ROOTS,
+    MESH_MEMORY_ROOTS, MESH_STOPS_ROOT, PIXEL_STOPS_ROOT, VERTEX_IMAGE_ROOT, VERTEX_STOPS_ROOT,
+    WAVES_ROOT, WRITTEN_ROOT,
 };
 use super::event::Event;
+use super::queries::{Counts, Part};
 use super::title_memory;
 use crate::compile_queue::Tier;
+use crate::fence_event::FENCE_REMOVED;
 use crate::urgent::UrgentMarks;
+use crate::watch;
 use anaconda_memory::list::barrier::{
     self as barrier, HostBarrier, ACCESS_AT, FLAGS_AT, GROUP_BYTES, GROUP_COUNT_AT,
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
@@ -67,6 +81,7 @@ use anaconda_memory::list::barrier::{
 use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
+use anaconda_memory::list::query::{Queries, Query, ReadSamples, Resolve as QueryResolve};
 use anaconda_memory::list::replay::{
     indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, sample_masks_said,
     ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
@@ -76,8 +91,8 @@ use anaconda_memory::list::replay::{
     VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
-    differing_texels, list_takes_passes, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED,
-    PROBE_POINTS,
+    differing_texels, draw_passes, list_takes_passes, probe_points, texels_line, StopsRead,
+    DRAW_PASSES, HANG_PIECES_LOGGED, PROBE_POINTS,
 };
 use anaconda_memory::list::shader_view::Viewed;
 use anaconda_memory::list::target::{self, Target};
@@ -210,9 +225,10 @@ const REPLAY_SLOTS: usize = 1;
 /// - the pipeline's topology type is the triangle the recorded topology
 ///   needs, and its formats are the views';
 /// - [`Pipeline::root`] has the layout of
-///   [`draw::root_signature`](super::draw::root_signature), since the
-///   replayer binds by [`MEMORY_ROOT`] to [`GEOMETRY_STOPS_ROOT`] and
-///   [`MEMORY1_ROOT`], and each
+///   [`draw::root_signature`](super::draw::root_signature), the wide one
+///   when [`Pipeline::wide`], since the
+///   replayer binds by [`LAUNCH_ROOT`] to [`GEOMETRY_STOPS_ROOT`] and
+///   [`DRAW_MEMORY_ROOTS`], and each
 ///   of [`Arguments`]' addresses is a buffer of the kind that parameter
 ///   takes;
 /// - each resource [`Resolve::resource`] names ([`Held::Made`]) is, at the
@@ -314,9 +330,10 @@ pub trait Resolve: Send + Sync {
         let _ = (description, tier);
     }
 
-    /// The shader-visible heap that the tables of [`Arguments::images`] and
-    /// [`ComputeArguments::images`] lie in, set on each list when it
-    /// begins: a resolver that gives a table gives its heap.
+    /// The shader-visible heap that the tables of [`Arguments::images`],
+    /// [`ComputeArguments::images`] and [`ComputeArguments::learned`] lie
+    /// in, set on each list when it begins: a resolver that gives a table
+    /// gives its heap.
     fn image_heap(&self) -> Option<ID3D12DescriptorHeap> {
         None
     }
@@ -330,9 +347,9 @@ pub trait Resolve: Send + Sync {
         StopsRead::default()
     }
 
-    /// Made dispatches whose stop taught their program a held commit
-    /// since the last call (`Hatch::RegionLearnedFromStop`,
-    /// docs/shader-draw-form.md §12.4 step 56), counted by
+    /// Made dispatches, and stages of made draws, whose stop taught a held
+    /// commit since the last call (`Hatch::RegionLearnedFromStop`,
+    /// docs/shader-draw-form.md §12.4 steps 56 and 134), counted by
     /// [`Resolve::ran`]. By default none.
     fn learned_from_stop(&self) -> u64 {
         0
@@ -363,9 +380,10 @@ pub trait Resolve: Send + Sync {
     /// At most `last` of the draws and dispatches made since the last
     /// [`Resolve::ran`], in list order, a line each naming it and what it
     /// runs: said when the device is lost on the list that holds them
-    /// (docs/shader-draw-form.md §12.4 step 61). The first `ran` of them
-    /// were waited for; the others are named first
-    /// (`last_piece_lines`, §12.4 step 63). By default none.
+    /// (docs/shader-draw-form.md §12.4 step 61) and when the GPU took long
+    /// to run it (step 111). The first `ran` of them were waited for; the
+    /// others are named first (`last_piece_lines`, §12.4 step 63). By
+    /// default none.
     fn pending_lines(&self, last: usize, ran: usize) -> Vec<String> {
         let _ = (last, ran);
         Vec::new()
@@ -519,7 +537,7 @@ pub struct Probe {
     /// The line said of it before it runs.
     pub line: String,
     /// Each texture whose texels are read right after it: what the texel
-    /// line calls it, the texture, the mip level read and the legacy state
+    /// line calls it, the texture, the subresource read and the legacy state
     /// it is in, which it is left in.
     pub textures: Vec<(String, ID3D12Resource, u32, D3D12_RESOURCE_STATES)>,
 }
@@ -530,7 +548,7 @@ struct Probed {
     n: u64,
     description: usize,
     what: String,
-    /// The mip level read, whole.
+    /// The subresource read, whole.
     buffer: ID3D12Resource,
     image: ProbedImage,
 }
@@ -564,7 +582,13 @@ pub struct Pipeline {
     pub state: ID3D12PipelineState,
     /// The root signature `state` was made over, set with it.
     pub root: ID3D12RootSignature,
-    /// Whether the draw waited for it to compile (§9.6).
+    /// Whether that is a draw's wide one
+    /// ([`draw::root_signature`](super::draw::root_signature)), which a
+    /// draw binds every region of [`Arguments::memory`] for and not the
+    /// first two alone; false for a compute program's pipeline.
+    pub wide: bool,
+    /// Whether the draw waited for it to compile (§9.6), or is the first
+    /// that finds it made on a compile worker.
     pub waited: bool,
     /// A mesh pipeline's compute pipeline of its waves; `None` for every
     /// other pipeline.
@@ -573,11 +597,15 @@ pub struct Pipeline {
     /// buffers (§12.4 step 36), bound with it; `None` for every other
     /// pipeline.
     pub tables: Option<ShapeTableBuffer>,
+    /// Whether its entry reads a program's learned commits through a table
+    /// ([`ComputeArguments::learned`]): a compute program's wide one
+    /// that DXC compiled, as FXC's text has none (§12.4 step 123).
+    pub reads_learned: bool,
 }
 
 /// A mesh pipeline's compute pipeline of its waves
 /// (`anaconda_shader::Lowered::mesh_waves`) and the compute root signature
-/// it was made over ([`draw::compute_root_signature`](super::draw::compute_root_signature)).
+/// it was made over ([`draw::mesh_root_signature`](super::draw::mesh_root_signature)).
 #[derive(Clone)]
 pub struct WavesPipeline {
     /// The compute pipeline state a mesh pass sets before its dispatch.
@@ -598,7 +626,7 @@ pub struct MeshArguments {
     pub waves: ID3D12Resource,
     /// Each pass in order
     /// (`anaconda_memory::list::resolve::mesh_passes`): its launch block
-    /// (`anaconda_shader::mesh_pass_launch`) and its groups.
+    /// (`anaconda_shader::wide_draw_launch`) and its groups.
     pub passes: Vec<MeshPass>,
 }
 
@@ -656,6 +684,13 @@ pub struct ComputeArguments {
     /// GPU handle, bound at [`COMPUTE_IMAGE_ROOT`]; `None` for a program
     /// that names none.
     pub images: Option<u64>,
+    /// The table of the program's learned commits a wide entry reads, there
+    /// too, bound at [`COMPUTE_LEARNED_ROOT`]; `None` for a default entry
+    /// (docs/shader-draw-form.md §12.4 step 123).
+    pub learned: Option<u64>,
+    /// The GPU address of each of those commits, in the common state until
+    /// the dispatch reads it: none lies in a region the dispatch is given.
+    pub learned_read: Vec<u64>,
     /// The textures of those it stores to, in the unordered access state.
     pub stored: Vec<ID3D12Resource>,
     /// The named table slots passed over with no region, their buffer in
@@ -682,8 +717,9 @@ pub struct HeapRecordCounts {
     /// or none of it for a low-half base an earlier region would misread
     /// (`Hatch::HeapRecordPartlyGiven`).
     pub partly: u64,
-    /// Records not taken as a buffer: no host record there, not read,
-    /// past the records read, or a base in no held commit.
+    /// Records not taken as a buffer: no host record there (a null view, which
+    /// needs no region, too), not read, past the records read, or a base in
+    /// no held commit.
     pub not_given: u64,
 }
 
@@ -703,17 +739,18 @@ impl HeapRecordCounts {
 
 /// The GPU addresses of the buffers behind the parameters of
 /// [`draw::root_signature`](super::draw::root_signature).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Arguments {
-    /// The first region of title memory the draw reads, its dwords raw,
-    /// read at [`MEMORY_ROOT`]: an address in the buffer placed over that
-    /// region's allocation (`TitleHeaps::use_at`).
-    pub memory: u64,
-    /// The second region, as `memory`, read at [`MEMORY1_ROOT`]: a
-    /// descriptor table's. With none it is `memory` again (a root SRV
+    /// The regions of title memory the draw reads, the dwords of each raw,
+    /// read at [`DRAW_MEMORY_ROOTS`], and by a mesh draw's waves at
+    /// [`MESH_MEMORY_ROOTS`] (docs/shader-draw-form.md §12.4 steps 86 and
+    /// 93): each an address in the buffer placed over that
+    /// region's allocation (`TitleHeaps::use_at`). The second is a
+    /// descriptor table's. One not given, as each after it of a pipeline
+    /// that is not wide, is the first again (a root SRV
     /// cannot be null), and the launch block gives it 0 dwords, so no read
     /// reaches it.
-    pub memory1: u64,
+    pub memory: [u64; COMPUTE_REGIONS],
     /// The launch block (`anaconda_shader::Layout::launch`), read at
     /// [`LAUNCH_ROOT`]: its tail says which console addresses `memory`
     /// holds and how many dwords.
@@ -733,8 +770,9 @@ pub struct Arguments {
     /// Whether the vertex entry fetches its inputs, as the host writes
     /// the fetch (`Hatch::VertexFetchAssumed`).
     pub fetch_assumed: bool,
-    /// Whether the pixel entry interpolates or runs its pixel's whole quad,
-    /// what its wave is launched with assumed (`Hatch::InterpolationAssumed`).
+    /// Whether the pixel entry interpolates, runs its pixel's whole quad or
+    /// is marked for waves of 32 lanes: what its wave is launched with is
+    /// assumed (`Hatch::InterpolationAssumed`).
     pub interpolation_assumed: bool,
     /// Whether the draw's targets' earlier contents count and are not
     /// carried (`Hatch::PlaceholderTexture`).
@@ -742,19 +780,78 @@ pub struct Arguments {
     /// Whether the draw reads a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`).
     pub loaded: bool,
-    /// Whether the pixel entry reads an image it was given by an
-    /// `image_sample` (`Hatch::SampleFootprintAssumed`).
+    /// Whether the draw reads an image it was given by a sample that picks
+    /// its levels (`Hatch::SampleFootprintAssumed`).
     pub footprint_assumed: bool,
+    /// Whether the pixel entry stores to an image in a draw whose depth or
+    /// stencil test may reject a pixel (`Hatch::PixelStoreDepthAssumed`).
+    pub store_depth_assumed: bool,
     /// Whether the first render target is cleared to
     /// [`PLACEHOLDER_FILL`] before the draw: only for a placeholder draw,
     /// behind `ANACONDA_PLACEHOLDER_FILL`.
     pub fill: bool,
     /// The tables of the images the vertex entry, or a mesh draw's waves,
-    /// and the pixel entry read, in [`Resolve::image_heap`] by their GPU
+    /// and the pixel entry name, in [`Resolve::image_heap`] by their GPU
     /// handles: bound at [`VERTEX_IMAGE_ROOT`], or the waves' at
     /// [`COMPUTE_IMAGE_ROOT`], and at [`IMAGE_ROOT`]. `None` for an entry
-    /// that reads none.
+    /// that names none.
     pub images: [Option<u64>; 2],
+    /// The textures of the images the pixel entry stores to, each in the
+    /// unordered access state: each gets a barrier after the draw.
+    pub stored: Vec<ID3D12Resource>,
+    /// The region of title memory the vertex entry stores to, one of
+    /// `memory`'s, written at [`WRITTEN_ROOT`] (docs/shader-draw-form.md
+    /// §12.4 step 130); `None` for an entry that stores nothing, or a draw
+    /// that could not be given it, whose launch block then names none.
+    pub written: Option<WrittenRegion>,
+    /// The commits draws' stops named, which its entries that learn read;
+    /// `None` for a draw with no such entry.
+    pub learned: Option<DrawsLearned>,
+    /// The named table slots of a draw given a list of regions whose buffer
+    /// it does not hold to its end (`Hatch::SlotInNoCommitPassedOver`).
+    pub slots_passed_over: u64,
+}
+
+/// What a draw binds of the commits draws' stops named
+/// ([`Arguments::learned`], docs/shader-draw-form.md §12.4 step 134): many
+/// draws of an execute share one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DrawsLearned {
+    /// The table of their views in [`Resolve::image_heap`], by its GPU handle,
+    /// bound at the first of [`DRAW_LEARNED_ROOTS`], and for a mesh draw's
+    /// waves of [`MESH_LEARNED_ROOTS`].
+    pub table: u64,
+    /// The GPU address of the list the waves search
+    /// (`anaconda_shader::learned_list`), bound at the second: no other
+    /// table's is at it.
+    pub list: u64,
+    /// The GPU address of each of those commits, in the common state until a
+    /// draw reads it.
+    pub read: Arc<[u64]>,
+}
+
+/// A region of title memory a draw's vertices store to
+/// ([`Arguments::written`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WrittenRegion {
+    /// A buffer over all of it, in the common state before the draw and
+    /// after it, and not the one any other use of the region reads or writes
+    /// (`TitleMemory::writer`).
+    pub buffer: ID3D12Resource,
+    /// Its title address and bytes.
+    pub base: u64,
+    pub len: u64,
+}
+
+impl WrittenRegion {
+    /// Whether the region holds any of the `bytes` at title address `at`.
+    // shortcut: by title address alone, so counts stored through one view of
+    // a pool page and read through another are not waited for, as with a
+    // dispatch's; compare the commits' pool pages (`HeldCommit::pages`) once
+    // a run shows such an argument.
+    fn meets(&self, at: u64, bytes: u64) -> bool {
+        at < self.base.saturating_add(self.len) && self.base < at.saturating_add(bytes)
+    }
 }
 
 /// Lines [`log_some`] prints in a run, at most.
@@ -769,7 +866,8 @@ fn log_some(line: String) {
     }
 }
 
-/// The indirect mesh reads of an x not 0 logged in a run
+/// The indirect mesh reads of an x not 0 logged in a run of each kind,
+/// those after GPU work and those of counts the CPU left
 /// ([`Host::mesh_read`]).
 const MESH_READS_LOGGED: u32 = 32;
 
@@ -898,6 +996,12 @@ pub struct Replayer {
     /// taken that list before the failure, so they are kept until the
     /// drop, which waits for the queue to go idle first.
     failed: Option<(String, Vec<Pipeline>)>,
+    /// The host queries, and which of them count each query of the title.
+    counts: Arc<Counts>,
+    queries: Queries<Arc<Part>>,
+    /// The host queries each resolve of the last execute reads, until
+    /// [`Replayer::query_results`] takes them.
+    resolves: Vec<Resolved>,
     gpu: Arc<GpuContext>,
     /// The lines [`Replayer::log_new`] printed, each printed once.
     logged: HashSet<String>,
@@ -921,8 +1025,9 @@ pub struct Replayer {
     /// Indirect dispatches whose count read 0 so far in the run, and the
     /// mesh ones among them.
     indirect_empty: (u64, u64),
-    /// Indirect mesh reads of an x not 0 logged so far in the run.
-    mesh_reads_logged: u32,
+    /// Indirect mesh reads of an x not 0 logged so far in the run: of
+    /// counts the CPU left, and after GPU work.
+    mesh_reads_logged: [u32; 2],
     /// How many refused dispatches of each compute program were logged.
     dispatches_logged: FirstDispatches,
     /// How many refused indirect mesh dispatches were logged.
@@ -971,6 +1076,10 @@ pub struct Replayer {
     learned_unreported: u64,
 }
 
+/// The host queries behind each query of one resolve, `None` for a query
+/// whose count is not known.
+type Resolved = Vec<Option<Vec<Arc<Part>>>>;
+
 /// An execute's host list the GPU may still be running, and what waits
 /// for it to have run ([`Replayer::settle`]).
 struct Pending {
@@ -1007,6 +1116,9 @@ impl Replayer {
             resolve,
             stale: Stale::with_unknown_stales(unknown_stales),
             failed: None,
+            counts: Counts::new(gpu.device())?,
+            queries: Queries::default(),
+            resolves: Vec::new(),
             gpu,
             logged: HashSet::new(),
             refused: Tally::default(),
@@ -1016,7 +1128,7 @@ impl Replayer {
             mesh_direct_refused: Tally::default(),
             mesh_indirect_refused: Tally::default(),
             indirect_empty: (0, 0),
-            mesh_reads_logged: 0,
+            mesh_reads_logged: [0; 2],
             dispatches_logged: FirstDispatches::default(),
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
@@ -1060,7 +1172,8 @@ impl Replayer {
     }
 
     /// Host lists split so far in the run, so a dispatch could write a
-    /// region its list's draws read or its passes had room in a list.
+    /// region its list's draws, or a dispatch's table of learned commits,
+    /// read, or a dispatch or draw had room in a list.
     pub fn list_splits(&self) -> u64 {
         self.list_splits
     }
@@ -1089,15 +1202,6 @@ impl Replayer {
         self.stale.written_counts()
     }
 
-    /// Replays `lists` in order into one host list, once the last
-    /// execute's list has run ([`Replayer::settle`]), and returns once it
-    /// is submitted: the GPU may still be running it, until the next
-    /// settle. Nothing is submitted when nothing was made: no draw, clear
-    /// or barrier. The stop reasons reported are those of the lists
-    /// settled since the last execute returned (this one's, when it
-    /// submitted nothing at its end). After a host failure, logged once,
-    /// every draw, clear and barrier that reaches the host is refused for
-    /// [`Unresolved::Host`].
     /// Lets go of what replay keeps for each resource in `released`, the
     /// committed resources the title released for good, and gives back
     /// what keeps their records and memory, to drop once every held write
@@ -1118,6 +1222,16 @@ impl Replayer {
             .collect()
     }
 
+    /// Replays `lists` in order into one host list, or several where a
+    /// wait or the bound on one cuts it (docs/shader-draw-form.md §12.4
+    /// steps 82 and 111), once the last execute's lists have run
+    /// ([`Replayer::settle`]), and returns once they are submitted: the GPU
+    /// may still be running the last, until the next settle. Nothing is
+    /// submitted when nothing was made: no draw, clear or barrier. The stop
+    /// reasons reported are those of the lists settled since the last
+    /// execute returned (this one's, when it submitted nothing at its end).
+    /// After a host failure, logged once, every draw, clear and barrier
+    /// that reaches the host is refused for [`Unresolved::Host`].
     pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
         // The resolver's rings, the staleness and the stops the replay
         // reads are then as they were when an execute blocked to its end.
@@ -1133,6 +1247,7 @@ impl Replayer {
             list: None,
             depth_bounds: NO_DEPTH_BOUNDS,
             read: Vec::new(),
+            learned_read: None,
             kept: Vec::new(),
             failed: None,
             probes: Vec::new(),
@@ -1151,11 +1266,15 @@ impl Replayer {
             gpu_waits: &mut self.gpu_waits,
             submitted: None,
             unwaited: Vec::new(),
+            stored_to: Vec::new(),
             ran: 0,
             splits: 0,
             passes_held: 0,
             slots_passed_over: 0,
             heap_records: HeapRecordCounts::default(),
+            counts: &self.counts,
+            queries: &mut self.queries,
+            resolves: Vec::new(),
         };
         let executed = replay(lists, &mut recorder, &mut self.stale);
         // `kept` lives past the wait: in `pending` until the settle, or in
@@ -1170,6 +1289,7 @@ impl Replayer {
             splits,
             slots_passed_over,
             heap_records,
+            resolves,
             ..
         } = recorder;
         // A failure the recorder saw is logged with its pieces already.
@@ -1231,6 +1351,7 @@ impl Replayer {
         };
         match result {
             Ok(value) => {
+                self.resolves = resolves;
                 // Summed as `Executed` counts them: not on a host failure.
                 let before = self.heap_records.total();
                 self.heap_records.add(heap_records);
@@ -1315,12 +1436,12 @@ impl Replayer {
         if let Some(value) = value {
             let started = Instant::now();
             match self.wait_timed(value) {
-                Ok(waited) => self.count_wait(caller, waited, &executed, probes.len(), splits),
+                Ok(waited) => self.count_wait(caller, waited, &executed, probes.len(), splits, ran),
                 Err(e) => {
                     eprintln!("[graphics] replay: {e}; nothing more is replayed in this run");
                     let waited = Some(started.elapsed());
                     self.log_failed_list(&executed, probes.len(), splits, waited);
-                    log_failed_pieces(&*self.resolve, ran);
+                    log_pieces(&*self.resolve, FAILED, ran);
                     // The GPU may still write them, as `read_back` leaks its buffer.
                     std::mem::forget(probes);
                     self.failed = Some((e, kept));
@@ -1336,6 +1457,27 @@ impl Replayer {
         }
         self.stops_unreported += self.resolve.ran();
         self.learned_unreported += self.resolve.learned_from_stop();
+    }
+
+    /// What reads the results of each resolve of the last execute, in
+    /// order, once the work submitted so far has run: none is known if the
+    /// GPU did not get there. Each is given once.
+    pub fn query_results(&mut self) -> Vec<ReadSamples> {
+        let submitted = self.gpu.queue().timeline().sent();
+        let read = |resolved: Resolved| -> ReadSamples {
+            let (gpu, counts) = (self.gpu.clone(), self.counts.clone());
+            Box::new(move || {
+                let reached = gpu.queue().timeline().completed();
+                if reached < submitted || reached == FENCE_REMOVED {
+                    return vec![None; resolved.len()];
+                }
+                counts.read(&resolved)
+            })
+        };
+        std::mem::take(&mut self.resolves)
+            .into_iter()
+            .map(read)
+            .collect()
     }
 
     /// What the stops of the lists settled since the last execute
@@ -1474,8 +1616,9 @@ impl Replayer {
     }
 
     /// Counts `caller`'s wait of `waited` for the host list of `executed`,
-    /// which copied `probes` textures and was split `splits` times, and
-    /// logs it when it is one of the first slow ones.
+    /// which copied `probes` textures and was split `splits` times, its
+    /// first `ran` pieces shown to have run before it, and logs it when
+    /// [`GpuWaits::add`] says to.
     fn count_wait(
         &mut self,
         caller: WaitCaller,
@@ -1483,10 +1626,11 @@ impl Replayer {
         executed: &Executed,
         probes: usize,
         splits: u64,
+        ran: usize,
     ) {
         if self.gpu_waits.add(caller, waited) {
             let line = executed.slow_wait_line(waited, probes, splits);
-            eprintln!("[graphics] replay: {line}");
+            log_slow_wait(&*self.resolve, waited, &line, BEFORE_WAIT, ran);
         }
     }
 
@@ -1494,7 +1638,7 @@ impl Replayer {
     /// which copied `probes` textures and was split `splits` times, with
     /// how long its wait ran before it failed when one did
     /// (docs/shader-draw-form.md §12.4 step 61). Its pieces are logged by
-    /// [`log_failed_pieces`].
+    /// [`log_pieces`].
     fn log_failed_list(
         &self,
         executed: &Executed,
@@ -1539,18 +1683,40 @@ impl Drop for Replayer {
             // Not shown idle (a dead submit thread, a removed device):
             // the pipelines are leaked rather than released in flight.
             eprintln!("[graphics] replay: on release: {e}");
-            std::mem::forget(kept);
+            std::mem::forget((kept, self.counts.clone()));
         }
     }
 }
 
-/// Names the made draws and dispatches of the list that failed, the
-/// first `ran` of which a wait showed to have run: the work the GPU was
-/// likely running when the device was lost (docs/shader-draw-form.md
-/// §12.4 steps 61 and 63). Called before [`Resolve::ran`] frees them.
-fn log_failed_pieces(resolve: &dyn Resolve, ran: usize) {
+/// What [`log_pieces`] starts the lines of a list the device was lost on
+/// with.
+const FAILED: &str = "the list that failed";
+/// What it starts those of a list that was waited for long with: which of
+/// its pieces a wait before had shown to have run.
+const BEFORE_WAIT: &str = "before that wait";
+/// The same of a wait in a split, made for a piece already resolved: the
+/// one numbered last, which a full list of draws leaves no line for.
+const BEFORE_SPLIT_WAIT: &str = "before that wait (piece N of N is the next list's)";
+
+/// Names the made draws and dispatches of a list, the first `ran` of which
+/// a wait showed to have run, each line started with `start`: for one that
+/// failed, the work the GPU was likely running when the device was lost
+/// (docs/shader-draw-form.md §12.4 steps 61 and 63). Called before
+/// [`Resolve::ran`] frees them.
+fn log_pieces(resolve: &dyn Resolve, start: &str, ran: usize) {
     for line in resolve.pending_lines(HANG_PIECES_LOGGED, ran) {
-        eprintln!("[graphics] replay: the list that failed: {line}");
+        eprintln!("[graphics] replay: {start}: {line}");
+    }
+}
+
+/// Logs the slow wait `line` tells of, of `waited`, and from
+/// [`watch::SLOW`] up what its list ran ([`log_pieces`]), as one that takes
+/// much longer can lose the device (docs/shader-draw-form.md §12.4 step
+/// 111).
+fn log_slow_wait(resolve: &dyn Resolve, waited: Duration, line: &str, start: &str, ran: usize) {
+    eprintln!("[graphics] replay: {line}");
+    if waited >= watch::SLOW {
+        log_pieces(resolve, start, ran);
     }
 }
 
@@ -1560,7 +1726,7 @@ fn log_failed_pieces(resolve: &dyn Resolve, ran: usize) {
 fn note_failure(failed: &mut Option<String>, e: String, resolve: &dyn Resolve, ran: usize) {
     if failed.is_none() {
         eprintln!("[graphics] replay: {e}, seen inside an execute");
-        log_failed_pieces(resolve, ran);
+        log_pieces(resolve, FAILED, ran);
         *failed = Some(e);
     }
 }
@@ -1569,7 +1735,7 @@ fn note_failure(failed: &mut Option<String>, e: String, resolve: &dyn Resolve, r
 /// [`note_failure`] logged them where the failure was seen.
 fn log_pieces_at_end(seen_inside: bool, resolve: &dyn Resolve, ran: usize) {
     if !seen_inside {
-        log_failed_pieces(resolve, ran);
+        log_pieces(resolve, FAILED, ran);
     }
 }
 
@@ -1709,9 +1875,13 @@ struct Recorder<'a> {
     /// 0 to 1 until a draw sets others.
     depth_bounds: [f32; 2],
     /// The title-memory addresses the open list's draws read through
-    /// (their root views and index buffers): each moves the buffer it lies
-    /// in out of the common state ([`Recorder::split_before_writing`]).
+    /// (their memory regions and index buffers), and its dispatches by
+    /// their tables of learned commits: each moves the buffer it lies in
+    /// out of the common state ([`Recorder::split_before_writing`]).
     read: Vec<u64>,
+    /// The list ([`DrawsLearned::list`]) of the last table of learned commits
+    /// a draw of the open list read, so those are in `read` once a list.
+    learned_read: Option<u64>,
     /// The pipelines the list names: a list holds no reference to them, so
     /// they are kept until the GPU has run it.
     kept: Vec<Pipeline>,
@@ -1726,9 +1896,9 @@ struct Recorder<'a> {
     /// How many refused indirect mesh dispatches were logged, across the
     /// replayer's executes.
     mesh_indirects_logged: &'a mut FirstMeshIndirects,
-    /// How many indirect mesh reads of an x not 0 were logged, across the
-    /// replayer's executes.
-    mesh_reads_logged: &'a mut u32,
+    /// How many indirect mesh reads of an x not 0 were logged of each kind,
+    /// across the replayer's executes.
+    mesh_reads_logged: &'a mut [u32; 2],
     /// Indirect arguments refused across the replayer's executes, by
     /// reason.
     indirect_refused: &'a mut Tally,
@@ -1765,19 +1935,31 @@ struct Recorder<'a> {
     /// order: a fresh indirect argument is read only after a flush, which
     /// reads whether each stopped.
     unwaited: Vec<u64>,
+    /// The regions of title memory the vertices of a draw made since the
+    /// last flush may have stored to, each once.
+    stored_to: Vec<WrittenRegion>,
     /// Made pieces a wait in this execute showed to have run
     /// ([`Resolve::pending_count`] after it).
     ran: usize,
     /// Lists this execute split ([`Recorder::split`]).
     splits: u64,
-    /// Compute passes of the dispatches in the open list.
+    /// Passes the dispatches and draws in the open list count
+    /// ([`Recorder::split_before_passes`]).
     passes_held: usize,
     /// Named slots this execute's made dispatches passed over in no held
-    /// commit (docs/shader-draw-form.md §12.4 step 48).
+    /// commit, and those of its made mesh draws and other draws given a
+    /// list of regions whose buffer the draw is not given to its end
+    /// (docs/shader-draw-form.md §12.4 steps 48, 86 and 93).
     slots_passed_over: u64,
     /// What this execute's made dispatches' heap records were given
     /// (docs/shader-draw-form.md §12.4 step 52).
     heap_records: HeapRecordCounts,
+    /// The host queries, and which of them count each query of the title,
+    /// across the replayer's executes.
+    counts: &'a Arc<Counts>,
+    queries: &'a mut Queries<Arc<Part>>,
+    /// The host queries each resolve of this execute reads.
+    resolves: Vec<Resolved>,
 }
 
 /// What [`Recorder::set_draw_state`] sets of one draw or mesh pass.
@@ -1812,10 +1994,11 @@ impl Recorder<'_> {
         self.list.clone().ok_or(Unresolved::Host)
     }
 
-    /// Closes and submits the open list when one of its draws read
-    /// `region`, so a dispatch writing it is recorded in a new list.
+    /// Closes and submits the open list when one of its draws, or one of
+    /// its dispatches by its table of learned commits, read `region`, so a
+    /// dispatch writing it is recorded in a new list.
     ///
-    /// Why: a draw's read promotes the buffer from the common state to
+    /// Why: such a read promotes the buffer from the common state to
     /// whichever read states its stages' accesses need, which the recorder
     /// does not know, while the dispatch's transition must name the state
     /// the buffer is in. Every buffer decays to the common state once the
@@ -1832,10 +2015,14 @@ impl Recorder<'_> {
         self.split()
     }
 
-    /// Closes and submits the open list when a dispatch of `passes` more
-    /// would take it past the compute passes one list holds, as a list the
-    /// GPU works on for too long can lose the device ([`list_takes_passes`],
-    /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`).
+    /// Closes and submits the open list when a dispatch or draw that counts
+    /// `passes` more would take it past the passes one list holds, as a
+    /// list the GPU works on for too long can lose the device
+    /// ([`list_takes_passes`],
+    /// `anaconda_memory::list::resolve::COMPUTE_PASSES_MAX`). Called once
+    /// nothing but the host can refuse the piece, and before anything of it
+    /// is noted or recorded for a list. What it was given of the resolver's
+    /// rings stays its own past the wait, as [`Resolve::ran`] frees them.
     fn split_before_passes(&mut self, passes: usize) -> Result<(), Unresolved> {
         if list_takes_passes(self.passes_held, passes) {
             return Ok(());
@@ -1843,29 +2030,28 @@ impl Recorder<'_> {
         self.split()
     }
 
-    /// Closes and submits the open list for the dispatch last resolved and
-    /// begins the next one, which waits until the GPU has run it
-    /// ([`REPLAY_SLOTS`] is 1): every piece made before that dispatch ran.
+    /// Closes and submits the open list for the dispatch or draw last
+    /// resolved and begins the next one, which waits until the GPU has run
+    /// it ([`REPLAY_SLOTS`] is 1): every piece made before that one ran.
     fn split(&mut self) -> Result<(), Unresolved> {
         self.splits += 1;
         let made = self.resolve.pending_count().saturating_sub(1);
         self.submit_open()?;
         let started = Instant::now();
         self.list()?;
-        self.count_inside(started);
+        self.count_inside(started, BEFORE_SPLIT_WAIT);
         self.ran = made;
         Ok(())
     }
 
     /// Counts the wait inside the execute begun at `started`, and logs it
-    /// when it is one of the first slow ones.
-    fn count_inside(&mut self, started: Instant) {
+    /// when [`GpuWaits::add`] says to, its pieces' lines started with
+    /// `start`. Called before [`Recorder::ran`] takes in what it showed.
+    fn count_inside(&mut self, started: Instant, start: &str) {
         let waited = started.elapsed();
         if self.gpu_waits.add(WaitCaller::Inside, waited) {
-            eprintln!(
-                "[graphics] replay: a GPU wait of {} ms inside an execute",
-                waited.as_millis()
-            );
+            let line = format!("a GPU wait of {} ms inside an execute", waited.as_millis());
+            log_slow_wait(self.resolve, waited, &line, start, self.ran);
         }
     }
 
@@ -1883,9 +2069,10 @@ impl Recorder<'_> {
             if let Err(e) = self.gpu.queue().timeline().wait(value, self.event) {
                 return Err(self.fail(e));
             }
-            self.count_inside(started);
+            self.count_inside(started, BEFORE_WAIT);
             self.ran = self.resolve.pending_count();
         }
+        self.stored_to.clear();
         Ok(())
     }
 
@@ -1911,6 +2098,9 @@ impl Recorder<'_> {
     /// Closes and submits the open list, so the next work begins a new
     /// one, and notes its fence value.
     fn submit_open(&mut self) -> Result<(), Unresolved> {
+        if let Some(list) = &self.list {
+            self.queries.closing(|part| part.end(list));
+        }
         let submitted = self
             .commands
             .close()
@@ -1924,6 +2114,7 @@ impl Recorder<'_> {
         self.list = None;
         self.passes_held = 0;
         self.read.clear();
+        self.learned_read = None;
         self.depth_bounds = NO_DEPTH_BOUNDS;
         match submitted {
             Ok(submitted) => {
@@ -1935,6 +2126,12 @@ impl Recorder<'_> {
         }
     }
 
+    /// Counts the draw about to be recorded into the open `list` in every
+    /// query the title has open.
+    fn count_samples(&mut self, list: &ID3D12GraphicsCommandList) {
+        self.queries.drawing(|| self.counts.begin(list));
+    }
+
     /// Logs `draw`'s probe line, if the resolver probes it, and records
     /// into `list`, after the draw, the copies of each probed texture's
     /// texels. A texture that cannot be probed is logged and skipped.
@@ -1943,8 +2140,8 @@ impl Recorder<'_> {
             return;
         };
         eprintln!("[graphics] replay: {}", probe.line);
-        for (what, texture, mip, state) in probe.textures {
-            match self.probe_texture(list, &texture, mip, state) {
+        for (what, texture, subresource, state) in probe.textures {
+            match self.probe_texture(list, &texture, subresource, state) {
                 Ok((buffer, image)) => self.probes.push(Probed {
                     n: probe.n,
                     description: draw.description,
@@ -1960,13 +2157,13 @@ impl Recorder<'_> {
         }
     }
 
-    /// Records into `list` the copy of mip level `mip` of `texture`, one of
-    /// one slice, in `state` and left in it, into a new read-back buffer.
+    /// Records into `list` the copy of `subresource` of `texture`, in `state`
+    /// and left in it, into a new read-back buffer.
     fn probe_texture(
         &self,
         list: &ID3D12GraphicsCommandList,
         texture: &ID3D12Resource,
-        mip: u32,
+        subresource: u32,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<(ID3D12Resource, ProbedImage), String> {
         // SAFETY: a live texture.
@@ -1985,7 +2182,7 @@ impl Recorder<'_> {
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
-                mip,
+                subresource,
                 1,
                 0,
                 Some(&mut footprint),
@@ -2017,7 +2214,16 @@ impl Recorder<'_> {
         // SAFETY: the list is open; the texture is the resolver's, live
         // until the execute is settled and in `state` after the draw (see
         // `Resolve::probe`); the buffer is kept in `probes` past the wait.
-        unsafe { record_copies(list, texture, mip, state, &buffer, &[(footprint, None)]) };
+        unsafe {
+            record_copies(
+                list,
+                texture,
+                subresource,
+                state,
+                &buffer,
+                &[(footprint, None)],
+            )
+        };
         let height = footprint.Footprint.Height;
         let image = ProbedImage {
             points: probe_points(u64::from(width), height),
@@ -2065,6 +2271,50 @@ fn unordered(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
             }),
         },
     }
+}
+
+/// Records into `list` that what runs after a draw sees what its pixels
+/// stored to the `stored` textures.
+fn stores_seen(list: &ID3D12GraphicsCommandList, stored: &[ID3D12Resource]) {
+    if stored.is_empty() {
+        return;
+    }
+    let barriers: Vec<_> = stored.iter().map(unordered).collect();
+    // SAFETY: the list is open, and the resolver holds the textures until
+    // the execute is settled.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
+/// Records into `list` what opens `written` to the draw recorded next: it
+/// waits for all that used the memory before, through whichever resource.
+// shortcut: every draw that stores waits for the one before it, as their
+// stores may meet; let runs of them that store to one place go together
+// when a run shows the waits cost.
+fn open_to_stores(list: &ID3D12GraphicsCommandList, written: &WrittenRegion) {
+    let (from, to) = (
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    let barriers = [aliasing(None, None), transition(&written.buffer, from, to)];
+    // SAFETY: the list is open, and the title's heaps hold the buffer until
+    // the execute is settled.
+    unsafe { list.ResourceBarrier(&barriers) };
+}
+
+/// Records into `list` that what runs after a draw sees what its vertices
+/// stored to `written`, through whichever resource.
+fn close_to_stores(list: &ID3D12GraphicsCommandList, written: &WrittenRegion) {
+    let (from, to) = (
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    let barriers = [
+        unordered(&written.buffer),
+        transition(&written.buffer, from, to),
+        aliasing(None, None),
+    ];
+    // SAFETY: as in `open_to_stores`.
+    unsafe { list.ResourceBarrier(&barriers) };
 }
 
 /// The DXGI format of an index format.
@@ -2133,6 +2383,25 @@ impl Host for Recorder<'_> {
         self.resolve.opened_unordered(resource);
     }
 
+    fn begin_query(&mut self, query: Query) {
+        self.queries.begin(query);
+    }
+
+    fn end_query(&mut self, query: Query, whole: bool) {
+        // A part runs only in the open list.
+        let list = &self.list;
+        self.queries.end(query, whole, |part| {
+            list.iter().for_each(|list| part.end(list))
+        });
+    }
+
+    fn resolve_queries(&mut self, resolve: &QueryResolve) -> u64 {
+        let resolved = self.queries.parts(resolve);
+        let unknown = resolved.iter().filter(|q| q.is_none()).count() as u64;
+        self.resolves.push(resolved);
+        unknown
+    }
+
     fn clear_depth_stencil(&mut self, clear: &DepthStencilClear) -> Result<(), Unresolved> {
         let view = self
             .resolve
@@ -2160,9 +2429,12 @@ impl Host for Recorder<'_> {
     }
 
     /// Reads the counts in place, after a flush when `after_work` and a
-    /// dispatch was made since the last wait (compute replay plan C6).
+    /// dispatch was made since the last wait (compute replay plan C6), or
+    /// when a draw made since then may have stored to them: replay follows
+    /// the writes of dispatches alone, so `after_work` says nothing of it.
     fn read_argument(&mut self, at: u64, after_work: bool) -> Result<ArgumentRead, Unresolved> {
-        let waited = after_work && !self.unwaited.is_empty();
+        let stored = |region: &WrittenRegion| region.meets(at, MESH_ARGUMENT_BYTES);
+        let waited = (after_work && !self.unwaited.is_empty()) || self.stored_to.iter().any(stored);
         let mut stopped = Vec::new();
         if waited {
             self.flush()?;
@@ -2198,21 +2470,21 @@ impl Host for Recorder<'_> {
     }
 
     /// Logs the run's first [`MESH_READS_LOGGED`] indirect mesh reads of
-    /// an x not 0, with what became of each (docs/shader-draw-form.md
-    /// §12.4 step 49).
+    /// an x not 0 of each kind, with what became of each
+    /// (docs/shader-draw-form.md §12.4 steps 49 and 123): run 334 spent
+    /// one count for both in a frame, on counts the CPU wrote.
     fn mesh_read(&mut self, read: &MeshRead) {
-        if *self.mesh_reads_logged < MESH_READS_LOGGED {
-            *self.mesh_reads_logged += 1;
-            eprintln!(
-                "[graphics] replay: {} of {MESH_READS_LOGGED}: {read}",
-                self.mesh_reads_logged
-            );
+        let logged = &mut self.mesh_reads_logged[usize::from(read.after_work)];
+        if *logged < MESH_READS_LOGGED {
+            *logged += 1;
+            eprintln!("[graphics] replay: {logged} of {MESH_READS_LOGGED}: {read}");
         }
     }
 
     /// Logs each compute program's first refused dispatches: which programs
     /// run, with what groups and root arguments (docs/shader-draw-form.md
-    /// §12.4 step 7); and keeps the program of one refused for stale
+    /// §12.4 step 7), and its first refused for a store through a read-only
+    /// view, with the slot (step 118); and keeps the program of one refused for stale
     /// indirect arguments, whose pipeline replay never asks for (step 39).
     fn refused_dispatch(&mut self, dispatch: &Dispatch) {
         if let (Unresolved::ComputeIndirectStale, Some(program)) =
@@ -2345,6 +2617,7 @@ impl Recorder<'_> {
         // name the frame's shown target, so only a draw about to be made
         // asks for them.
         let arguments = self.resolve.arguments(draw)?;
+        self.split_before_passes(DRAW_PASSES)?;
         let list = self.list()?;
         if let Some((view, _)) = &indices {
             self.read.push(view.BufferLocation);
@@ -2356,9 +2629,13 @@ impl Recorder<'_> {
             arguments: &arguments,
             targets: &targets,
             depth: depth.as_ref(),
-            waves: arguments.memory,
+            waves: arguments.memory[0],
         };
         self.set_draw_state(&list, draw, &set);
+        if let Some(written) = &arguments.written {
+            open_to_stores(&list, written);
+        }
+        self.count_samples(&list);
         // SAFETY: the list is open and its state is set; the decode capped
         // every count and checked that an index buffer holds the indices.
         unsafe {
@@ -2372,7 +2649,17 @@ impl Recorder<'_> {
                 None => list.DrawInstanced(draw.vertices, draw.instances, 0, 0),
             }
         }
+        stores_seen(&list, &arguments.stored);
+        let vertex_store_assumed = arguments.written.is_some();
+        if let Some(written) = arguments.written {
+            close_to_stores(&list, &written);
+            if !self.stored_to.contains(&written) {
+                self.stored_to.push(written);
+            }
+        }
         self.probe(&list, draw);
+        self.passes_held += DRAW_PASSES;
+        self.slots_passed_over += arguments.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);
         Ok(Made {
@@ -2383,6 +2670,8 @@ impl Recorder<'_> {
             placeholder: arguments.placeholder,
             loaded: arguments.loaded,
             footprint_assumed: arguments.footprint_assumed,
+            store_depth_assumed: arguments.store_depth_assumed,
+            vertex_store_assumed,
             mesh_launch_assumed: false,
             mesh_indirect_assumed: false,
         })
@@ -2402,7 +2691,10 @@ impl Recorder<'_> {
         let compute = pipeline.waves.clone().ok_or(Unresolved::PipelineNotMade)?;
         let (targets, depth) = self.targets(mesh)?;
         let arguments = self.resolve.mesh_arguments(mesh)?;
+        let passes = draw_passes(arguments.passes.len());
+        self.split_before_passes(passes)?;
         let list = self.list()?;
+        self.count_samples(&list);
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
@@ -2417,12 +2709,26 @@ impl Recorder<'_> {
                 list.SetComputeRootSignature(&compute.root);
                 list.SetPipelineState(&compute.state);
                 list.SetComputeRootUnorderedAccessView(COMPUTE_WAVES_ROOT, at);
-                list.SetComputeRootShaderResourceView(COMPUTE_MEMORY_ROOT, arguments.draw.memory);
                 list.SetComputeRootShaderResourceView(COMPUTE_LAUNCH_ROOT, pass.launch);
-                list.SetComputeRootShaderResourceView(COMPUTE_MEMORY1_ROOT, arguments.draw.memory1);
+                for (root, at) in MESH_MEMORY_ROOTS.into_iter().zip(arguments.draw.memory) {
+                    list.SetComputeRootShaderResourceView(root, at);
+                }
                 if let Some(ptr) = arguments.draw.images[0] {
                     let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
                     list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, table);
+                }
+                if let Some(learned) = &arguments.draw.learned {
+                    let [table, searched] = MESH_LEARNED_ROOTS;
+                    let ptr = learned.table;
+                    let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                    list.SetComputeRootDescriptorTable(table, handle);
+                    list.SetComputeRootShaderResourceView(searched, learned.list);
+                    // The assembly entry's, which counts in its slots: the
+                    // waves write only the three dwords after them, the
+                    // address by the one that took the flag, so neither needs
+                    // a barrier.
+                    let stops = arguments.draw.vertex_stops;
+                    list.SetComputeRootUnorderedAccessView(MESH_STOPS_ROOT, stops);
                 }
                 list.Dispatch(pass.groups * GROUP_WAVES as u32, 1, 1);
                 list.ResourceBarrier(&[transition(
@@ -2438,7 +2744,7 @@ impl Recorder<'_> {
                 // The vertex stage is the assembly entry, which reads no
                 // image: the waves' table is bound above.
                 images: [None, arguments.draw.images[1]],
-                ..arguments.draw
+                ..arguments.draw.clone()
             };
             let set = Set {
                 pipeline: &pipeline,
@@ -2460,7 +2766,10 @@ impl Recorder<'_> {
                 )]);
             }
         }
+        stores_seen(&list, &arguments.draw.stored);
         self.probe(&list, mesh);
+        self.passes_held += passes;
+        self.slots_passed_over += arguments.draw.slots_passed_over;
         let waited = pipeline.waited;
         self.kept.push(pipeline);
         Ok(Made {
@@ -2471,6 +2780,9 @@ impl Recorder<'_> {
             placeholder: arguments.draw.placeholder,
             loaded: arguments.draw.loaded,
             footprint_assumed: arguments.draw.footprint_assumed,
+            store_depth_assumed: arguments.draw.store_depth_assumed,
+            // No vertex entry of a mesh pipeline stores to title memory.
+            vertex_store_assumed: false,
             mesh_launch_assumed: true,
             mesh_indirect_assumed: false,
         })
@@ -2478,7 +2790,7 @@ impl Recorder<'_> {
 
     /// [`Host::dispatch`] (compute replay plan C4), returning the GPU
     /// address of its `stops` buffer: each pass dispatches
-    /// the program's compute entry, one wave a group, over the title
+    /// the program's compute entry, one thread a group, over the title
     /// region as a UAV, with a UAV barrier on `waves` after it, since the
     /// next pass or mesh draw rewrites it. Around the passes each region
     /// goes from the common state to unordered access and back, after a
@@ -2500,6 +2812,9 @@ impl Recorder<'_> {
         }
         self.split_before_passes(arguments.passes.len())?;
         let list = self.list()?;
+        // Before a later dispatch writes one of them the list is split, as
+        // for a draw's regions: this one's reads leave it in a read state.
+        self.read.extend(&arguments.learned_read);
         let ComputeArguments {
             pipeline,
             region,
@@ -2510,6 +2825,8 @@ impl Recorder<'_> {
             stops,
             passes,
             images,
+            learned,
+            learned_read: _,
             stored,
             slots_passed_over,
             heap_records,
@@ -2527,15 +2844,17 @@ impl Recorder<'_> {
         let written: Vec<&ID3D12Resource> = std::iter::once(&region)
             .chain(more.iter().map(|(r, _)| r))
             .collect();
-        let to_unordered: Vec<_> = written
-            .iter()
-            .map(|r| {
+        // The title maps one page at many addresses, each a resource of its
+        // own here: what was read and is read next through another than the one
+        // written is ordered with the writes too.
+        let to_unordered: Vec<_> = std::iter::once(aliasing(None, None))
+            .chain(written.iter().map(|r| {
                 transition(
                     r,
                     D3D12_RESOURCE_STATE_COMMON,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 )
-            })
+            }))
             .collect();
         let back: Vec<_> = written
             .iter()
@@ -2550,6 +2869,7 @@ impl Recorder<'_> {
                 ]
             })
             .chain(stored.iter().map(unordered))
+            .chain([aliasing(None, None)])
             .collect();
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
@@ -2577,6 +2897,10 @@ impl Recorder<'_> {
             if let Some(ptr) = images {
                 let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
                 list.SetComputeRootDescriptorTable(COMPUTE_IMAGE_ROOT, table);
+            }
+            if let Some(ptr) = learned {
+                let table = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                list.SetComputeRootDescriptorTable(COMPUTE_LEARNED_ROOT, table);
             }
             if let Some(tables) = &pipeline.tables {
                 tables.bind(&list);
@@ -2665,7 +2989,17 @@ impl Recorder<'_> {
             }
         }
         let (pipeline, arguments, targets) = (set.pipeline, set.arguments, set.targets);
-        self.read.extend([arguments.memory, arguments.memory1]);
+        // A root signature that is not wide has the first two regions alone.
+        // A mesh pipeline's always is wide: these are its waves' regions too.
+        let regions = if pipeline.wide { COMPUTE_REGIONS } else { 2 };
+        let memory = &arguments.memory[..regions];
+        // Before a dispatch writes one of them the list is split.
+        self.read.extend(memory);
+        if let Some(learned) = &arguments.learned {
+            if self.learned_read.replace(learned.list) != Some(learned.list) {
+                self.read.extend(&learned.read[..]);
+            }
+        }
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are
         // the resolver's, live until the execute is settled (see `Resolve`).
@@ -2675,13 +3009,28 @@ impl Recorder<'_> {
         unsafe {
             list.SetGraphicsRootSignature(&pipeline.root);
             list.SetPipelineState(&pipeline.state);
-            list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, arguments.memory);
+            for (root, &at) in DRAW_MEMORY_ROOTS.into_iter().zip(memory) {
+                list.SetGraphicsRootShaderResourceView(root, at);
+            }
+            if pipeline.wide {
+                let written = arguments.written.as_ref();
+                let at = written.map_or(arguments.vertex_stops, |region| {
+                    region.buffer.GetGPUVirtualAddress()
+                });
+                list.SetGraphicsRootUnorderedAccessView(WRITTEN_ROOT, at);
+            }
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, arguments.launch);
-            list.SetGraphicsRootShaderResourceView(MEMORY1_ROOT, arguments.memory1);
             list.SetGraphicsRootShaderResourceView(WAVES_ROOT, set.waves);
             list.SetGraphicsRootUnorderedAccessView(VERTEX_STOPS_ROOT, arguments.vertex_stops);
             list.SetGraphicsRootUnorderedAccessView(PIXEL_STOPS_ROOT, arguments.pixel_stops);
             list.SetGraphicsRootUnorderedAccessView(GEOMETRY_STOPS_ROOT, arguments.geometry_stops);
+            if let Some(learned) = &arguments.learned {
+                let [table, searched] = DRAW_LEARNED_ROOTS;
+                let ptr = learned.table;
+                let handle = D3D12_GPU_DESCRIPTOR_HANDLE { ptr };
+                list.SetGraphicsRootDescriptorTable(table, handle);
+                list.SetGraphicsRootShaderResourceView(searched, learned.list);
+            }
             for (root, table) in [VERTEX_IMAGE_ROOT, IMAGE_ROOT]
                 .into_iter()
                 .zip(arguments.images)
@@ -2763,11 +3112,12 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        barrier, log_pieces_at_end, moved, note_failure, note_refused, reads_in, HostBarrier,
-        Resolve, Unresolved, Viewed,
+        barrier, log_pieces_at_end, log_slow_wait, moved, note_failure, note_refused, reads_in,
+        HostBarrier, Resolve, Unresolved, Viewed, BEFORE_WAIT,
     };
     use crate::compile_queue::Tier;
     use crate::urgent::UrgentMarks;
+    use crate::watch;
     use anaconda_memory::list::view::RESOURCE_DESC_BYTES;
 
     /// A resolver that keeps the last program and description marked
@@ -2901,6 +3251,19 @@ mod tests {
         let pieces = Pieces::default();
         log_pieces_at_end(false, &pieces, 0);
         assert_eq!(pieces.asked.load(Ordering::Relaxed), 1);
+    }
+
+    /// A logged slow wait names its list's pieces from the length the hang
+    /// watch calls slow (§12.4 step 111).
+    #[test]
+    fn a_wait_the_hang_watch_calls_slow_names_its_pieces() {
+        let pieces = Pieces::default();
+        let asked = |waited| {
+            log_slow_wait(&pieces, waited, "a wait", BEFORE_WAIT, 0);
+            pieces.asked.load(Ordering::Relaxed)
+        };
+        assert_eq!(asked(watch::SLOW - std::time::Duration::from_micros(1)), 0);
+        assert_eq!(asked(watch::SLOW), 1);
     }
 
     #[test]

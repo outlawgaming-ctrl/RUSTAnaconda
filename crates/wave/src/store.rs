@@ -15,22 +15,35 @@
 //! names, or an MTBUF store's own: the formats a typed load reads
 //! ([`TYPED_FORMATS`](crate::memory::TYPED_FORMATS)), its channels from
 //! its first data VGPRs, each made the bits a typed load reads back as
-//! that dword ([`Typed::stored`]). Its width is the format's: a store with
-//! more data VGPRs writes the format's channels alone, one with fewer is
+//! that dword ([`Typed::stored`]). Its width is the format's: a store given
+//! more values writes the format's channels alone, one given fewer is
 //! refused ([`STORE_CHANNELS`]). The element is placed and range-checked
 //! whole as a typed load's, and one out of range is not written (the
 //! guide's §8.1.5.1, note 2). Refused by name: a format not read,
 //! channel selects other than the format's channels in order
 //! ([`STORE_SELECT`]), a value no bits hold exactly
 //! ([`STORE_VALUE`](crate::memory::STORE_VALUE)), and the typed loads'
-//! element refusals.
+//! element refusals. The `d16` forms take their channels from 16 bits
+//! each, two to a VGPR, the first in its low half, and store the dwords
+//! they stand for ([`Typed::widened`]) by the same rules. So a format of
+//! 16- or 32-bit integers or floats takes nearly every value, but a
+//! normalized one only the few half floats that are its quotients, 0 and 1
+//! among them.
+//! A packed or scaled format is stored by the same rule, which asks for no
+//! rounding of it: a dword takes each channel's own bits, and a float of 11
+//! or 10 bits no value below 0 (docs/shader-draw-form.md §12.4 step 119).
+//! A half NaN is widened as `v_cvt_f32_f16` widens it, its payload kept,
+//! which is assumed; every store is counted approximate in a lowered
+//! shader, so that is too.
 //!
 //! A write runs only in a wave given writable memory (`Wave64::writable`,
-//! a compute wave's); any other wave refuses it ([`READ_ONLY`]), so a
-//! draw's or a mesh wave's program, and the shaders lowered from it, stay
-//! as they were. A wave that may write refuses `s_barrier`
+//! a compute wave's); any other wave refuses it ([`READ_ONLY`]), but for a
+//! pixel's image writes ([`crate::image`]) and a vertex's stores
+//! of whole dwords (`Wave64::stores`), whose other writes are refused
+//! ([`VERTEX_WRITE`]). A wave given writable memory refuses `s_barrier`
 //! ([`SHARED_BARRIER`]): it runs as nothing only while no wave of a group
-//! can see what another wrote (`scalar::Control::of`).
+//! can see what another wrote, or, for a vertex that stores, where what one
+//! sees of another's is assumed and counted (`scalar::Control::of`).
 //!
 //! Each lane's dwords are placed exactly as a load's are, by the same
 //! operands ([`LanePlace`]), descriptor shapes ([`lane_buffer`]: a raw
@@ -60,32 +73,46 @@
 //! refused write writes nothing.
 
 use crate::memory::{
-    descriptor, lane_buffer, selects, soffset_place, typed_descriptor, widened, LanePlace, Typed,
-    TypedFrom, DWORD_BYTES, FORMAT_BITS, FORMAT_SHIFT, NOT_GIVEN, SELECT_X, UNALIGNED,
+    descriptor, lane_buffer, registers, selects, soffset_place, typed_descriptor, typed_named,
+    widened, ChannelPlace, LanePlace, Typed, TypedFrom, D16_VALUES, DWORD_BYTES, FORMAT_BITS,
+    FORMAT_SHIFT, NOT_GIVEN, SELECT_X, UNALIGNED,
 };
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{Instruction, Modifiers};
 use std::collections::BTreeSet;
 
 /// What the interpreter gives a store or atomic in a wave whose memory is
-/// read-only: every wave but a compute wave's.
+/// read-only: every wave but a compute wave's, and a vertex's that stores
+/// ([`VERTEX_WRITE`]). A pixel's image writes run.
 pub const READ_ONLY: Refusal =
     Refusal::Unestablished("a store or atomic in a wave whose memory is read-only");
+
+/// What it gives a buffer atomic or a typed store in a vertex's wave that
+/// stores: a host may run one vertex again, beside others, which an atomic
+/// counts and a store of some of a dword's bits, made in two steps, shows.
+pub const VERTEX_WRITE: Refusal = Refusal::Unestablished(
+    "an atomic or a typed store in a vertex program, which a host may run more often",
+);
+
+/// What it gives an image atomic that returns in a pixel's wave: the pixels
+/// of a draw reach a texel in an order the host does not keep.
+pub const PIXEL_RETURN: Refusal =
+    Refusal::Unestablished("the value an image atomic returns to a pixel");
 
 /// What it gives an atomic with `glc` whose dword is out of range: the
 /// guide drops the write but does not say what it returns.
 pub const ATOMIC_RETURN: Refusal =
     Refusal::Unestablished("the value an out-of-range atomic returns");
 
-/// What it gives `s_barrier` in a wave that may write memory: the other
+/// What it gives `s_barrier` in a wave given writable memory: the other
 /// waves of its group would see its writes, and they are not run.
 pub const SHARED_BARRIER: Refusal =
     Refusal::Unestablished("a barrier in a wave that may write memory its group reads");
 
-/// What it gives a typed store whose format has more channels than it has
-/// data VGPRs: what the console writes to the others is not established.
+/// What it gives a typed store whose format has more channels than it is
+/// given values: what the console writes to the others is not established.
 pub const STORE_CHANNELS: Refusal =
-    Refusal::Unestablished("a typed store with fewer data dwords than its format has channels");
+    Refusal::Unestablished("a typed store with fewer values than its format has channels");
 
 /// What it gives a typed store through a descriptor whose channel selects
 /// are not its format's channels in order: whether a store reads them is
@@ -101,7 +128,8 @@ const STORES: [(&str, u8); 4] = [
     ("buffer_store_dwordx4", 4),
 ];
 
-/// The typed stores, MUBUF and MTBUF, and the data VGPRs each reads.
+/// The typed stores, MUBUF and MTBUF, and the values each is given, with
+/// `_d16` in the name ([`typed_named`]) of 16 bits.
 const TYPED_STORES: [(&str, u8); 8] = [
     ("buffer_store_format_x", 1),
     ("buffer_store_format_xy", 2),
@@ -113,12 +141,13 @@ const TYPED_STORES: [(&str, u8); 8] = [
     ("tbuffer_store_format_xyzw", 4),
 ];
 
-/// A 32-bit buffer atomic: what it writes from the dword it reads.
+/// A 32-bit atomic, of a buffer, the LDS ([`lds`](crate::lds)) or an image
+/// ([`image`](crate::image)): what it writes from the dword it reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Atomic {
     /// The data.
     Swap,
-    /// The first data dword when the dword equals the second.
+    /// The new value when the dword equals the compare value.
     CmpSwap,
     /// The sum, wrapping.
     Add,
@@ -174,6 +203,12 @@ impl Atomic {
         (self == Atomic::CmpSwap).then_some(CMPSWAP_COMPARE)
     }
 
+    /// Whether the order its lanes run in shows where two meet at a dword:
+    /// when it `returns`, or does not commute.
+    pub fn ordered(self, returns: bool) -> bool {
+        returns || matches!(self, Atomic::Swap | Atomic::CmpSwap)
+    }
+
     /// The dword written in place of `old` from a lane's `data` (its
     /// second dword read only by `cmpswap`).
     pub fn apply(self, old: u32, data: [u32; 2]) -> u32 {
@@ -207,14 +242,24 @@ pub enum WriteOp {
     Typed(TypedFrom),
 }
 
+impl WriteOp {
+    /// Why a vertex's wave that stores does not run it.
+    pub(crate) fn vertex_refusal(self) -> Option<Refusal> {
+        (self != WriteOp::Store).then_some(VERTEX_WRITE)
+    }
+}
+
 /// A `buffer_store_dword` to `x4`, a typed store or a buffer atomic, with
 /// `offen`, `idxen`, both, or neither (the plain form).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneWrite {
     /// Its data VGPRs and what each lane addresses.
     pub place: LanePlace,
-    /// Data VGPRs it reads.
-    pub data_dwords: u8,
+    /// The values each lane gives it, a data VGPR each; with `d16`,
+    /// [`D16_VALUES`] to a VGPR.
+    pub values: u8,
+    /// Whether it is a typed store's `d16` form.
+    pub d16: bool,
     /// What it does.
     pub op: WriteOp,
     /// Whether an atomic returns the dword as it was (`glc`).
@@ -224,47 +269,47 @@ pub struct LaneWrite {
 impl LaneWrite {
     /// The write of MUBUF or MTBUF instruction `inst`, named `name`, or
     /// why it is not run: [`Refusal::Opcode`] for any other opcode (the
-    /// loads among them, and the byte, short, half-float and 64-bit
-    /// writes), then what [`LanePlace::of`] refuses, `glc` only on an
-    /// atomic, then an MTBUF format not read ([`FORMAT`]).
+    /// loads among them, and the byte, short and 64-bit writes), then what
+    /// [`LanePlace::of`] refuses, `glc` only on an atomic, then an MTBUF
+    /// format not read ([`FORMAT`]).
     ///
     /// [`FORMAT`]: crate::memory::FORMAT
     pub fn of(inst: &Instruction, name: &str) -> Result<LaneWrite, Refusal> {
-        let named = |table: &[(&str, u8)]| table.iter().find(|(n, _)| *n == name).map(|e| e.1);
+        let store = STORES.iter().find(|(n, _)| *n == name);
         let atomic = ATOMICS.iter().find(|(n, _)| *n == name);
-        let (data_dwords, typed) = match (named(&STORES), named(&TYPED_STORES), atomic) {
-            (Some(dwords), _, _) => (dwords, false),
-            (None, Some(dwords), _) => (dwords, true),
-            (None, None, Some((_, atomic))) => (atomic.data_dwords(), false),
-            (None, None, None) => return Err(Refusal::Opcode),
-        };
+        let typed = typed_named(&TYPED_STORES, name);
+        let (values, d16) = typed
+            .or(store.map(|(_, dwords)| (*dwords, false)))
+            .or(atomic.map(|(_, atomic)| (atomic.data_dwords(), false)))
+            .ok_or(Refusal::Opcode)?;
         let Modifiers::Buffer(m) = inst.modifiers else {
             return Err(Refusal::Opcode);
         };
         let is_atomic = atomic.is_some();
-        let place = LanePlace::of(inst, &m, data_dwords, is_atomic)?;
+        let place = LanePlace::of(inst, &m, registers(values, d16), is_atomic)?;
         let op = match (atomic, typed, m.format) {
             (Some((_, atomic)), _, _) => WriteOp::Atomic(*atomic),
-            (None, false, _) => WriteOp::Store,
-            (None, true, None) => WriteOp::Typed(TypedFrom::Descriptor),
-            (None, true, Some(format)) => {
+            (None, None, _) => WriteOp::Store,
+            (None, Some(_), None) => WriteOp::Typed(TypedFrom::Descriptor),
+            (None, Some(_), Some(format)) => {
                 WriteOp::Typed(TypedFrom::Instruction(Typed::of(u32::from(format))?))
             }
         };
         Ok(LaneWrite {
             place,
-            data_dwords,
+            values,
+            d16,
             op,
             returns: is_atomic && m.glc,
         })
     }
 
     /// Dwords of memory each lane writes: a store's data, one for an
-    /// atomic. A typed store writes its format's element, at most its
-    /// data's dwords; this gives its data's.
+    /// atomic. A typed store writes its format's element, at most a dword
+    /// for each value it is given; this gives that many.
     pub fn memory_dwords(&self) -> u8 {
         match self.op {
-            WriteOp::Store | WriteOp::Typed(_) => self.data_dwords,
+            WriteOp::Store | WriteOp::Typed(_) => self.values,
             WriteOp::Atomic(_) => 1,
         }
     }
@@ -275,14 +320,19 @@ impl LaneWrite {
 type Target = (usize, u8, Option<u64>);
 
 impl Wave64 {
-    /// A store or atomic: [`READ_ONLY`] unless the wave is writable,
+    /// A store or atomic: [`READ_ONLY`] unless the wave is writable, or for
+    /// a vertex's that stores [`VERTEX_WRITE`] but for a store of dwords,
     /// whatever EXEC holds; with no lane active nothing more is read.
     /// Every active lane's dwords are placed before any is written, then
     /// the lanes write in ascending order, then an atomic's returns are
     /// written.
     pub(crate) fn lane_write(&mut self, write: &LaneWrite) -> Result<(), Refusal> {
         if !self.writable {
-            return Err(READ_ONLY);
+            let refusal = match self.stores {
+                true => write.op.vertex_refusal(),
+                false => Some(READ_ONLY),
+            };
+            refusal.map_or(Ok(()), Err)?;
         }
         if self.exec == 0 {
             return Ok(());
@@ -361,42 +411,39 @@ impl Wave64 {
 
     /// A typed store: each active lane's channels are found and made
     /// ([`Wave64::typed_targets`]) before any is written; then the lanes
-    /// write in ascending order, each channel's bytes alone in its dword.
+    /// write in ascending order, each channel's bits alone in its dword.
     fn typed_write(&mut self, write: &LaneWrite, from: TypedFrom) -> Result<(), Refusal> {
         let channels = self.typed_targets(write, from)?;
         let mut written = BTreeSet::new();
         let mut chosen = false;
-        for (address, bytes, bits) in channels {
-            // Channels of one format, aligned to their size, meet only
-            // where they start at one byte.
-            chosen |= !written.insert(widened(address, self.memory.base));
-            let at = address & !(DWORD_BYTES - 1);
+        for ((at, shift, mask), bits) in channels {
+            // Channels of one format, in elements aligned to their size,
+            // meet only where they start at one bit.
+            chosen |= !written.insert((widened(at, self.memory.base), shift));
             // Every dword was found given in `typed_targets`.
             let old = self.memory.dword(at).ok_or(NOT_GIVEN)?;
-            let shift = (address % DWORD_BYTES) as u32 * u8::BITS;
-            let mask = (u32::MAX >> (u32::BITS - u32::from(bytes) * u8::BITS)) << shift;
-            let value = old & !mask | bits << shift & mask;
+            let value = old & !(mask << shift) | bits << shift;
             self.memory.set_dword(at, value).ok_or(NOT_GIVEN)?;
         }
         self.lane_order_chosen += u64::from(chosen);
         Ok(())
     }
 
-    /// Each active lane's typed channels, as (address, bytes, bits), lane
-    /// by lane, or the first refusal: the descriptor's, the format's
-    /// ([`FORMAT`](crate::memory::FORMAT)), [`STORE_CHANNELS`] and
-    /// [`STORE_SELECT`]; then lane by lane the element's range, placed as
+    /// Each active lane's typed channels, as their place ([`Typed::place`])
+    /// and their bits, lane by lane, or the first refusal: the descriptor's,
+    /// the format's ([`FORMAT`](crate::memory::FORMAT)), [`STORE_CHANNELS`]
+    /// and [`STORE_SELECT`]; then lane by lane the element's range, placed as
     /// a typed load's (`Indexed::element`, [`NOT_GIVEN`] past a raw bound,
-    /// [`SOFFSET_RANGE`](crate::memory::SOFFSET_RANGE)), [`UNALIGNED`],
-    /// and channel by channel [`NOT_GIVEN`] and
-    /// [`STORE_VALUE`](crate::memory::STORE_VALUE). An element out of
-    /// range is not written (the guide's §8.1.5.1, note 2: an
-    /// out-of-range write writes nothing).
+    /// [`SOFFSET_RANGE`](crate::memory::SOFFSET_RANGE)), [`UNALIGNED`], and
+    /// channel by channel [`NOT_GIVEN`] and
+    /// [`STORE_VALUE`](crate::memory::STORE_VALUE). An element out of range is
+    /// not written (the guide's §8.1.5.1, note 2: an out-of-range write writes
+    /// nothing).
     fn typed_targets(
         &self,
         write: &LaneWrite,
         from: TypedFrom,
-    ) -> Result<Vec<(u64, u8, u32)>, Refusal> {
+    ) -> Result<Vec<(ChannelPlace, u32)>, Refusal> {
         let place = write.place;
         let words: [u32; 4] = std::array::from_fn(|i| self.sgprs[place.descriptor + i]);
         let buffer = lane_buffer(words, place.index_vgpr.is_some(), typed_descriptor)?;
@@ -405,13 +452,13 @@ impl Wave64 {
             TypedFrom::Descriptor => Typed::of(format >> FORMAT_SHIFT & FORMAT_BITS)?,
             TypedFrom::Instruction(typed) => typed,
         };
-        if write.data_dwords < typed.channels {
+        if write.values < typed.channels {
             return Err(STORE_CHANNELS);
         }
         if !selects(format, typed.channels).eq(SELECT_X..SELECT_X + u32::from(typed.channels)) {
             return Err(STORE_SELECT);
         }
-        let (bytes, size) = (typed.element_bytes(), u64::from(typed.bytes));
+        let bytes = typed.element_bytes();
         let soffset = self.soffset(&place);
         let mut channels = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
@@ -421,16 +468,20 @@ impl Wave64 {
             let Some(element) = element else {
                 continue;
             };
-            if element % size != 0 {
+            if element % u64::from(typed.bytes) != 0 {
                 return Err(UNALIGNED);
             }
             for c in 0..typed.channels {
-                let address = element + u64::from(c) * size;
-                self.memory
-                    .dword(address & !(DWORD_BYTES - 1))
-                    .ok_or(NOT_GIVEN)?;
-                let bits = typed.stored(self.vgpr(place.data + c, lane))?;
-                channels.push((address, typed.bytes, bits));
+                let at = typed.place(element, usize::from(c));
+                self.memory.dword(at.0).ok_or(NOT_GIVEN)?;
+                let value = if write.d16 {
+                    let pair = self.vgpr(place.data + c / D16_VALUES, lane);
+                    let shift = u32::from(c % D16_VALUES) * u16::BITS;
+                    typed.widened(pair >> shift & u32::from(u16::MAX))
+                } else {
+                    self.vgpr(place.data + c, lane)
+                };
+                channels.push((at, typed.stored(usize::from(c), value)?));
             }
         }
         Ok(channels)

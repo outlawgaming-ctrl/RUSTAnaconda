@@ -12,49 +12,76 @@
 //! `v_permlanex16_b32`, `ds_swizzle_b32`, `ds_permute_b32`,
 //! `ds_bpermute_b32`) stays inside its half.
 //!
+//! A program compiled for waves of 32 lanes runs as one
+//! ([`Wave64::wave`]): its lane masks are one dword, it has the low half
+//! alone, and the upper half of EXEC stays 0. Each rule that differs reads
+//! the size from the decoded instruction.
+//!
 //! Its results are the reference the generated shaders of step 5 are
 //! checked against, so it is exact or it refuses: an opcode, modifier or
 //! operand it does not run, and any case whose hardware result is not
 //! established, stops the run with a [`Refusal`] naming the instruction.
-//! Two classes of single-float result are the exception, and are named
-//! so that a shader holding one is counted as approximate
-//! ([`float::Basis`]): results that round, which assume the console
-//! rounds to nearest even, and the reciprocal, roots, power of two,
-//! base-two logarithm, sine and cosine, which run as a stand-in for the
-//! console's (correctly rounded, but for `v_rsq_f32`, the reciprocal of the
-//! rounded root, and the last four, within 0.51 units in the last place).
+//! Four classes of single-float result are the exception, and are named
+//! so that a shader holding one is counted as approximate: results that
+//! round, which assume the console rounds to nearest even, a float made a
+//! byte of a dword, whose rounding and range are assumed, and the
+//! reciprocal, roots, power of two, base-two logarithm, sine and cosine,
+//! which run as a stand-in for the console's (correctly rounded, but for
+//! `v_rsq_f32`, the reciprocal of the rounded root, and the last four,
+//! within 0.51 units in the last place; [`float::Basis`]); and those with an
+//! output modifier, which assume the mode lets it apply ([`float::Output`]).
+//! So is a typed buffer load or an image read of 16 bits a result, whose
+//! rounding or clamp is assumed ([`memory::Typed::narrowed`], [`image`]), and
+//! arithmetic of half floats or doubles, as the mode at launch is
+//! ([`vector::rests_on_half_mode`]).
 //!
 //! It runs the instructions around the wave operations: the scalar ALU and
 //! compares on 32- and 64-bit values, program control, jumps and calls
-//! between code runs ([`jump`]), the host-written vertex fetch in place of
+//! between code runs ([`jump`], which reads a program's own address too),
+//! the host-written vertex fetch in place of
 //! a vertex program's call at dword 0 ([`fetch`]), a write of the
-//! float mode that keeps single floats rounding to nearest even
+//! float mode that keeps single floats rounding to nearest even and not
+//! their denormals in results, and with it the rounding of half floats and
+//! doubles to nearest even or toward zero
 //! ([`scalar::set_mode`]), and the 32-bit
 //! integer vector ALU (the high dword of a product and a shift and add of
-//! three sources among it), the pack of two single floats into half floats, a
-//! pixel shader's read of a flat attribute ([`input`]), exports
+//! three sources among it), the shifts of low words, of both words and of
+//! 64-bit values, the exchange of two registers,
+//! the pack of two single floats into half floats
+//! or of two half floats, the converts of one to and from a half float, a
+//! pixel shader's read and interpolation of an attribute, of single or of
+//! half floats ([`input`]), exports
 //! ([`export`]), and a mesh group's barrier, allocation request and
 //! meaning ([`mesh`]). Of single-float arithmetic ([`float`]) it runs sums,
-//! products, the fused multiply-add, minimum, maximum and median, the
-//! roundings to a whole number, the fraction, the conversions to and from
-//! 32-bit integers and from a byte, the 16 compares, the reciprocal, the
-//! roots, the power of two, the base-two logarithm, the sine and the cosine,
-//! with the abs, neg and clamp modifiers of VOP3, for the values whose result
-//! does not depend on the console's float mode: a NaN, a denormal and a
-//! few more cases are refused by value.
-//! The other float opcodes (the legacy ones but `v_mul_legacy_f32`,
-//! `v_cmp_class_f32`, half and double floats), the omod modifier, 16- and
-//! 64-bit vector operations, memory other than a scalar buffer load,
-//! the lane loads `buffer_load_dword` to `x4` and the typed
-//! `buffer_load_format_*` and `tbuffer_load_format_*` ([`memory`]), the
-//! stores `buffer_store_dword` to `x4` and the 32-bit buffer atomics in a
-//! wave given writable memory ([`store`]), the `image_sample`,
-//! `image_sample_lz`, `image_gather4_lz` and `image_load` of a 2D image the
-//! wave is given, its `image_store` in a wave given writable memory, and an
-//! `image_gather4_l` or `_l_o` in a wave given its assumed result
-//! ([`image`]), and SDWA are refused for now. A compute group's waves
-//! share an LDS and wait for each other at `s_barrier` ([`group`]); seven
-//! LDS instructions run there ([`lds`]).
+//! products, the fused multiply-add, also of half floats and to one
+//! ([`mix`]), minimum, maximum and median, the roundings to a whole number,
+//! the fraction, the conversions to and from 32-bit integers and from a
+//! byte, that to a byte of a dword, the face and coordinates of a cube map
+//! direction, the 16 compares, the test of a float's class, the reciprocal,
+//! the roots, the power of two, the base-two logarithm, the sine and the
+//! cosine, with the abs, neg, clamp and output modifiers of VOP3, for the
+//! values whose result does not depend on the console's float mode (but for
+//! the output modifier, [`float::Output`]): a NaN, a denormal and a few more
+//! cases are refused by value. Of half floats, one or two in a dword, it runs
+//! the arithmetic and the compares a shader of the title holds ([`half`]), and
+//! of doubles the sum and the conversion to a single float ([`double`]).
+//! The other float opcodes (`v_fmac_legacy_f32`, the other half-float and
+//! double ones), the other 16- and 64-bit vector
+//! operations, memory other than a scalar buffer load, the lane loads
+//! `buffer_load_dword` to `x4` and the typed `buffer_load_format_*` and
+//! `tbuffer_load_format_*`, and the global loads `global_load_dword` to `x4`
+//! ([`memory`]), the stores `buffer_store_dword` to `x4` in a wave given
+//! writable memory or a vertex's that stores ([`Wave64::stores`]) and the
+//! 32-bit buffer atomics in the first ([`store`]), the
+//! `image_sample`, `image_sample_b`, `image_sample_l`, `image_sample_lz`,
+//! `image_sample_c_lz`, `image_gather4_lz`, `image_gather4_lz_o`,
+//! `image_load` and `image_load_mip` of an image the wave is given, its `image_store` and the
+//! nine `image_atomic_*` of whole numbers ([`store::Atomic`]) in a wave given
+//! writable memory and, but those that return, in a pixel's, an `image_get_resinfo` of a T#, and an `image_gather4_l`
+//! or `_l_o` in a wave given its assumed result ([`image`]), and SDWA but on
+//! the opcodes [`sdwa`] names are refused for now. A compute group's waves share an LDS and wait for each other at
+//! `s_barrier` ([`group`]); its dword and 16-bit reads and writes and its
+//! dword atomics run there ([`lds`]).
 //!
 //! Each instruction reads all its sources before it writes anything, as one
 //! wave64 instruction does, so a half never sees the other half's results
@@ -70,11 +97,13 @@
 
 pub mod access;
 pub mod compute;
+pub mod double;
 mod error;
 pub mod export;
 pub mod fetch;
 pub mod float;
 pub mod group;
+pub mod half;
 pub mod image;
 pub mod input;
 pub mod jump;
@@ -101,7 +130,7 @@ use std::collections::BTreeMap;
 pub const HALF_LANES: usize = 32;
 /// Wave32 halves in the wave.
 const HALVES: usize = 2;
-/// Lanes in the wave.
+/// Lanes in a wave of 64, the most a wave has.
 pub const LANES: usize = HALVES * HALF_LANES;
 /// SGPRs addressed by number: s0..s105.
 pub const SGPRS: usize = SGPR_LAST as usize + 1;
@@ -120,12 +149,16 @@ pub fn branch_target(at: usize, next: usize, dwords: i16, len: usize) -> Result<
         .ok_or(Error::BranchOutside { offset: at, target })
 }
 
-/// One wave of 64 lanes, as two wave32 halves.
+/// One wave of 64 lanes, as two wave32 halves, or of 32, as the low one.
 ///
 /// A new wave has every register zero and no lane active: set EXEC and the
 /// inputs, then [`run`](Wave64::run) a program.
 #[derive(Clone)]
 pub struct Wave64 {
+    /// The wave size its programs are compiled for, by which they are
+    /// decoded. A wave of 32 lanes holds them in lanes 0 to 31; its lanes
+    /// past them are never active, and `launched` is at most 32.
+    pub wave: Wave,
     /// s0..s105.
     pub sgprs: [u32; SGPRS],
     /// VCC; lane `n` is bit `n`.
@@ -136,6 +169,11 @@ pub struct Wave64 {
     pub m0: u32,
     /// The scalar condition code.
     pub scc: bool,
+    /// Whether the float mode rounds half floats and doubles toward zero
+    /// (MODE bits 3:2 both set) and not to nearest even, which a launch is
+    /// taken to set: the one field of MODE that is kept
+    /// ([`scalar::set_mode`]).
+    pub half_toward_zero: bool,
     /// The primitive mask a pixel shader's wave is launched with (see
     /// [`input`]).
     pub prim_mask: u32,
@@ -148,10 +186,18 @@ pub struct Wave64 {
     pub exports: BTreeMap<u8, export::Exported>,
     /// The memory the wave reads (see [`memory`]).
     pub memory: memory::Memory,
+    /// The dwords after the program's end, once it has read its own address
+    /// ([`jump::data`]).
+    program_data: memory::Memory,
     /// Whether the wave may write its memory: a compute wave's may, and
     /// runs stores and atomics ([`store`]); every other wave's memory is
-    /// read-only.
+    /// read-only, but a pixel's writes its images ([`image`]) and a vertex's
+    /// may store ([`Wave64::stores`]).
     pub writable: bool,
+    /// Whether the wave runs the buffer stores of whole dwords, and no other
+    /// write, of a program whose memory is otherwise read-only ([`store`]): a
+    /// vertex's may.
+    pub stores: bool,
     /// Instructions whose result the lane order decided: two active
     /// lanes wrote one dword ([`store`]) or one texel ([`image`]). An
     /// approximation, counted.
@@ -160,13 +206,21 @@ pub struct Wave64 {
     /// bound and read 0 ([`memory`]): the zero is the RDNA3 and RDNA4
     /// guides' rule, so an approximation, counted.
     pub past_bound_zeroed: u64,
-    /// How many lanes the wave was launched with, from lane 0: all 64, or
-    /// fewer for the wave of a draw's one vertex or pixel, or of a pixel's
-    /// quad (see [`launch`]).
+    /// How many VGPRs the program is given, from v0: an index in M0 may
+    /// reach these ([`vector::PAST_THE_VGPRS`]). All of them unless its
+    /// launch says.
+    pub vgpr_count: usize,
+    /// How many lanes the wave was launched with, from lane 0: all of its
+    /// size's, or fewer for the wave of a draw's one vertex or pixel, or of a
+    /// pixel's quad (see [`launch`]).
     pub launched: usize,
     /// Whether the wave is a pixel's: the lanes of its launched lanes' quads
     /// that are not launched are helper lanes (see [`launch`]).
     pub pixel_quads: bool,
+    /// EXEC as the wave began its run: of a pixel's, the pixels covered. An
+    /// image write runs while no other lane is active
+    /// ([`launch::HELPER_STORE`]).
+    covered: u64,
     /// The image levels the wave's image accesses read and write, each
     /// found by its T# (see [`image`]).
     pub images: Vec<image::Image>,
@@ -256,6 +310,8 @@ enum Flow {
     Branch(i16),
     /// The known code entry at this address (see [`jump`]).
     Jump(u64),
+    /// The next instruction, whose address the program asked for.
+    ReadPlace,
     /// `s_endpgm`.
     End,
     /// `s_barrier` in a wave of a group: the next instruction, once the
@@ -301,27 +357,33 @@ impl Default for Wave64 {
 }
 
 impl Wave64 {
-    /// A wave with every register zero and no lane active.
+    /// A wave of 64 lanes with every register zero and no lane active.
     pub fn new() -> Wave64 {
         let half = HalfLanes {
             vgprs: vec![[0; HALF_LANES]; VGPRS],
         };
         Wave64 {
+            wave: Wave::Wave64,
             sgprs: [0; SGPRS],
             vcc: 0,
             exec: 0,
             m0: 0,
             scc: false,
+            half_toward_zero: false,
             prim_mask: 0,
+            vgpr_count: VGPRS,
             halves: [half.clone(), half],
             attributes: BTreeMap::new(),
             exports: BTreeMap::new(),
             memory: memory::Memory::default(),
+            program_data: memory::Memory::default(),
             writable: false,
+            stores: false,
             lane_order_chosen: 0,
             past_bound_zeroed: 0,
             launched: LANES,
             pixel_quads: false,
+            covered: 0,
             images: Vec::new(),
             gather_assumed: None,
             alloc: None,
@@ -388,6 +450,7 @@ impl Wave64 {
     /// instruction: no other wave of its group is left to wait for.
     pub fn run_code(&mut self, code: &jump::Code, step_limit: u64) -> Result<u64, Error> {
         let mut run = Resume::new(code);
+        self.covered = self.exec;
         loop {
             if let Some(steps) = self.run_to_barrier(code, &mut run, step_limit)? {
                 return Ok(steps);
@@ -444,7 +507,7 @@ impl Wave64 {
         place: jump::Place,
     ) -> Result<Stepped, Error> {
         let (program, at) = (code.run(place.run), place.at);
-        let (inst, len) = decode_wave(program, at, Wave::Wave64).map_err(Error::Decode)?;
+        let (inst, len) = decode_wave(program, at, self.wave).map_err(Error::Decode)?;
         let refused = |refusal| Error::Refused {
             offset: at,
             instruction: inst.to_string(),
@@ -464,6 +527,11 @@ impl Wave64 {
             Flow::End => return Ok(Stepped::End),
             Flow::Barrier => return Ok(Stepped::Barrier(within(next))),
             Flow::Next => within(next),
+            Flow::ReadPlace if place.run != 0 => return Err(refused(jump::PLACE_IN_CALLEE)),
+            Flow::ReadPlace => {
+                self.read_place(&inst, program, next).map_err(refused)?;
+                within(next)
+            }
             Flow::Branch(dwords) => within(branch_target(at, next, dwords, program.len())?),
             Flow::Jump(target) => *known
                 .get(&target)
@@ -484,10 +552,10 @@ impl Wave64 {
     /// The refusal `inst` gets whatever the wave holds: for its opcode, a
     /// modifier, or what an operand names. `None` when the interpreter runs
     /// it, which leaves only the refusals that depend on the wave's values
-    /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::PERMUTE_ACROSS_HALVES`],
-    /// [`vector::MASK_BIT_OF_DISABLED_LANE`],
-    /// those of float arithmetic ([`float::REFUSALS`]),
-    /// [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
+    /// ([`lanes::DPP8_INACTIVE_SOURCE`], [`lanes::permute_refusal`]'s,
+    /// [`vector::MASK_BIT_OF_DISABLED_LANE`], [`vector::PAST_THE_VGPRS`],
+    /// those of float arithmetic ([`float::REFUSALS`]) and of doubles
+    /// ([`double::REFUSALS`]), [`input::NOT_THE_PRIM_MASK`], [`export::REPEATED`],
     /// [`mesh::SECOND_ALLOC`],
     /// [`memory::DESCRIPTOR`], [`memory::LOAD_POINTER`], [`memory::NOT_GIVEN`],
     /// a write's [`store::ATOMIC_RETURN`], [`store::SHARED_BARRIER`],
@@ -495,13 +563,13 @@ impl Wave64 {
     /// access's [`image::SAMPLER_FORM`], [`image::NOT_GIVEN`],
     /// [`image::TEXTURE_FORM`], [`image::LEVELS`],
     /// [`launch::LOD_FROM_QUAD`], [`store::STORE_SELECT`] and
-    /// [`float::NAN`] of a coordinate), an assumed image gather's
-    /// [`image::SAMPLER_FORM`] and [`image::GATHER_NOT_GIVEN`], and those
-    /// of a wave not launched whole ([`launch`]), which come before any
+    /// [`float::NAN`] of a coordinate, a level or a bias), an assumed image
+    /// gather's [`image::SAMPLER_FORM`] and [`image::GATHER_NOT_GIVEN`], and
+    /// those of a wave not launched whole ([`launch`]), which come before any
     /// other. A call's [`jump::LINK_DESTINATION`] and
     /// [`jump::CALL_LITERAL`] are among those it gives.
     ///
-    /// The first four, float arithmetic's and the prim mask's need an
+    /// The first five, float arithmetic's, doubles' and the prim mask's need an
     /// active lane, [`export::REPEATED`] an earlier export,
     /// [`mesh::SECOND_ALLOC`] an earlier request and
     /// [`scalar::FIELD_WIDTH`] a width no register of a new wave holds (a
@@ -523,12 +591,34 @@ impl Wave64 {
     }
 
     /// As [`writable_refusal`](Wave64::writable_refusal), in a wave of a
-    /// compute group ([`group`]), which holds an LDS: the seven LDS
-    /// instructions run ([`lds`]), refused whatever the wave holds only for
+    /// compute group ([`group`]), which holds an LDS: the LDS
+    /// instructions of [`lds`] run, refused whatever the wave holds only for
     /// [`lds::SAME_OFFSETS`] and `gds`, and `s_barrier` waits for the
     /// group.
     pub fn group_refusal(inst: &Instruction) -> Option<Refusal> {
         Wave64::refusal_in(inst, true, true)
+    }
+
+    /// As [`refusal`](Wave64::refusal), in a pixel's wave
+    /// ([`Wave64::pixel_quads`]): an image store or atomic is run, not
+    /// refused [`store::READ_ONLY`], but for an atomic that returns
+    /// ([`store::PIXEL_RETURN`]).
+    pub fn pixel_refusal(inst: &Instruction) -> Option<Refusal> {
+        match image::ImageAccess::of(inst, base_name(inst.info.name)) {
+            Ok(access) if access.op.writes() => access.returns.then_some(store::PIXEL_RETURN),
+            _ => Wave64::refusal(inst),
+        }
+    }
+
+    /// As [`refusal`](Wave64::refusal), in a vertex's wave that stores
+    /// ([`Wave64::stores`]): a store of dwords is run, not refused
+    /// [`store::READ_ONLY`], and a buffer atomic or typed store is refused
+    /// [`store::VERTEX_WRITE`].
+    pub fn vertex_refusal(inst: &Instruction) -> Option<Refusal> {
+        match store::LaneWrite::of(inst, base_name(inst.info.name)) {
+            Ok(write) => write.op.vertex_refusal(),
+            Err(_) => Wave64::refusal(inst),
+        }
     }
 
     /// The refusal `inst` gets in a new wave whose memory is `writable`
@@ -552,10 +642,9 @@ impl Wave64 {
             Encoding::Mimg => {
                 let name = base_name(inst.info.name);
                 match image::ImageAccess::of(inst, name) {
-                    Ok(access) if access.op == image::ImageOp::Store && !writable => {
-                        Some(store::READ_ONLY)
-                    }
+                    Ok(access) if access.op.writes() && !writable => Some(store::READ_ONLY),
                     Ok(_) => None,
+                    Err(_) if image::ImageSize::of(inst, name).is_ok() => None,
                     Err(_) => image::ImageGather::of(inst, name).err(),
                 }
             }
@@ -595,18 +684,23 @@ impl Wave64 {
         match inst.encoding {
             Encoding::Sopp => self.program_control(inst, name),
             Encoding::Sop1 | Encoding::Sopk if jump::is_jump(name) => self.jump(inst, name),
+            Encoding::Sop1 if name == jump::READ_PLACE => {
+                access::Register::written(inst, scalar::destination(inst)?).map(|_| Flow::ReadPlace)
+            }
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => {
                 self.scalar(inst, name).map(|()| Flow::Next)
             }
-            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
+            _ if input::interpolates(inst, name) => {
+                self.interpolate(inst, name).map(|()| Flow::Next)
+            }
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 self.vector(inst, name).map(|()| Flow::Next)
             }
-            Encoding::Vop3p if name == mix::NAME => self.mix(inst).map(|()| Flow::Next),
             Encoding::Ds => self.data_share(inst, name).map(|()| Flow::Next),
-            Encoding::Vintrp => self.interpolate(inst, name).map(|()| Flow::Next),
             Encoding::Exp => self.export(inst).map(|()| Flow::Next),
             Encoding::Smem => self.scalar_memory(inst, name).map(|()| Flow::Next),
             Encoding::Mubuf | Encoding::Mtbuf => self.lane_memory(inst, name).map(|()| Flow::Next),
+            Encoding::Global => self.global_memory(inst, name).map(|()| Flow::Next),
             Encoding::Mimg => self.image_access(inst, name).map(|()| Flow::Next),
             _ => Err(Refusal::Opcode),
         }

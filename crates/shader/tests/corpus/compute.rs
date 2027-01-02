@@ -4,11 +4,12 @@
 //! not depend on the order its groups run in.
 
 use super::{memory, ENDPGM, STEP_LIMIT};
+use anaconda_rdna::Wave;
 use anaconda_shader::{DrawStop, Region, Stop, COMPUTE_REGIONS, LDS_ASSUMED_BYTES};
 use anaconda_wave::compute::{launch, GroupForm, GROUP_THREADS};
 use anaconda_wave::group::Group as GroupWaves;
 use anaconda_wave::memory::{Memory, DWORD_BYTES};
-use anaconda_wave::{Error, Wave64};
+use anaconda_wave::{Error, Wave64, VGPRS};
 use std::collections::BTreeMap;
 
 /// Groups in the pass: each writes its own 256 bytes of the memory's
@@ -134,11 +135,11 @@ pub const GROUP_GATHERS: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
-/// `v_sin_f16 v0, v1`: refused whatever the wave holds.
-pub const REFUSED_SINE: u32 = 0x7e00_c101;
+/// `v_frexp_mant_f16 v0, v1`: refused whatever the wave holds.
+pub const REFUSED_OPCODE: u32 = 0x7e00_b301;
 
-/// `v_sin_f16 v0, v1`, then `s_endpgm`: every group's wave stops.
-pub const GROUP_STOPS: &[u32] = &[REFUSED_SINE, 0xbf81_0000];
+/// `v_frexp_mant_f16 v0, v1`, then `s_endpgm`: every group's wave stops.
+pub const GROUP_STOPS: &[u32] = &[REFUSED_OPCODE, 0xbf81_0000];
 
 /// A group-shared program (docs/shader-draw-form.md §12.4 step 35):
 /// builds [`GROUP_WRITES`]' descriptor in s[0:3] and the group's bytes'
@@ -223,6 +224,114 @@ pub const GROUP_PAIRS: &[u32] = &[
     0xbf81_0000,
 ];
 
+/// A group-shared program of the LDS atomics (§12.4 step 103): each thread
+/// writes a dword of its own, waits, then runs each atomic with a return,
+/// and four without, on one of 16 dwords at four offsets, where lanes of
+/// each wave meet; waits; and reads the dwords back. Its last atomic, at
+/// no multiple of 4, stops every wave (`anaconda_wave::lds::UNALIGNED`).
+pub const GROUP_ATOMICS: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0xd569_0003, // v_mul_lo_u32 v3, v0, 0x9e3779b9
+    0x0001_ff00,
+    0x9e37_79b9,
+    0x3a08_06c1, // v_xor_b32_e32 v4, -1, v3
+    0xd834_0000, // ds_write_b32 v1, v4
+    0x0000_0401,
+    0xbf8a_0000, // s_barrier
+    0x360a_02bc, // v_and_b32_e32 v5, 60, v1
+    0xd880_0000, // ds_add_rtn_u32 v10, v5, v3
+    0x0a00_0305,
+    0xd884_0000, // ds_sub_rtn_u32 v11, v5, v4
+    0x0b00_0405,
+    0xd894_0000, // ds_min_rtn_i32 v12, v5, v3
+    0x0c00_0305,
+    0xd898_0000, // ds_max_rtn_i32 v13, v5, v3
+    0x0d00_0305,
+    0xd89c_0000, // ds_min_rtn_u32 v14, v5, v3
+    0x0e00_0305,
+    0xd8a0_0000, // ds_max_rtn_u32 v15, v5, v3
+    0x0f00_0305,
+    0xd8a4_0000, // ds_and_rtn_b32 v16, v5, v4
+    0x1000_0405,
+    0xd8a8_0000, // ds_or_rtn_b32 v17, v5, v3
+    0x1100_0305,
+    0xd8ac_0000, // ds_xor_rtn_b32 v18, v5, v3
+    0x1200_0305,
+    0xd8b4_0000, // ds_wrxchg_rtn_b32 v19, v5, v3
+    0x1300_0305,
+    0xd8c0_0000, // ds_cmpst_rtn_b32 v20, v5, v3, v4
+    0x1404_0305,
+    0xd840_0040, // ds_cmpst_b32 v5, v4, v3 offset:64
+    0x0003_0405,
+    0xd800_0040, // ds_add_u32 v5, v3 offset:64
+    0x0000_0305,
+    0xd818_0080, // ds_max_i32 v5, v3 offset:128
+    0x0000_0305,
+    0xd81c_00c0, // ds_min_u32 v5, v3 offset:192
+    0x0000_0305,
+    0xd884_0000, // ds_sub_rtn_u32 v25, v5, v3
+    0x1900_0305,
+    0xbf8a_0000, // s_barrier
+    0xd8dc_2010, // ds_read2_b32 v[21:22], v5 offset0:16 offset1:32
+    0x1500_0005,
+    0xd8d8_00c0, // ds_read_b32 v23, v5 offset:192
+    0x1700_0005,
+    0xd880_0041, // ds_add_rtn_u32 v24, v5, v3 offset:65
+    0x1800_0305,
+    0xbf81_0000, // s_endpgm
+];
+
+/// A group-shared program of the 16-bit accesses (§12.4 step 117): each
+/// thread `t` writes the low word of v3 to LDS word `t` and its high word to
+/// word `t + 256`, and lanes of each wave meet at words 512 to 515; waits;
+/// reads thread `t ^ 1`'s words, one of them into the high word of a copy of
+/// v3, then whole dwords; and reads at an odd byte, which stops every wave
+/// that gets there (`anaconda_wave::lds::UNALIGNED_WORD`). The last of 9
+/// lanes alone in their wave has no partner: that wave stops at the first
+/// read (`anaconda_wave::lds::UNWRITTEN`).
+pub const GROUP_WORDS: &[u32] = &[
+    0xd569_0003, // v_mul_lo_u32 v3, v0, 0x9e3779b9
+    0x0001_ff00,
+    0x9e37_79b9,
+    0x3402_0081, // v_lshlrev_b32_e32 v1, 1, v0
+    0xd87c_0000, // ds_write_b16 v1, v3
+    0x0000_0301,
+    0xda84_0200, // ds_write_b16_d16_hi v1, v3 offset:512
+    0x0000_0301,
+    0x3614_0086, // v_and_b32_e32 v10, 6, v0
+    0xd87c_0400, // ds_write_b16 v10, v3 offset:1024
+    0x0000_030a,
+    0xbf8a_0000, // s_barrier
+    0x3a04_0282, // v_xor_b32_e32 v2, 2, v1
+    0xd8f0_0000, // ds_read_u16 v5, v2
+    0x0500_0002,
+    0x7e0c_0303, // v_mov_b32_e32 v6, v3
+    0xda9c_0200, // ds_read_u16_d16_hi v6, v2 offset:512
+    0x0600_0002,
+    0x3608_02ff, // v_and_b32_e32 v4, 0xfc, v1
+    0x0000_00fc,
+    0xd8d8_0200, // ds_read_b32 v7, v4 offset:512
+    0x0700_0004,
+    0x3616_0084, // v_and_b32_e32 v11, 4, v0
+    0xd8d8_0400, // ds_read_b32 v12, v11 offset:1024
+    0x0c00_000b,
+    0xd8f0_0201, // ds_read_u16 v9, v4 offset:513
+    0x0900_0004,
+    0xbf81_0000, // s_endpgm
+];
+
+/// A group-shared program in which each thread writes the low word alone of a
+/// dword of its own, then reads the dword, whose other word no wave wrote
+/// (`anaconda_wave::lds::UNWRITTEN`).
+pub const GROUP_HALF_WRITTEN: &[u32] = &[
+    0x3402_0082, // v_lshlrev_b32_e32 v1, 2, v0
+    0xd87c_0000, // ds_write_b16 v1, v0
+    0x0000_0001,
+    0xd8d8_0000, // ds_read_b32 v2, v1
+    0x0200_0001,
+    0xbf81_0000, // s_endpgm
+];
+
 /// The step limit [`GROUP_WAITS`] is also run with: wave 0 meets it as it
 /// goes on from the barrier, after wave 1 has stopped.
 pub const GROUP_WAITS_STEP_LIMIT: u32 = 5;
@@ -245,27 +354,121 @@ pub const GROUP_WAITS: &[u32] = &[
     0xbf81_0000,
 ];
 
+/// What a program for waves of 32 lanes keeps beside its lane masks
+/// (docs/shader-draw-form.md §12.4 step 88): builds [`GROUP_WRITES`]'
+/// descriptor in s[0:3], puts 0x100 in s9 and 0x200 in vcc_hi, compares
+/// to s8 and to the odd s11, adds under each mask, branches on a VCC whose
+/// own lanes are set, then not, and stores [`narrow_mask_value`] at the
+/// thread's dword of its group's 256 bytes.
+pub const NARROW_MASKS: &[u32] = &[
+    0xbe80_03ff,
+    0xffff_ff00,
+    0xbe81_03ff,
+    0x0001_0001,
+    0xbe82_03c1,
+    0xbe83_03ff,
+    0x1101_4fac,
+    0x8f05_8804, // s_lshl_b32 s5, s4, 8
+    0x3408_0082, // v_lshlrev_b32_e32 v4, 2, v0
+    0x4a08_0805, // v_add_nc_u32_e32 v4, s5, v4
+    0xb009_0100, // s_movk_i32 s9, 0x100
+    0xb06b_0200, // s_movk_i32 vcc_hi, 0x200
+    0xd4c4_0008, // v_cmp_gt_u32_e64 s8, 16, v0
+    0x0002_0090,
+    0xd501_0001, // v_cndmask_b32_e64 v1, 1, 2, s8
+    0x0021_0481,
+    0xd4c1_000b, // v_cmp_lt_u32_e64 s11, 7, v0
+    0x0002_0087,
+    0xbe8a_3c0b, // s_and_saveexec_b32 s10, s11
+    0x4a02_0288, // v_add_nc_u32_e32 v1, 8, v1
+    0xbefe_030a, // s_mov_b32 exec_lo, s10
+    0x7d88_00ff, // v_cmp_gt_u32_e32 vcc_lo, 0x200, v0
+    0x0000_0200,
+    0xbf86_0001, // s_cbranch_vccz 1
+    0x4a02_0290, // v_add_nc_u32_e32 v1, 16, v1
+    0x7d82_00ff, // v_cmp_lt_u32_e32 vcc_lo, 0x200, v0
+    0x0000_0200,
+    0xbf87_0001, // s_cbranch_vccnz 1
+    0x4a02_02a0, // v_add_nc_u32_e32 v1, 32, v1
+    0xbf86_0001, // s_cbranch_vccz 1
+    0x4a02_02c0, // v_add_nc_u32_e32 v1, 64, v1
+    0x4a02_0209, // v_add_nc_u32_e32 v1, s9, v1
+    0x4a02_026b, // v_add_nc_u32_e32 v1, vcc_hi, v1
+    0xe070_1000, // buffer_store_dword v1, v4, s[0:3], 0 offen
+    0x8000_0104,
+    0xbf81_0000, // s_endpgm
+];
+/// The dwords of [`NARROW_MASKS`] that add under the mask in s11. Without
+/// them a wave of 64 lanes runs the program to its end, and stores what
+/// its two pairs wrote over.
+pub const NARROW_MASKS_ODD: std::ops::Range<usize> = 16..21;
+
+/// What thread `thread` of a group of [`NARROW_MASKS`] stores.
+pub fn narrow_mask_value(thread: u32) -> u32 {
+    let (below_16, above_7) = (thread < 16, thread > 7);
+    1 + u32::from(below_16) + 8 * u32::from(above_7) + 16 + 32 + 0x300
+}
+
+/// A group of `threads` threads in x run as waves of 32 lanes.
+pub fn narrow(threads: usize) -> GroupForm {
+    GroupForm {
+        wave: Wave::Wave32,
+        ..threads.into()
+    }
+}
+
+/// Passes of groups in waves of 32 lanes: a partial wave, one and two, a
+/// partial third and eight, and two pairs of waves that exchange through
+/// their group's LDS; and groups of the most threads, 1,024, that exchange so
+/// in waves of each size (step 133).
+pub fn narrow_passes() -> [(&'static [u32], GroupForm, [u32; 3]); 8] {
+    [
+        (NARROW_MASKS, narrow(17), [GROUPS, 1, 1]),
+        (NARROW_MASKS, narrow(32), [GROUPS, 1, 1]),
+        (NARROW_MASKS, narrow(64), [GROUPS, 1, 1]),
+        (NARROW_MASKS, narrow(72), [1; 3]),
+        (NARROW_MASKS, narrow(256), [1; 3]),
+        (GROUP_EXCHANGE, narrow(128), [GROUPS, 1, 1]),
+        (GROUP_EXCHANGE, narrow(1024), [1; 3]),
+        (GROUP_EXCHANGE, 1024.into(), [1; 3]),
+    ]
+}
+
 /// Dispatches whose threads each store at a dword of their own in the
 /// worlds' memory (docs/shader-draw-form.md §12.4 step 82): the form of a
 /// group, then the groups in x, y and z. Threads of a partial wave, of one
 /// wave and of two over every dimension; threads in x alone in groups of
-/// y; and groups in z of a program not given their number in z, each of
-/// which stores what the others do.
-pub const GRIDS: [(GroupForm, [u32; 3]); 5] = [
-    (grid([4, 2, 2], [true; 3]), [2, 4, 2]),
-    (grid([8, 8, 1], [true, true, false]), [2, 2, 1]),
-    (grid([8, 4, 4], [true; 3]), [1, 2, 1]),
-    (grid([64, 1, 1], [true, true, false]), [1, 4, 1]),
-    (grid([4, 8, 1], [true, true, false]), [2, 2, 3]),
+/// y; groups in z of a program not given their number in z, each of
+/// which stores what the others do; and, in waves of 32 lanes (step 88),
+/// threads of a partial wave and of eight.
+pub const GRIDS: [(GroupForm, [u32; 3]); 7] = [
+    (grid(Wave::Wave64, [4, 2, 2], [true; 3]), [2, 4, 2]),
+    (
+        grid(Wave::Wave64, [8, 8, 1], [true, true, false]),
+        [2, 2, 1],
+    ),
+    (grid(Wave::Wave64, [8, 4, 4], [true; 3]), [1, 2, 1]),
+    (
+        grid(Wave::Wave64, [64, 1, 1], [true, true, false]),
+        [1, 4, 1],
+    ),
+    (
+        grid(Wave::Wave64, [4, 8, 1], [true, true, false]),
+        [2, 2, 3],
+    ),
+    (grid(Wave::Wave32, [4, 2, 2], [true; 3]), [2, 4, 2]),
+    (grid(Wave::Wave32, [8, 8, 4], [true; 3]), [1, 1, 1]),
 ];
 
-/// Groups of `threads` threads given all of a thread's numbers and the
-/// `group_numbers`.
-const fn grid(threads: [usize; 3], group_numbers: [bool; 3]) -> GroupForm {
+/// Groups of `threads` threads run as waves of size `wave`, given all of a
+/// thread's numbers and the `group_numbers`.
+const fn grid(wave: Wave, threads: [usize; 3], group_numbers: [bool; 3]) -> GroupForm {
     GroupForm {
+        wave,
         threads,
         thread_numbers: 3,
         group_numbers,
+        vgprs: VGPRS,
     }
 }
 

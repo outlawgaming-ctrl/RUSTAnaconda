@@ -108,7 +108,7 @@ unsafe fn copy_rows(
 ///
 /// # Safety
 /// The list is open, and both resources live until the GPU has run it.
-pub(crate) unsafe fn copy_level(
+pub unsafe fn copy_level(
     list: &ID3D12GraphicsCommandList,
     (buffer, placed): (&ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
     (texture, level): (&ID3D12Resource, u32),
@@ -132,22 +132,27 @@ pub(crate) unsafe fn copy_level(
 }
 
 /// An aliasing barrier: `after` is used next over memory that `before`
-/// used, or that any placed or reserved resource may have used when
-/// `None`. D3D12 asks for one between uses of two resources that share
-/// memory, such as a placed buffer and a reserved buffer's tiles over one
-/// heap (stage 67.3).
-pub fn aliasing(before: Option<&ID3D12Resource>, after: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+/// used, either of them any placed or reserved resource when `None`. D3D12
+/// asks for one between uses of two resources that share memory, such as a
+/// placed buffer and a reserved buffer's tiles over one heap (stage 67.3).
+pub fn aliasing(
+    before: Option<&ID3D12Resource>,
+    after: Option<&ID3D12Resource>,
+) -> D3D12_RESOURCE_BARRIER {
+    // Borrowed pointers, as `transition` takes them: not released when the
+    // barrier drops.
+    let borrowed = |resource: Option<&ID3D12Resource>| {
+        resource.map_or(ManuallyDrop::new(None), |resource| unsafe {
+            std::mem::transmute_copy(resource)
+        })
+    };
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
         Anonymous: D3D12_RESOURCE_BARRIER_0 {
             Aliasing: ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
-                // Borrowed pointers, as `transition` takes them: not
-                // released when the barrier drops.
-                pResourceBefore: before.map_or(ManuallyDrop::new(None), |before| unsafe {
-                    std::mem::transmute_copy(before)
-                }),
-                pResourceAfter: unsafe { std::mem::transmute_copy(after) },
+                pResourceBefore: borrowed(before),
+                pResourceAfter: borrowed(after),
             }),
         },
     }

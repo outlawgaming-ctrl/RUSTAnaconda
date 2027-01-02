@@ -9,18 +9,23 @@
 //! drawn through the geometry entry too (design/rect-list.md §7), counting
 //! how often each pixel is covered by blending.
 
+mod store;
+mod vertex_store;
+
 use super::image::table;
 use super::{colour_targets, compile, turn, uploaded};
 use crate::corpus::image::{
     sampled_image, sampled_t, sampled_texels, IMAGE_SIZE, LAST_LEVEL, TITLE_SAMPLER, T_OFFSET,
 };
-use crate::corpus::{quad, PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
+use crate::corpus::mesh::pieces;
+use crate::corpus::{program_of, quad, PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
 use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, texture_desc, transition};
 use anaconda_d3d12::gpu::draw::{
-    pipeline, root_signature, DrawPipelines, Targets, GEOMETRY_STOPS_ROOT, IMAGE_ROOT, LAUNCH_ROOT,
-    MEMORY1_ROOT, MEMORY_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
+    pipeline, root_signature, DrawPipelines, Targets, DRAW_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT,
+    IMAGE_ROOT, LAUNCH_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WRITTEN_ROOT,
 };
 use anaconda_d3d12::gpu::event::Event;
+use anaconda_d3d12::gpu::replay::Pipeline;
 use anaconda_d3d12::gpu::title_memory::TitleMemory;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -29,23 +34,24 @@ use anaconda_memory::list::replay::Unresolved;
 use anaconda_memory::{Descriptions, DrawPipeline};
 use anaconda_pipeline::launch::LaunchRefusal;
 use anaconda_pipeline::{Carried, OPAQUE};
-use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST};
+use anaconda_rdna::{Wave, EXP_PARAM_FIRST, EXP_POS_FIRST};
 use anaconda_shader::container::PIXEL_LAUNCH;
 use anaconda_shader::{
     give_images, lower_lane, lower_lane_with, lower_quad, memory_image, rectangle, triangle,
     ColourTarget, DrawStop, GeometryStop, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch,
-    Region, Stop, GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
+    Region, Stop, COMPUTE_REGIONS, GEOMETRY_PROFILE, PIXEL_PROFILE, VERTEX_PROFILE,
 };
-use anaconda_wave::export::{meaning, ColourFormat, Output};
+use anaconda_wave::export::{meaning, valid, ColourFormat, Output};
 use anaconda_wave::float;
 use anaconda_wave::image::{
     Image, MIP_FILTER_LINEAR, MIP_FILTER_POINT, SAMPLER_FORM, SNAP_LIMIT, SUBTEXEL_BITS,
     TEX_CLAMP_LAST_TEXEL, TEX_WRAP, XY_FILTER_ANISO_BILINEAR, XY_FILTER_BILINEAR, XY_FILTER_POINT,
 };
-use anaconda_wave::input::setup;
+use anaconda_wave::input::{setup, setup_halves, Param};
 use anaconda_wave::launch::{LOD_FROM_QUAD, QUAD_NOT_READ};
 use anaconda_wave::memory::Memory;
-use anaconda_wave::{Error, Wave64, LANES, QUAD_LANES};
+use anaconda_wave::{Error, Refusal, Wave64, LANES, QUAD_LANES};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::core::Interface;
 use windows::Win32::Foundation::RECT;
@@ -55,8 +61,8 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT,
-    DXGI_FORMAT_R32_UINT, DXGI_FORMAT_UNKNOWN,
+    DXGI_FORMAT, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT,
 };
 use windows::Win32::System::Memory::{
     VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
@@ -129,20 +135,27 @@ fn launched(memory: &Memory) -> Wave64 {
 /// The interpreter's vertex `index`: its position and its parameter's
 /// dwords, by `export::meaning`.
 pub(super) fn vertex(memory: &Memory, index: u32) -> ([f32; 4], [u32; 4]) {
+    let (position, parameters) = vertex_of(VERTEX_SHAPE, memory, index);
+    (position, parameters[0])
+}
+
+/// [`vertex`] of `program`, which hands on parameters from 0 on: each one's
+/// dwords.
+fn vertex_of(program: &[u32], memory: &Memory, index: u32) -> ([f32; 4], Vec<[u32; 4]>) {
     let mut wave = launched(memory);
     wave.set_vgpr(0, 0, index);
-    wave.run(VERTEX_SHAPE, u64::from(STEP_LIMIT)).unwrap();
+    wave.run(program, u64::from(STEP_LIMIT)).unwrap();
     let any = ColourFormat::Abgr32;
-    let position = meaning(&wave.exports[&EXP_POS_FIRST], 0, any);
-    let parameter = meaning(&wave.exports[&EXP_PARAM_FIRST], 0, any);
-    let (Ok(Output::Position(position)), Ok(Output::Parameter(parameter))) = (position, parameter)
-    else {
-        panic!("vertex {index}: {position:?}, {parameter:?}");
+    let position = match meaning(&wave.exports[&EXP_POS_FIRST], 0, any) {
+        Ok(Output::Position(position)) => position.map(f32::from_bits),
+        other => panic!("vertex {index}: {other:?}"),
     };
-    (
-        position.map(f32::from_bits),
-        parameter.map(|c| c.unwrap_or(0)),
-    )
+    let parameters = (EXP_PARAM_FIRST..).map_while(|target| wave.exports.get(&target));
+    let parameters = parameters.map(|export| match meaning(export, 0, any) {
+        Ok(Output::Parameter(parameter)) => parameter.map(|c| c.unwrap_or(0)),
+        other => panic!("vertex {index}: {other:?}"),
+    });
+    (position, parameters.collect())
 }
 
 /// The interpreter's pixel given the parameter `parameter` as attribute 0:
@@ -302,7 +315,9 @@ fn draw_pipelines_are_made_once_for_each_description() {
 /// What this proves: compiled aside, a description's draws are refused as
 /// compiling, without asking for the description again, until its entries
 /// are done; then its pipeline is made, and an entry FXC refuses is
-/// refused as not made. On WARP.
+/// refused as not made. The state of a small plain pipeline is made by the
+/// draw that finds the entries done, so another pipeline of the same entries
+/// is made by its first draw and never refused (§12.4 step 105). On WARP.
 #[test]
 fn draw_pipelines_compiled_aside_refuse_draws_until_done() {
     let _turn = turn();
@@ -317,37 +332,47 @@ fn draw_pipelines_compiled_aside_refuse_draws_until_done() {
         pixel: Some(super::shared("not hlsl")),
         ..triangles
     };
+    let lines = shape_pipeline(&vertex, &pixel, D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE);
     let listed = Listed {
-        pipelines: vec![triangles, broken],
+        pipelines: vec![triangles, broken, lines],
         asked: AtomicUsize::new(0),
     };
+    let none = HashSet::new();
+    let calling = |draws: &DrawPipelines| draws.counts(&none, &none).calling_creates.count;
     let compiling = Err(Unresolved::PipelineCompiling);
     assert_eq!(draws.described(0, &listed).map(|_| ()), compiling);
-    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
-    let made = loop {
-        match draws.described(0, &listed) {
-            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            made => break made,
-        }
-    };
+    let made = described_when_done(&mut draws, 0, &listed);
     assert!(made.is_ok(), "{:?}", made.err());
     assert!(draws.described(0, &listed).is_ok(), "found once made");
-    let refused = loop {
-        match draws.described(1, &listed) {
-            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
-                std::thread::sleep(std::time::Duration::from_millis(5))
-            }
-            refused => break refused,
-        }
-    };
+    assert_eq!(calling(&draws), 1, "made by the draw that found it ready");
+    let made = draws.described(2, &listed);
+    assert!(made.is_ok(), "refused at its first draw: {:?}", made.err());
+    assert_eq!(calling(&draws), 2);
+    let refused = described_when_done(&mut draws, 1, &listed);
     assert_eq!(refused.err(), Some(Unresolved::PipelineNotMade));
     assert_eq!(
         listed.asked.load(Ordering::Relaxed),
-        2,
+        3,
         "each asked for once"
     );
+}
+
+/// What draws of `description` come to once they are not refused as
+/// compiling, asked for again and again as a run's frames do.
+pub(super) fn described_when_done(
+    draws: &mut DrawPipelines,
+    description: usize,
+    listed: &dyn Descriptions,
+) -> Result<Pipeline, Unresolved> {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    loop {
+        match draws.described(description, listed) {
+            Err(Unresolved::PipelineCompiling) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(5))
+            }
+            made => return made,
+        }
+    }
 }
 
 /// The vertex and pixel entries of the shapes these tests draw.
@@ -393,9 +418,12 @@ fn shape_pipeline<'a>(
         launch: Err(LaunchRefusal::NotRead),
         stop_slots: [0; 3],
         stop_names: [&[], &[]],
+        learns: [None; 2],
         fetch: None,
         interpolates: false,
         images: [&[], &[]],
+        table_slots: [&[], &[]],
+        written: None,
         mesh: None,
     }
 }
@@ -453,16 +481,44 @@ fn points_drawn(memory: &Memory, points: &[u32]) -> Vec<[u32; CHANNELS]> {
 
 #[test]
 fn points_and_a_triangle_draw_what_the_interpreter_exports() {
+    points_and_a_triangle_draw_as_interpreted(false);
+}
+
+/// What this proves (§12.4 step 93): the vertices of a wide entry read
+/// their memory in whichever of its eight regions holds it, the last ones
+/// too.
+#[test]
+fn points_and_a_triangle_of_wide_entries_draw_what_the_interpreter_exports() {
+    points_and_a_triangle_draw_as_interpreted(true);
+}
+
+/// `memory` as the regions a pair of entries is given: whole, or, for `wide`
+/// ones, cut into as many as they read, its first dwords in the last.
+fn given(memory: &Memory, wide: bool) -> Vec<Memory> {
+    let mut regions = pieces(memory, if wide { COMPUTE_REGIONS } else { 1 });
+    regions.reverse();
+    regions
+}
+
+fn points_and_a_triangle_draw_as_interpreted(wide: bool) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let (memory, points, corners) = scene();
 
-    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
-    let ps = lower_lane(PIXEL_SHAPE, STEP_LIMIT);
+    let lane = LaneLaunch {
+        wide,
+        ..LaneLaunch::default()
+    };
+    let vs = lower_lane_with(VERTEX_SHAPE, STEP_LIMIT, lane);
+    let ps = lower_lane_with(PIXEL_SHAPE, STEP_LIMIT, lane);
     let bound = uploaded(gpu.device(), &memory_image(&memory));
-    let draw = Draw::new(&gpu, &vs, &ps, &memory, bound);
+    let mut draw = Draw::new(&gpu, &vs, &ps, &memory, bound);
+    if wide {
+        let launched = launched(&memory);
+        draw = draw.over(&gpu, &vs, (&launched, &given(&memory, wide)), 0);
+    }
     let clear = [CLEAR.to_bits(); CHANNELS];
 
     let expected = points_drawn(&memory, &points);
@@ -523,6 +579,182 @@ fn points_and_a_triangle_draw_what_the_interpreter_exports() {
     );
 }
 
+/// `v_interp_mov_f32_e32 v0, p0, attr0.x`, then `v_cmp_lt_f32_e32 vcc, 0,
+/// v0`: VCC is the lane to the right of the target's middle.
+const RIGHT_OF_MIDDLE: [u32; 2] = [0xc802_0002, 0x7c02_0080];
+/// `exp mrt0 v0, v0, v0, v0 done vm`.
+const ITS_COLOUR: [u32; 2] = [0xf800_180f, 0];
+/// The same not `done`, and to `mrt1`.
+const ITS_COLOUR_FIRST: [u32; 2] = [0xf800_100f, 0];
+const ITS_SECOND_COLOUR: [u32; 2] = [0xf800_181f, 0];
+/// The first with `compr`, which its target's format does not take.
+const ITS_COLOUR_PACKED: [u32; 2] = [0xf800_140f, 0];
+/// `exp null off, off, off, off done vm`, with no `vm`, and with no `done`.
+const TO_NULL: [u32; 2] = [0xf800_1890, 0];
+const TO_NULL_NOT_VALID: [u32; 2] = [0xf800_0890, 0];
+const TO_NULL_FIRST: [u32; 2] = [0xf800_1090, 0];
+/// `s_endpgm`.
+const ENDPGM: u32 = 0xbf81_0000;
+
+/// What a pixel leaves.
+#[derive(Clone, Debug)]
+enum Left {
+    /// Its depth and a colour for each target.
+    Drawn(Vec<[u32; CHANNELS]>),
+    Discarded,
+    /// Nothing, and a stop counted.
+    Stopped,
+}
+
+/// What the interpreter's pixel of `program` leaves, given `parameter` as
+/// attribute 0 and a target for each of the first `targets` colours.
+fn left(program: &[u32], memory: &Memory, parameter: [u32; 4], targets: usize) -> Left {
+    let mut wave = launched(memory);
+    wave.set_attribute(0, 0, 0, parameter[0]);
+    wave.run(program, u64::from(STEP_LIMIT)).unwrap();
+    match valid(&wave.exports, 0) {
+        Ok(Some(false)) => return Left::Discarded,
+        // With no target, its depth is all there is to say of it.
+        Ok(None) if targets == 0 => return Left::Stopped,
+        Err(_) => return Left::Stopped,
+        Ok(_) => {}
+    }
+    let colour = |slot: usize| {
+        let export = wave.exports.get(&(slot as u8))?;
+        match meaning(export, 0, ColourFormat::Abgr32) {
+            Ok(Output::Colour(colour)) => Some(colour.map(|channel| channel.unwrap_or(0))),
+            _ => None,
+        }
+    };
+    let colours: Option<Vec<_>> = (0..targets).map(colour).collect();
+    colours.map_or(Left::Stopped, Left::Drawn)
+}
+
+/// What this proves (§12.4 step 106): a pixel that exports to `null` gives
+/// its depth, or is discarded where the lane is not active, with no colour
+/// target and with one; the last export with `vm` says which, whatever one
+/// before it said; and one whose target it leaves without a colour, or that
+/// no export says is valid, draws nothing and is counted.
+#[test]
+fn a_pixel_that_exports_to_null_draws_its_depth_or_is_discarded() {
+    const FAR: f32 = 1.0;
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, points, _) = scene();
+    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let bound = uploaded(gpu.device(), &memory_image(&memory));
+    let mut state = OPAQUE;
+    state.depth_stencil.depth = true;
+    state.depth_stencil.depth_write_mask = D3D12_DEPTH_WRITE_MASK_ALL.0 as u32;
+    // `s_and_b64 exec, exec, vcc`; `s_mov_b64 exec, 0` and `, 1`;
+    // `s_cbranch_vccz`.
+    let to_the_right = &[0x87fe_6a7e][..];
+    let (no_lane, the_lane) = (&[0xbefe_0480][..], &[0xbefe_0481][..]);
+    let unless_right = |skipped: u32| vec![0xbf86_0000 | skipped];
+    let colour = [&ITS_COLOUR[..], &[ENDPGM]].concat();
+    let colours = [&ITS_COLOUR_FIRST[..], &ITS_SECOND_COLOUR, &[ENDPGM]].concat();
+    let drawn = || Left::Drawn(Vec::new());
+    // What is left to the left of the target's middle, and to the right.
+    let cases: [(&str, Vec<u32>, [Left; 2]); 11] = [
+        (
+            "the depth of the lanes still active",
+            [to_the_right, &TO_NULL].concat(),
+            [Left::Discarded, drawn()],
+        ),
+        (
+            "a depth no export says is valid",
+            [to_the_right, &TO_NULL_NOT_VALID].concat(),
+            [Left::Stopped, Left::Stopped],
+        ),
+        (
+            "no export on one path",
+            [&unless_right(2)[..], &TO_NULL].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "a colour, or the pixel discarded",
+            [&unless_right(3)[..], &colour, no_lane, &TO_NULL].concat(),
+            [Left::Discarded, drawn()],
+        ),
+        (
+            "a colour, or none for its target",
+            [&unless_right(3)[..], &colour, &TO_NULL].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "valid by the last export, not by the first",
+            [to_the_right, &TO_NULL_FIRST, the_lane, &ITS_COLOUR].concat(),
+            [drawn(), drawn()],
+        ),
+        (
+            "valid by the last export, with no colour from the first",
+            [to_the_right, &ITS_COLOUR_FIRST, the_lane, &TO_NULL].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "a colour its target does not take, looked at where valid",
+            [&ITS_COLOUR_PACKED, to_the_right, &TO_NULL].concat(),
+            [Left::Discarded, Left::Stopped],
+        ),
+        (
+            "two exports that differ, and none the last",
+            [to_the_right, &TO_NULL_FIRST, the_lane, &ITS_COLOUR_FIRST].concat(),
+            [Left::Stopped, drawn()],
+        ),
+        (
+            "not valid, by the first of two colours alone",
+            [&unless_right(5)[..], &colours, no_lane, &ITS_COLOUR].concat(),
+            [Left::Discarded, drawn()],
+        ),
+        (
+            "not valid, by the second alone",
+            [&unless_right(5)[..], &colours, no_lane, &ITS_SECOND_COLOUR].concat(),
+            [Left::Discarded, drawn()],
+        ),
+    ];
+    for (name, body, sides) in cases {
+        let program = [&RIGHT_OF_MIDDLE[..], &body, &[ENDPGM]].concat();
+        let ps = lower_lane(&program, STEP_LIMIT);
+        let how = (PixelLaunch::default(), ColourFormat::Abgr32);
+        let draw = Draw::with(&gpu, &vs, &ps, &memory, bound.clone(), how);
+        let targets = draw.targets.len();
+        let result = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points, &state);
+
+        let clear = vec![[CLEAR.to_bits(); CHANNELS]; (SIZE * SIZE) as usize];
+        let mut pixels = vec![clear; targets];
+        let mut depths = vec![[FAR.to_bits()]; (SIZE * SIZE) as usize];
+        let mut stopped = 0;
+        for (index, at) in points.iter().zip(POINTS) {
+            let (_, parameter) = vertex(&memory, *index);
+            let left = left(&program, &memory, parameter, targets);
+            let want = &sides[usize::from(at.0 >= SIZE / 2)];
+            let same = std::mem::discriminant(&left) == std::mem::discriminant(want);
+            assert!(same, "{name}, at {at:?}: {left:?}");
+            let place = (at.1 * SIZE + at.0) as usize;
+            match left {
+                Left::Drawn(colours) => {
+                    for (pixels, colour) in pixels.iter_mut().zip(colours) {
+                        pixels[place] = colour;
+                    }
+                    depths[place] = [DEPTH.to_bits()];
+                }
+                Left::Discarded => {}
+                Left::Stopped => stopped += 1,
+            }
+        }
+        assert_eq!(result.depths, depths, "{name}");
+        let drawn = std::iter::once(result.pixels).chain(result.more);
+        for (target, (drawn, pixels)) in drawn.zip(pixels).enumerate() {
+            assert_eq!(drawn, pixels, "{name}, target {target}");
+        }
+        let reached = ps.draw_outcome(&result.pixel_stops, &HatchTally::new());
+        let counted = [(DrawStop::NoMeaning, stopped)];
+        assert_eq!(reached, counted[usize::from(stopped == 0)..], "{name}");
+    }
+}
+
 /// How many pixels of the square target `pixels`, `size` across, a
 /// triangle with clip space corners `corner` covers in `colour` over
 /// `clear`: those whose centre is inside are drawn, those outside are not,
@@ -580,6 +812,59 @@ pub(super) fn triangles_drawn(
         }
     }
     inside
+}
+
+/// What this proves (§12.4 steps 86 and 93): a wide pixel entry reads an
+/// address whose high half is 0 in the regions the launch block says answer
+/// one, and draws nothing, counted, when only a later region would; beside
+/// a vertex entry given the first two regions alone, which reads the same
+/// block and the same root signature.
+#[test]
+fn a_32_bit_address_is_read_in_a_wide_draws_low_regions_alone() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    #[rustfmt::skip]
+    let loading = [
+        0xf400_0100, 0xfa00_0000, // s_load_dword s4, s[0:1], 0x0
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0x7e00_0204, // v_mov_b32_e32 v0, s4
+        0xf800_180f, 0x0000_0000, // exp mrt0 v0, v0, v0, v0 done vm
+        0xbf81_0000, // s_endpgm
+    ];
+    let (memory, points, _) = scene();
+    // The scene, then one dword each, no two alike in their low halves.
+    let apart = (1..COMPUTE_REGIONS as u32).map(|n| Memory {
+        base: u64::from(n) << 32 | u64::from(n) << 12,
+        dwords: vec![(n as f32).to_bits()],
+    });
+    let regions: Vec<_> = [memory.clone()].into_iter().chain(apart).collect();
+    let mut head = launched(&memory);
+    head.sgprs[0] = regions[5].base as u32;
+    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
+    let wide = LaneLaunch {
+        wide: true,
+        ..LaneLaunch::default()
+    };
+    let ps = lower_lane_with(&loading, STEP_LIMIT, wide);
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    for (low, colour) in [(6, [regions[5].dwords[0]; CHANNELS]), (5, clear)] {
+        let bound = uploaded(gpu.device(), &memory_image(&memory));
+        let format = (PixelLaunch::default(), ColourFormat::Abgr32);
+        let draw = Draw::with(&gpu, &vs, &ps, &memory, bound, format);
+        let draw = draw.over(&gpu, &vs, (&head, &regions), low);
+        let drawn = draw.run(&gpu, D3D_PRIMITIVE_TOPOLOGY_POINTLIST, &points, &OPAQUE);
+        let mut expected = vec![clear; (SIZE * SIZE) as usize];
+        for (x, y) in POINTS {
+            expected[(y * SIZE + x) as usize] = colour;
+        }
+        assert_eq!(drawn.pixels, expected, "{low} low regions");
+        let tally = HatchTally::new();
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        let stopped = ps.draw_outcome(&drawn.pixel_stops, &tally);
+        assert_eq!(stopped.is_empty(), colour != clear, "{stopped:?}");
+    }
 }
 
 /// The question the shader resources plan's Q15 asks first: the draw root
@@ -782,19 +1067,146 @@ const INTERPOLATING: &[u32] = &[
 const TINY: u32 = 0x0100_0000;
 const TINY_NEXT: u32 = TINY + 1;
 
-/// The interpreter's pixel of [`INTERPOLATING`] given barycentrics `i` and
-/// `j` and attribute 0 set up from the vertices' `parameters`: its
-/// colour's dwords.
-fn interpolated(memory: &Memory, [i, j]: [u32; 2], parameters: [[u32; 4]; 3]) -> [u32; CHANNELS] {
+/// The size of a pixel's waves, its program ([`program_of`] that size) and
+/// how its attribute is set up from three vertices' dwords of a channel.
+type Interpolating<'a> = (Wave, &'a [u32], fn([u32; 3]) -> Result<[u32; 3], Refusal>);
+
+/// The interpreter's pixel of `program` given barycentrics `i` and `j` and
+/// each attribute set up by `set_up` from the vertices' `parameters` of its
+/// number: its colour's dwords.
+fn interpolated(
+    memory: &Memory,
+    (size, program, set_up): Interpolating,
+    [i, j]: [u32; 2],
+    parameters: &[Vec<[u32; 4]>; 3],
+) -> [u32; CHANNELS] {
     let mut wave = launched(memory);
+    wave.wave = size;
     wave.pixel_quads = true;
     wave.set_vgpr(0, 0, i);
     wave.set_vgpr(1, 0, j);
-    quad::set_up(&mut wave, 0, parameters);
-    wave.run(INTERPOLATING, u64::from(STEP_LIMIT)).unwrap();
+    for attr in 0..parameters[0].len() {
+        let corners = parameters.each_ref().map(|corner| corner[attr]);
+        quad::set_up(&mut wave, (attr as u8, 0), corners, set_up);
+    }
+    let program = program_of(program, size);
+    wave.run(&program, u64::from(STEP_LIMIT)).unwrap();
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
         Ok(Output::Colour(colour)) => colour.map(|c| c.unwrap_or(0)),
         other => panic!("pixel at {i:#x}, {j:#x}: {other:?}"),
+    }
+}
+
+/// [`INTERPOLATING`] of an attribute of half floats: it exports I, J and
+/// the values of the high halves of attr0.x and attr0.y, the first rounded
+/// toward zero into v4's low word, the second to nearest into its high one.
+const INTERPOLATING_HALVES: &[u32] = &[
+    0xbe84_047e, // s_mov_b64 s[4:5], exec
+    0xbefe_0a7e, // s_wqm_b64 exec, exec
+    0xba80_0881, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 3
+    0x0000_0003,
+    0xd742_0002, // v_interp_p1ll_f16 v2, v0, attr0.x high
+    0x0002_0100,
+    0xd75a_0004, // v_interp_p2_f16 v4, v1, attr0.x, v2 high
+    0x040a_0300,
+    0xba80_0881, // s_setreg_imm32_b32 hwreg(HW_REG_MODE, 2, 2), 0
+    0x0000_0000,
+    0xd742_0003, // v_interp_p1ll_f16 v3, v0, attr0.y high
+    0x0002_0140,
+    0xd75a_4004, // v_interp_p2_f16 v4, v1, attr0.y, v3 high, op_sel's bit 3
+    0x040e_0340,
+    0x87fe_047e, // s_and_b64 exec, exec, s[4:5]
+    0x7e0a_1704, // v_cvt_f32_f16_e32 v5, v4
+    0x7e0c_16f9, // v_cvt_f32_f16_sdwa v6, v4 dst_sel:DWORD
+    0x0005_0604, // dst_unused:UNUSED_PAD src0_sel:WORD_1
+    0xf800_180f, // exp mrt0 v0, v1, v5, v6 done vm
+    0x0605_0100,
+    0xbf81_0000, // s_endpgm
+];
+
+/// Draws a triangle and a rectangle of the vertices `corners` with the vertex
+/// program `vertices` and the pixel `interpolating`, lowered by `lower`, and
+/// checks each pixel drawn against the interpreter's for the barycentrics it
+/// exports; gives the pixel's lowering and the draw.
+fn draws_its_barycentrics(
+    gpu: &GpuContext,
+    memory: &Memory,
+    (vertices, interpolating): (&[u32], Interpolating),
+    lower: fn(&[u32], u32, LaneLaunch) -> Lowered,
+    corners: ([u32; 3], [u32; 3]),
+) -> (Lowered, Draw) {
+    let vs = lower_lane(vertices, STEP_LIMIT);
+    let (wave, program, _) = interpolating;
+    let quads = LaneLaunch {
+        wave,
+        pixel_quads: true,
+        ..LaneLaunch::default()
+    };
+    let ps = lower(&program_of(program, wave), STEP_LIMIT, quads);
+    let bound = uploaded(gpu.device(), &memory_image(memory));
+    let launch = PixelLaunch {
+        barycentrics: Some(0),
+    };
+    let draw = Draw::with(gpu, &vs, &ps, memory, bound, (launch, ColourFormat::Abgr32));
+    let clear = [CLEAR.to_bits(); CHANNELS];
+    for (corners, rectangle) in [(corners.0, false), (corners.1, true)] {
+        let parameters = corners.map(|i| vertex_of(vertices, memory, i).1);
+        let drawn = if rectangle {
+            draw.rectangles(gpu, &corners, &OPAQUE)
+        } else {
+            draw.triangles(gpu, &corners, &OPAQUE)
+        };
+        let tally = HatchTally::new();
+        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
+        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
+        assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
+        assert_eq!(tally.get(Hatch::ShaderApproximate), 1, "p1 and p2");
+        let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
+        assert!(covered.len() > 4, "{corners:?}: {} pixels", covered.len());
+        for colour in covered {
+            let barycentrics = [colour[0], colour[1]];
+            assert_eq!(
+                *colour,
+                interpolated(memory, interpolating, barycentrics, &parameters),
+                "{corners:?}"
+            );
+        }
+    }
+    (ps, draw)
+}
+
+/// The vertices of [`TRIANGLE`] and of one of [`RECTANGLES`]: the memory that
+/// holds them and their indices.
+fn triangle_and_rectangle() -> (Memory, ([u32; 3], [u32; 3])) {
+    let mut memory = Memory {
+        base: MEMORY_BASE,
+        dwords: vec![0; 128],
+    };
+    let mut slot = 0;
+    let mut place = |corners: [(f32, f32); 3]| {
+        corners.map(|at| {
+            slot += 1;
+            placed(&mut memory, slot * INDEX_STEP, at);
+            slot * INDEX_STEP
+        })
+    };
+    let corners = (place(TRIANGLE), place(RECTANGLES[2]));
+    (memory, corners)
+}
+
+#[test]
+fn a_half_float_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, corners) = triangle_and_rectangle();
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        let interpolating: Interpolating = (wave, INTERPOLATING_HALVES, setup_halves);
+        let interpolating = (VERTEX_SHAPE, interpolating);
+        draws_its_barycentrics(&gpu, &memory, interpolating, lower_lane_with, corners);
+        // As its quad, where each pixel is the lane of its own place.
+        draws_its_barycentrics(&gpu, &memory, interpolating, lower_quad, corners);
     }
 }
 
@@ -827,48 +1239,15 @@ fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
         &mut memory,
         [(f32::INFINITY, -1.0), (f32::INFINITY, 1.0), (0.0, 0.0)],
     );
-    let vs = lower_lane(VERTEX_SHAPE, STEP_LIMIT);
-    let quads = LaneLaunch {
-        pixel_quads: true,
-        ..LaneLaunch::default()
-    };
-    let ps = lower_lane_with(INTERPOLATING, STEP_LIMIT, quads);
-    let bound = uploaded(gpu.device(), &memory_image(&memory));
-    let launch = PixelLaunch {
-        barycentrics: Some(0),
-    };
-    let draw = Draw::with(
+    let corners = (drawn_whole, rectangle_corners);
+    let (ps, draw) = draws_its_barycentrics(
         &gpu,
-        &vs,
-        &ps,
         &memory,
-        bound,
-        (launch, ColourFormat::Abgr32),
+        (VERTEX_SHAPE, (Wave::Wave64, INTERPOLATING, setup)),
+        lower_lane_with,
+        corners,
     );
     let clear = [CLEAR.to_bits(); CHANNELS];
-    for (corners, rectangle) in [(drawn_whole, false), (rectangle_corners, true)] {
-        let parameters = corners.map(|i| vertex(&memory, i).1);
-        let drawn = if rectangle {
-            draw.rectangles(&gpu, &corners, &OPAQUE)
-        } else {
-            draw.triangles(&gpu, &corners, &OPAQUE)
-        };
-        let covered: Vec<&[u32; CHANNELS]> = drawn.pixels.iter().filter(|p| **p != clear).collect();
-        assert!(covered.len() > 4, "{corners:?}: {} pixels", covered.len());
-        for colour in covered {
-            let barycentrics = [colour[0], colour[1]];
-            assert_eq!(
-                *colour,
-                interpolated(&memory, barycentrics, parameters),
-                "{corners:?}"
-            );
-        }
-        let tally = HatchTally::new();
-        assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), []);
-        assert_eq!(ps.draw_outcome(&drawn.pixel_stops, &tally), []);
-        assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
-        assert_eq!(tally.get(Hatch::ShaderApproximate), 1, "p1 and p2");
-    }
     // A difference the interpreter refuses drops the primitive, counted by
     // its reason, and none of its pixels is drawn.
     for (corners, stop, refusal) in [
@@ -890,13 +1269,75 @@ fn an_interpolating_pixel_draws_what_the_interpreter_gives_its_barycentrics() {
     }
 }
 
+/// The attributes [`reads_many`] reads: their P0, P10 and P20, a register
+/// each, would take more than the 32 a stage has.
+const MANY: u32 = 11;
+
+/// [`VERTEX_SHAPE`] handing on [`MANY`] parameters, each channel the vertex's
+/// x or y but channel `k % 4` of parameter `k`, a number of its own.
+fn hands_on_many() -> Vec<u32> {
+    let mut program = VERTEX_SHAPE[..VERTEX_SHAPE.len() - 3].to_vec();
+    for k in 0..MANY {
+        // v_add_nc_u32_e32 v8, (k + 1) << 12, v4
+        program.extend([0x4a10_08ff, (k + 1) << 12]);
+        let mut vgprs = [5, 4, 5, 4];
+        vgprs[k as usize % CHANNELS] = 8;
+        // exp param[k] of them
+        program.extend([0xf800_020f | k << 4, u32::from_le_bytes(vgprs)]);
+    }
+    program.push(0xbf81_0000); // s_endpgm
+    program
+}
+
+/// A pixel that exports I, J, a mix of the three values of each attribute's
+/// own channel ([`hands_on_many`]), made a normal number, and the last one
+/// interpolated.
+fn reads_many() -> Vec<u32> {
+    let own = |k: u32| k << 10 | (k % CHANNELS as u32) << 8;
+    let mut program = vec![0x7e04_0280]; // v_mov_b32_e32 v2, 0
+    for k in 0..MANY {
+        for param in [Param::P10, Param::P20, Param::P0] {
+            program.extend([
+                0xc80e_0000 | own(k) | param as u32, // v_interp_mov_f32_e32 v3
+                0xd543_0002,                         // v_mad_u32_u24 v2, v2, 5, v3
+                0x040d_0b02,
+            ]);
+        }
+    }
+    program.extend([
+        0x3604_04ff, // v_and_b32_e32 v2, 0x1fffffff, v2
+        0x1fff_ffff,
+        0x3804_04ff, // v_or_b32_e32 v2, 0x20000000, v2
+        0x2000_0000,
+        0xc810_0000 | own(MANY - 1), // v_interp_p1_f32_e32 v4, v0
+        0xc811_0001 | own(MANY - 1), // v_interp_p2_f32_e32 v4, v1
+        0xf800_180f,                 // exp mrt0 v0, v1, v2, v4 done vm
+        0x0402_0100,
+        0xbf81_0000, // s_endpgm
+    ]);
+    program
+}
+
+#[test]
+fn a_pixel_that_reads_many_parameters_is_given_each_in_its_place() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let (memory, corners) = triangle_and_rectangle();
+    let (vertices, pixel) = (hands_on_many(), reads_many());
+    let interpolating: Interpolating = (Wave::Wave64, &pixel, setup);
+    let drawn = (&vertices[..], interpolating);
+    draws_its_barycentrics(&gpu, &memory, drawn, lower_lane_with, corners);
+}
+
 /// A pixel shaped as the title's that samples: `s_mov_b32 s1, 0`,
 /// `s_load_dwordx8 s[4:11], s[0:1], 0x20` (the T#), `s_load_dwordx4
 /// s[16:19], s[0:1], 0x40` (the S#), attr0.x and attr0.y interpolated into
 /// v2 and v3 (`v_interp_p1_f32` on v0, `p2` on v1), `s_waitcnt lgkmcnt(0)`,
 /// `image_sample v[11:12], v[2:3], s[4:11], s[16:19] dmask:0x3` (2D), `exp
 /// mrt0 v0, v1, v11, v12 done vm`, `s_endpgm`. Encodings by llvm-mc
-/// (gfx1030, wave64).
+/// (gfx1030, the same in waves of 64 lanes and of 32).
 const SAMPLING: &[u32] = &[
     0xbe81_0380,
     0xf40c_0100,
@@ -910,6 +1351,29 @@ const SAMPLING: &[u32] = &[
     0xbf8c_c07f,
     0xf080_0308,
     0x0081_0b02,
+    0xf800_180f,
+    0x0c0b_0100,
+    0xbf81_0000,
+];
+
+/// [`SAMPLING`] with the pixel's own I as a bias: `v_mov_b32_e32 v4, v0` and
+/// `image_sample_b v[11:12], [v4, v2, v3], s[4:11], s[16:19] dmask:0x3` in
+/// the sample's place.
+const SAMPLING_BIASED: &[u32] = &[
+    0xbe81_0380,
+    0xf40c_0100,
+    0xfa00_0020,
+    0xf408_0400,
+    0xfa00_0040,
+    0xc808_0000,
+    0xc809_0001,
+    0xc80c_0100,
+    0xc80d_0101,
+    0xbf8c_c07f,
+    0x7e08_0300,
+    0xf094_030a,
+    0x0081_0b04,
+    0x0000_0302,
     0xf800_180f,
     0x0c0b_0100,
     0xbf81_0000,
@@ -1023,23 +1487,31 @@ pub(super) fn texture_of(
     format: DXGI_FORMAT,
     how: (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
 ) -> ID3D12Resource {
-    texture_of_levels(gpu, &[texels], size, format, how)
+    let desc = texture_desc(size.0, size.1, format, how.0);
+    texture_of_levels(gpu, &[texels], desc, how.1)
 }
 
-/// A texture of `levels` in `format`, each as many of the dwords in rows,
-/// level 0 of `width` by `height` texels, made with `flags`, uploaded on
-/// `gpu`'s queue and left in the state `after`.
+/// How many layers a texture of `desc` has.
+pub(super) fn layers(desc: &D3D12_RESOURCE_DESC) -> usize {
+    match desc.Dimension {
+        D3D12_RESOURCE_DIMENSION_TEXTURE3D => 1,
+        _ => desc.DepthOrArraySize.into(),
+    }
+}
+
+/// A texture as `desc` but of `levels`, each as many dwords of its format, by
+/// rows, then by slices or layers, uploaded on `gpu`'s queue and left in the
+/// state `after`.
 pub(super) fn texture_of_levels(
     gpu: &GpuContext,
     levels: &[&[u32]],
-    (width, height): (u32, u32),
-    format: DXGI_FORMAT,
-    (flags, after): (D3D12_RESOURCE_FLAGS, D3D12_RESOURCE_STATES),
+    desc: D3D12_RESOURCE_DESC,
+    after: D3D12_RESOURCE_STATES,
 ) -> ID3D12Resource {
     let device = gpu.device();
     let desc = D3D12_RESOURCE_DESC {
         MipLevels: levels.len() as u16,
-        ..texture_desc(width, height, format, flags)
+        ..desc
     };
     let texture = committed(
         device,
@@ -1055,14 +1527,20 @@ pub(super) fn texture_of_levels(
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
     let mut uploads = Vec::new();
-    for (level, texels) in (0..).zip(levels) {
+    let layers = layers(&desc);
+    // Subresources count every level of a layer before the next layer's.
+    let parts = (0..).zip(levels).flat_map(|(level, texels)| {
+        let places = (level..).step_by(levels.len());
+        places.zip(texels.chunks_exact(texels.len() / layers))
+    });
+    for (subresource, texels) in parts {
         let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
         let mut total = 0u64;
         // SAFETY: out pointers are to locals.
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
-                level,
+                subresource,
                 1,
                 0,
                 Some(&mut footprint),
@@ -1073,7 +1551,8 @@ pub(super) fn texture_of_levels(
         };
         let pitch = footprint.Footprint.RowPitch as usize / 4;
         let mut dwords = vec![0u32; total as usize / 4];
-        let rows = texels.chunks_exact(texels.len() / footprint.Footprint.Height as usize);
+        let rows = footprint.Footprint.Height * footprint.Footprint.Depth;
+        let rows = texels.chunks_exact(texels.len() / rows as usize);
         for (y, row) in rows.enumerate() {
             dwords[y * pitch..][..row.len()].copy_from_slice(row);
         }
@@ -1083,7 +1562,7 @@ pub(super) fn texture_of_levels(
             pResource: unsafe { std::mem::transmute_copy(&texture) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: level,
+                SubresourceIndex: subresource,
             },
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
@@ -1123,15 +1602,17 @@ fn sampled_texture(gpu: &GpuContext, texels: &[Vec<[u32; CHANNELS]>]) -> ID3D12R
         D3D12_RESOURCE_FLAG_NONE,
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
     );
-    let format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-    texture_of_levels(gpu, &levels, IMAGE_SIZE, format, how)
+    let (width, height) = IMAGE_SIZE;
+    let desc = texture_desc(width, height, DXGI_FORMAT_R32G32B32A32_FLOAT, how.0);
+    texture_of_levels(gpu, &levels, desc, how.1)
 }
 
-/// The interpreter's pixel of [`SAMPLING`] given barycentrics `i` and `j`,
+/// The interpreter's pixel of `program` given barycentrics `i` and `j`,
 /// attribute 0 set up from the vertices' `parameters`, and `image`, in `wave`
 /// as launched: its colour's dwords, or why it stops. I is y / 8 and J is
 /// x / 8 across the target.
 fn sampled(
+    program: &[u32],
     wave: &Wave64,
     [i, j]: [u32; 2],
     parameters: [[u32; 4]; 3],
@@ -1145,10 +1626,10 @@ fn sampled(
     wave.pixel_quads = true;
     wave.set_vgpr(0, 0, i);
     wave.set_vgpr(1, 0, j);
-    quad::set_up(&mut wave, 0, parameters);
+    quad::set_up(&mut wave, (0, 0), parameters, setup);
     wave.images = vec![image.clone()];
     wave.give_barycentric_derivatives(0, [derivatives.map(f32::to_bits); LANES]);
-    let ran = wave.run(SAMPLING, u64::from(STEP_LIMIT));
+    let ran = wave.run(program, u64::from(STEP_LIMIT));
     ran.map_err(Stop::Program)?;
     match meaning(&wave.exports[&0], 0, ColourFormat::Abgr32) {
         Ok(Output::Colour(colour)) => Ok(colour.map(|c| c.unwrap_or(0))),
@@ -1157,9 +1638,10 @@ fn sampled(
 }
 
 /// Checks that each of the `pixels` inside the triangle is as the interpreter
-/// samples it ([`sampled`]), or not drawn where that stops, and gives each of
-/// its stops in turn.
+/// samples it in `program` ([`sampled`]), or not drawn where that stops, and
+/// gives each of its stops in turn.
 fn as_sampled(
+    program: &[u32],
     pixels: &[[u32; CHANNELS]],
     wave: &Wave64,
     parameters: [[u32; 4]; 3],
@@ -1178,7 +1660,7 @@ fn as_sampled(
             true => [colour[0], colour[1]],
             false => [i, j].map(f32::to_bits),
         };
-        match sampled(wave, barycentrics, parameters, image) {
+        match sampled(program, wave, barycentrics, parameters, image) {
             Ok(want) => assert_eq!(*colour, want, "{at}: {i}, {j}"),
             Err(why) => {
                 assert!(!drawn, "{at}: {i}, {j}: {why:?}");
@@ -1202,8 +1684,8 @@ struct SampledScene<const N: usize> {
     draw: Draw,
 }
 
-/// The scene of `triangles`, in clip space, drawn by `ps`, which reads one
-/// image.
+/// The scene of `triangles`, in clip space, drawn by `ps`, which names an
+/// image, and by a vertex entry that is wide when `ps` is.
 fn sampled_scene<const N: usize>(
     gpu: &GpuContext,
     ps: &Lowered,
@@ -1225,14 +1707,19 @@ fn sampled_scene<const N: usize>(
     // position's, so a footprint is whatever its vertices say.
     let mut shape = VERTEX_SHAPE.to_vec();
     shape[9] |= INDEX_STEP;
-    let vs = lower_lane(&shape, STEP_LIMIT);
-    assert_eq!(ps.images().len(), 1, "{:?}", ps.stops());
+    let lane = LaneLaunch {
+        wide: ps.memory_regions() == COMPUTE_REGIONS,
+        ..LaneLaunch::default()
+    };
+    let vs = lower_lane_with(&shape, STEP_LIMIT, lane);
+    assert!(!ps.images().is_empty(), "{:?}", ps.stops());
     let launch = PixelLaunch {
         barycentrics: PIXEL_LAUNCH.barycentrics,
     };
     let bound = uploaded(gpu.device(), &memory_image(&memory));
     let format = (launch, ColourFormat::Abgr32);
-    let draw = Draw::with(gpu, &vs, ps, &memory, bound, format);
+    let mut draw = Draw::with(gpu, &vs, ps, &memory, bound, format);
+    draw.root = root_signature(gpu.device(), lane.wide, stores(ps)).unwrap();
     SampledScene {
         vs,
         memory,
@@ -1259,16 +1746,48 @@ fn sampling_head(memory: &Memory) -> Wave64 {
 /// A triangle over half the target, in clip space.
 const HALF_DRAWN: [(f32, f32); 3] = [(-1.0, 1.0), (-1.0, -1.0), (1.0, 1.0)];
 
-/// What this proves: an `image_sample` of one level or of several reads, for
-/// each footprint and through each S#, the levels and taps the interpreter
-/// does, blended to the same bits; and stops where it stops.
 #[test]
 fn a_sampling_pixel_draws_what_the_interpreter_samples() {
+    samples_in_waves_of(SAMPLING, Wave::Wave64, false);
+}
+
+#[test]
+fn a_biased_sampling_pixel_draws_what_the_interpreter_samples() {
+    samples_in_waves_of(SAMPLING_BIASED, Wave::Wave64, false);
+}
+
+#[test]
+fn a_sampling_pixel_of_waves_of_32_lanes_draws_what_the_interpreter_samples() {
+    samples_in_waves_of(SAMPLING, Wave::Wave32, false);
+}
+
+#[test]
+fn a_wide_sampling_pixel_draws_what_the_interpreter_samples() {
+    samples_in_waves_of(SAMPLING, Wave::Wave64, true);
+}
+
+#[test]
+fn a_wide_sampling_pixel_of_waves_of_32_lanes_draws_what_the_interpreter_samples() {
+    samples_in_waves_of(SAMPLING, Wave::Wave32, true);
+}
+
+/// Draws `program` in waves of `size`, its entries `wide` or not. What this
+/// proves: an `image_sample`, biased or not, of one level or of several
+/// reads, for each footprint and through each S#, the levels and taps the
+/// interpreter does, blended to the same bits; and stops where it stops. Wide
+/// (§12.4 step 93), it loads the T# and the S# from the last of eight regions
+/// and finds the image's list behind the headers of them all.
+fn samples_in_waves_of(program: &[u32], size: Wave, wide: bool) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let ps = lower_lane_with(SAMPLING, STEP_LIMIT, PIXEL_LAUNCH);
+    let quads = LaneLaunch {
+        wave: size,
+        wide,
+        ..PIXEL_LAUNCH
+    };
+    let ps = lower_lane_with(program, STEP_LIMIT, quads);
     let SampledScene {
         vs,
         mut memory,
@@ -1294,8 +1813,9 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
         let texture = sampled_texture(&gpu, &texels);
         let image = sampled_image(&t, &texels);
         memory.dwords[..8].copy_from_slice(&image.t);
-        let head = sampling_head(&memory);
-        draw = draw.sampling(&gpu, &vs, (&head, &memory), image.t, texture);
+        let mut head = sampling_head(&memory);
+        head.wave = size;
+        draw = draw.sampling(&gpu, &vs, (&head, &given(&memory, wide)), image.t, texture);
         for (s, case) in samplers
             .iter()
             .flat_map(|s| cases.iter().map(move |case| (s, case)))
@@ -1304,11 +1824,11 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
             memory.dwords[8..12].copy_from_slice(s);
             let parameters = parameters(*case);
             put_parameters(&mut memory, &indices, parameters);
-            draw.memory = uploaded(gpu.device(), &memory_image(&memory));
+            draw.memory = uploaded_each(&gpu, &given(&memory, wide));
             let drawn = draw.drawn(&gpu, triangles, &pipeline, &indices);
             let mut wave = head.clone();
             wave.memory = memory.clone();
-            let stops = as_sampled(&drawn.pixels, &wave, parameters, &image, &at);
+            let stops = as_sampled(program, &drawn.pixels, &wave, parameters, &image, &at);
             let tally = HatchTally::new();
             assert_eq!(vs.draw_outcome(&drawn.vertex_stops, &tally), [], "{at}");
             assert_eq!(GeometryStop::outcome(&drawn.geometry_stops, &tally), []);
@@ -1331,13 +1851,18 @@ fn a_sampling_pixel_draws_what_the_interpreter_samples() {
 /// aslant, in clip space.
 const QUADS_DRAWN: [[(f32, f32); 3]; 2] = [HALF_DRAWN, [(-0.7, 0.72), (-0.35, -0.7), (0.68, 0.15)]];
 
-/// The scene of [`quad::PIXEL`] drawn on [`QUADS_DRAWN`], its lowering and
-/// its image.
-fn quad_scene(gpu: &GpuContext) -> (SampledScene<2>, Lowered, Image) {
+/// The scene of [`quad::PIXEL`] drawn on [`QUADS_DRAWN`] in waves of `size`,
+/// its entries `wide` or not ([`given`]), its lowering and its image.
+fn quad_scene(gpu: &GpuContext, size: Wave, wide: bool) -> (SampledScene<2>, Lowered, Image) {
     let t = sampled_t(LAST_LEVEL);
     let texels = sampled_texels(&t);
     let image = sampled_image(&t, &texels);
-    let ps = lower_quad(quad::PIXEL, STEP_LIMIT, PIXEL_LAUNCH);
+    let launch = LaneLaunch {
+        wave: size,
+        wide,
+        ..PIXEL_LAUNCH
+    };
+    let ps = lower_quad(&program_of(quad::PIXEL, size), STEP_LIMIT, launch);
     let mut scene = sampled_scene(gpu, &ps, QUADS_DRAWN);
     let memory = &mut scene.memory;
     memory.dwords[..8].copy_from_slice(&image.t);
@@ -1346,25 +1871,46 @@ fn quad_scene(gpu: &GpuContext) -> (SampledScene<2>, Lowered, Image) {
         put_parameters(memory, indices, quad::PARAMETERS);
     }
     let texture = sampled_texture(gpu, &texels);
-    let head = sampling_head(memory);
+    let (head, regions) = (sampling_head(memory), given(memory, wide));
     let draw = scene.draw;
-    scene.draw = draw.sampling(gpu, &scene.vs, (&head, memory), image.t, texture);
-    scene.draw.memory = uploaded(gpu.device(), &memory_image(memory));
+    scene.draw = draw.sampling(gpu, &scene.vs, (&head, &regions), image.t, texture);
+    scene.draw.memory = uploaded_each(gpu, &regions);
     (scene, ps, image)
 }
 
-/// What this proves: a pixel that needs its quad's other pixels is drawn as
-/// the interpreter's wave of that quad hands it on, every export to the bit,
-/// also where the triangle covers only part of the quad. Each pixel reads of
-/// the quad's others what those export themselves, and EXEC at launch is the
-/// pixels covered.
 #[test]
 fn a_pixel_that_needs_its_quad_draws_what_the_interpreters_quad_hands_on() {
+    draws_a_quad_in_waves_of(Wave::Wave64, false);
+}
+
+#[test]
+fn a_pixel_of_waves_of_32_lanes_that_needs_its_quad_draws_what_the_interpreters_quad_hands_on() {
+    draws_a_quad_in_waves_of(Wave::Wave32, false);
+}
+
+#[test]
+fn a_wide_pixel_that_needs_its_quad_draws_what_the_interpreters_quad_hands_on() {
+    draws_a_quad_in_waves_of(Wave::Wave64, true);
+}
+
+#[test]
+fn a_wide_pixel_of_waves_of_32_lanes_that_needs_its_quad_draws_what_the_interpreters_quad_hands_on()
+{
+    draws_a_quad_in_waves_of(Wave::Wave32, true);
+}
+
+/// What this proves: a pixel, of waves of `size`, that needs its quad's other
+/// pixels is drawn as the interpreter's wave of that quad hands it on, every
+/// export to the bit, also where the triangle covers only part of the quad.
+/// Each pixel reads of the quad's others what those export themselves, and
+/// EXEC at launch is the pixels covered. `wide` (§12.4 step 93), its four
+/// lanes read their memory in the last of eight regions.
+fn draws_a_quad_in_waves_of(size: Wave, wide: bool) {
     let _turn = turn();
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let (scene, ps, image) = quad_scene(&gpu);
+    let (scene, ps, image) = quad_scene(&gpu, size, wide);
     let SampledScene {
         vs,
         memory,
@@ -1416,7 +1962,7 @@ fn a_pixel_that_needs_its_quad_draws_what_the_interpreters_quad_hands_on() {
                 assert!(off.abs() < 1.0 / 1024.0, "{at}: {barycentrics:x?}");
             }
             let exec = covered.iter().fold(0, |exec, lane| exec | 1 << lane);
-            let wave = quad::launched(&memory, PRIM_MASK, &barycentrics, exec, &image);
+            let wave = quad::launched(size, &memory, PRIM_MASK, &barycentrics, exec, &image);
             for (lane, want) in quad::handed_on(wave).into_iter().enumerate() {
                 assert_eq!(pixels[lane], want.unwrap_or(clear), "{at}: lane {lane}");
             }
@@ -1441,7 +1987,7 @@ fn a_pixel_whose_quad_the_derivatives_do_not_give_draws_nothing_and_is_counted()
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let (scene, ps, _) = quad_scene(&gpu);
+    let (scene, ps, _) = quad_scene(&gpu, Wave::Wave64, false);
     let SampledScene {
         indices, mut draw, ..
     } = scene;
@@ -1469,10 +2015,34 @@ struct Drawn {
     pixels: Vec<[u32; CHANNELS]>,
     /// The same of each target after it.
     more: Vec<Vec<[u32; CHANNELS]>>,
+    /// Each pixel's depth, a float's dword, over one cleared to 1.
+    depths: Vec<[u32; 1]>,
     vertex_stops: Vec<u32>,
     pixel_stops: Vec<u32>,
     /// The geometry entry's, zero when the draw had none.
     geometry_stops: Vec<u32>,
+}
+
+/// A buffer of each of `regions`' dwords.
+fn uploaded_each(gpu: &GpuContext, regions: &[Memory]) -> Vec<ID3D12Resource> {
+    let upload = |region| uploaded(gpu.device(), &memory_image(region));
+    regions.iter().map(upload).collect()
+}
+
+/// The launch block of a draw launched as `wave` and given `regions`: one,
+/// or a wide entry's several, of which the first `low` answer a 32-bit
+/// address.
+fn block(vs: &Lowered, (wave, regions): (&Wave64, &[Memory]), low: usize) -> Vec<u32> {
+    let headers: Vec<_> = regions.iter().map(Region::of).collect();
+    match headers[..] {
+        [region] => vs.layout.launch(wave, [region, Region::NONE], None),
+        _ => vs.layout.wide_launch(wave, &headers, low, None, 0),
+    }
+}
+
+/// Whether `ps` stores to an image, which its root signature then has.
+fn stores(ps: &Lowered) -> bool {
+    ps.images().iter().any(|image| image.stored)
 }
 
 /// The places of `heap`'s render target views, from the first on.
@@ -1493,7 +2063,7 @@ fn views(
 }
 
 /// What the draws share: the pipelines' shaders, root signature, the
-/// buffer bound as `memory`, launch block and targets.
+/// buffers of the memory regions, launch block and targets.
 struct Draw {
     /// Each stage's stops buffer's dwords.
     vertex_slots: usize,
@@ -1508,14 +2078,18 @@ struct Draw {
     /// The pixel entry's text, and as compiled.
     pixel: String,
     ps: ID3DBlob,
-    memory: ID3D12Resource,
+    memory: Vec<ID3D12Resource>,
     launch: ID3D12Resource,
     /// One for each colour slot the pixel exports to, its view in `rtv_heap`.
     targets: Vec<ID3D12Resource>,
     rtv_heap: ID3D12DescriptorHeap,
-    /// The sampled image's table, its heap's start, and its texture, for
-    /// a pixel that samples.
-    image: Option<(ID3D12DescriptorHeap, ID3D12Resource)>,
+    /// The depth target, and its view.
+    depth: (ID3D12Resource, ID3D12DescriptorHeap),
+    /// The table of the pixel's images, its heap's start, and their textures,
+    /// for a pixel that names any.
+    image: Option<(ID3D12DescriptorHeap, Vec<ID3D12Resource>)>,
+    /// What a storing vertex entry writes, filled before each draw.
+    written: Option<Counter>,
 }
 
 impl Draw {
@@ -1549,7 +2123,7 @@ impl Draw {
             })
             .unwrap();
         let linkage = Linkage {
-            parameters: vec![0],
+            parameters: vs.handed_on(),
             handed_on: Some(vs.handed_on()),
         };
         let targets = colour_targets(ps, format);
@@ -1559,18 +2133,22 @@ impl Draw {
         let triangles = setup.as_ref().map(|setup| triangle(&handed_on, setup));
         // Both entries read the block's scalar head, the same in either
         // program's layout, and the region's header in its tail.
-        let launch = vs
-            .layout
-            .launch(&launched(memory), [Region::of(memory), Region::NONE], None);
-        let rtv_heap: ID3D12DescriptorHeap = unsafe {
-            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-                NumDescriptors: targets.len() as u32,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-                NodeMask: 0,
-            })
-        }
-        .unwrap();
+        let launch = block(vs, (&launched(memory), std::slice::from_ref(memory)), 0);
+        let heap_of = |kind, views| -> ID3D12DescriptorHeap {
+            unsafe {
+                device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: kind,
+                    NumDescriptors: views,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                    NodeMask: 0,
+                })
+            }
+            .unwrap()
+        };
+        // A heap is of one view at least.
+        let views_of = targets.len().max(1) as u32;
+        let rtv_heap = heap_of(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, views_of);
+        let dsv_heap = heap_of(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1);
         let desc = texture_desc(
             SIZE,
             SIZE,
@@ -1586,41 +2164,80 @@ impl Draw {
             // SAFETY: the heap and target are live.
             unsafe { device.CreateRenderTargetView(target, None, view) };
         }
+        let of_depth = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+        let desc = texture_desc(SIZE, SIZE, DXGI_FORMAT_D32_FLOAT, of_depth);
+        let state = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+        let depth = committed(device, heap, &desc, state, None).unwrap();
+        // SAFETY: as above.
+        unsafe {
+            let view = dsv_heap.GetCPUDescriptorHandleForHeapStart();
+            device.CreateDepthStencilView(&depth, None, view);
+        }
         Draw {
             vertex_slots: vs.draw_stop_slots(),
             pixel_slots: ps.draw_stop_slots(),
-            root: root_signature(device).unwrap(),
+            root: root_signature(device, false, stores(ps)).unwrap(),
             vs: compile(&vertex, VERTEX_PROFILE).unwrap(),
             gs: compile(&rectangle(&handed_on, setup.as_ref()), GEOMETRY_PROFILE).unwrap(),
             triangle_gs: triangles.map(|hlsl| compile(&hlsl, GEOMETRY_PROFILE).unwrap()),
             ps: compile(&pixel, PIXEL_PROFILE).unwrap(),
             pixel,
-            memory: bound,
+            memory: vec![bound],
             launch: uploaded(device, &launch),
             targets,
             rtv_heap,
+            depth: (depth, dsv_heap),
             image: None,
+            written: None,
         }
     }
 
-    /// The draw with its launch block's scalar head taken from `wave` and
-    /// the pixel's image given as `words`, and `texture` bound as the
-    /// sampled image (`IMAGE_ROOT`), as the resolver binds one.
-    fn sampling(
+    /// The draw over the root signature of wide entries, launched as the
+    /// wave is and given the regions ([`block`]).
+    fn over(
         mut self,
         gpu: &GpuContext,
         vs: &Lowered,
-        (wave, memory): (&Wave64, &Memory),
+        launched: (&Wave64, &[Memory]),
+        low: usize,
+    ) -> Draw {
+        self.root = root_signature(gpu.device(), true, false).unwrap();
+        self.memory = uploaded_each(gpu, launched.1);
+        self.launch = uploaded(gpu.device(), &block(vs, launched, low));
+        self
+    }
+
+    /// The draw with its launch block made for `launched` ([`block`]), whose
+    /// regions all answer a 32-bit address, the pixel's image given as
+    /// `words`, and `texture` bound as the sampled image (`IMAGE_ROOT`), as
+    /// the resolver binds one.
+    fn sampling(
+        self,
+        gpu: &GpuContext,
+        vs: &Lowered,
+        launched: (&Wave64, &[Memory]),
         words: [u32; 8],
         texture: ID3D12Resource,
     ) -> Draw {
-        let device = gpu.device();
-        let regions = [Region::of(memory), Region::NONE];
-        let mut launch = vs.layout.launch(wave, regions, None);
-        give_images(&mut launch, 1, &[], &[Some(words)]);
-        self.launch = uploaded(device, &launch);
         let heap = table(gpu, &[Some(&texture)], &[]);
-        self.image = Some((heap, texture));
+        self.given(gpu, vs, launched, &[words], (heap, vec![texture]))
+    }
+
+    /// As [`sampling`](Draw::sampling), the pixel's images given as `words`
+    /// and bound by the table in the heap `images` holds with its textures.
+    fn given(
+        mut self,
+        gpu: &GpuContext,
+        vs: &Lowered,
+        launched: (&Wave64, &[Memory]),
+        words: &[[u32; 8]],
+        images: (ID3D12DescriptorHeap, Vec<ID3D12Resource>),
+    ) -> Draw {
+        let mut launch = block(vs, launched, launched.1.len());
+        let words: Vec<_> = words.iter().copied().map(Some).collect();
+        give_images(&mut launch, 1, &[], &words);
+        self.launch = uploaded(gpu.device(), &launch);
+        self.image = Some(images);
         self
     }
 
@@ -1673,29 +2290,34 @@ impl Draw {
         }
         .unwrap();
         let rtv = unsafe { self.rtv_heap.GetCPUDescriptorHandleForHeapStart() };
+        let (depth, dsv_heap) = &self.depth;
+        let dsv = unsafe { dsv_heap.GetCPUDescriptorHandleForHeapStart() };
         let size = std::mem::size_of_val(indices) as u32;
         let slots = [self.vertex_slots, self.pixel_slots, GeometryStop::ALL.len()];
         let counters = slots.map(|slots| Counter::new(device, slots));
         // SAFETY: every resource recorded lives until the GPU has run the
         // list.
         unsafe {
-            for counter in &counters {
+            for counter in counters.iter().chain(&self.written) {
                 counter.fill(&list);
             }
             // The targets' views follow each other from the first on.
-            list.OMSetRenderTargets(self.targets.len() as u32, Some(&rtv), true, None);
+            let count = self.targets.len() as u32;
+            list.OMSetRenderTargets(count, (count != 0).then_some(&rtv as _), true, Some(&dsv));
+            list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0, 0, None);
             for (_, view) in self.targets.iter().zip(views(device, &self.rtv_heap)) {
                 list.ClearRenderTargetView(view, &[CLEAR; CHANNELS], None);
             }
             list.SetGraphicsRootSignature(&self.root);
             list.SetPipelineState(pipeline);
-            list.SetGraphicsRootShaderResourceView(MEMORY_ROOT, self.memory.GetGPUVirtualAddress());
             list.SetGraphicsRootShaderResourceView(LAUNCH_ROOT, self.launch.GetGPUVirtualAddress());
-            // No second region (its header's count is 0): `memory` stands in.
-            list.SetGraphicsRootShaderResourceView(
-                MEMORY1_ROOT,
-                self.memory.GetGPUVirtualAddress(),
-            );
+            // Narrow entries have no second region (its header's count is
+            // 0): the first stands in.
+            let bound = self.memory.len().max(2);
+            for (n, &root) in DRAW_MEMORY_ROOTS[..bound].iter().enumerate() {
+                let memory = self.memory.get(n).unwrap_or(&self.memory[0]);
+                list.SetGraphicsRootShaderResourceView(root, memory.GetGPUVirtualAddress());
+            }
             for (parameter, counter) in [VERTEX_STOPS_ROOT, PIXEL_STOPS_ROOT, GEOMETRY_STOPS_ROOT]
                 .into_iter()
                 .zip(&counters)
@@ -1704,6 +2326,10 @@ impl Draw {
                     parameter,
                     counter.buffer.GetGPUVirtualAddress(),
                 );
+            }
+            if let Some(written) = &self.written {
+                let at = written.buffer.GetGPUVirtualAddress();
+                list.SetGraphicsRootUnorderedAccessView(WRITTEN_ROOT, at);
             }
             if let Some((heap, _)) = &self.image {
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -1739,9 +2365,10 @@ impl Draw {
         let targets: Vec<Readback> = targets
             .map(|target| Readback::record(device, &list, target, held))
             .collect();
+        let depths = Readback::record(device, &list, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         // SAFETY: as above.
         unsafe {
-            for counter in &counters {
+            for counter in counters.iter().chain(&self.written) {
                 counter.copy_out(&list);
             }
             list.Close().unwrap();
@@ -1759,8 +2386,9 @@ impl Draw {
         let [vertex_stops, pixel_stops, geometry_stops] = counters.map(|counter| counter.read());
         let mut targets = targets.iter().map(Readback::pixels);
         Drawn {
-            pixels: targets.next().expect("a target"),
+            pixels: targets.next().unwrap_or_default(),
             more: targets.collect(),
+            depths: depths.pixels(),
             vertex_stops,
             pixel_stops,
             geometry_stops,
@@ -1778,7 +2406,7 @@ impl Draw {
     ) -> ID3D12PipelineState {
         let targets = Targets {
             formats: vec![DXGI_FORMAT_R32G32B32A32_FLOAT; self.targets.len()],
-            depth: DXGI_FORMAT_UNKNOWN,
+            depth: DXGI_FORMAT_D32_FLOAT,
             topology: if topology == D3D_PRIMITIVE_TOPOLOGY_POINTLIST {
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT
             } else {
@@ -1802,13 +2430,14 @@ impl Draw {
 /// A target's pixels copied into a readback buffer by a recorded list.
 pub(super) struct Readback {
     buffer: ID3D12Resource,
-    footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    /// One a layer.
+    footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     total: u64,
 }
 
 impl Readback {
-    /// Records into `list` copying `target`, a 2D texture in the state
-    /// `held`, which it is left in.
+    /// Records into `list` copying `target`, a texture of one level in the
+    /// state `held`, which it is left in.
     pub(super) fn record(
         device: &ID3D12Device,
         list: &ID3D12GraphicsCommandList,
@@ -1817,16 +2446,16 @@ impl Readback {
     ) -> Readback {
         // SAFETY: a live texture.
         let desc = unsafe { target.GetDesc() };
-        let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); layers(&desc)];
         let mut total = 0u64;
-        // SAFETY: out pointers are to locals.
+        // SAFETY: out pointers are to locals, with a footprint a layer.
         unsafe {
             device.GetCopyableFootprints(
                 &desc,
                 0,
-                1,
+                footprints.len() as u32,
                 0,
-                Some(&mut footprint),
+                Some(footprints.as_mut_ptr()),
                 None,
                 None,
                 Some(&mut total),
@@ -1840,15 +2469,15 @@ impl Readback {
             None,
         )
         .unwrap();
-        let from = D3D12_TEXTURE_COPY_LOCATION {
+        let from = |layer| D3D12_TEXTURE_COPY_LOCATION {
             // Borrowed pointers: not released when the locations drop.
             pResource: unsafe { std::mem::transmute_copy(target) },
             Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-                SubresourceIndex: 0,
+                SubresourceIndex: layer,
             },
         };
-        let to = D3D12_TEXTURE_COPY_LOCATION {
+        let to = |footprint| D3D12_TEXTURE_COPY_LOCATION {
             pResource: unsafe { std::mem::transmute_copy(&buffer) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
@@ -1859,18 +2488,20 @@ impl Readback {
         // list.
         unsafe {
             list.ResourceBarrier(&[transition(target, held, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+            for (layer, &footprint) in (0..).zip(&footprints) {
+                list.CopyTextureRegion(&to(footprint), 0, 0, 0, &from(layer), None);
+            }
             list.ResourceBarrier(&[transition(target, D3D12_RESOURCE_STATE_COPY_SOURCE, held)]);
         }
         Readback {
             buffer,
-            footprint,
+            footprints,
             total,
         }
     }
 
-    /// Each pixel's `N` dwords, the texture's format's, row by row, once the
-    /// list has run.
+    /// Each pixel's `N` dwords, the texture's format's, row by row and then
+    /// by slices or layers, once the list has run.
     pub(super) fn pixels<const N: usize>(&self) -> Vec<[u32; N]> {
         let mut mapped = std::ptr::null_mut();
         let all = D3D12_RANGE {
@@ -1880,15 +2511,20 @@ impl Readback {
         // SAFETY: the buffer is `total` bytes, mapped until Unmap.
         unsafe { self.buffer.Map(0, Some(&all), Some(&mut mapped)) }.unwrap();
         let bytes = unsafe { std::slice::from_raw_parts(mapped as *const u8, self.total as usize) };
-        let size = self.footprint.Footprint;
-        let pitch = size.RowPitch as usize;
         let pixel_bytes = N * 4;
-        let mut out = Vec::with_capacity((size.Width * size.Height) as usize);
-        for y in 0..size.Height as usize {
-            let row = &bytes[y * pitch..][..size.Width as usize * pixel_bytes];
-            out.extend(row.chunks_exact(pixel_bytes).map(|p| {
-                std::array::from_fn(|c| u32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap()))
-            }));
+        let mut out = Vec::new();
+        for layer in &self.footprints {
+            let size = layer.Footprint;
+            let bytes = &bytes[layer.Offset as usize..];
+            for y in 0..(size.Height * size.Depth) as usize {
+                let row = y * size.RowPitch as usize;
+                let row = &bytes[row..][..size.Width as usize * pixel_bytes];
+                out.extend(row.chunks_exact(pixel_bytes).map(|p| {
+                    std::array::from_fn(|c| {
+                        u32::from_le_bytes(p[4 * c..4 * c + 4].try_into().unwrap())
+                    })
+                }));
+            }
         }
         unsafe { self.buffer.Unmap(0, None) };
         out

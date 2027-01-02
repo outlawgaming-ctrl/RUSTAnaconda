@@ -23,17 +23,21 @@ use crate::draw::{COUNT_STOP, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
 use crate::emit::{written_regions, Emitter};
 use crate::state::{launch_region, Slot, LAUNCH_FIRST_GROUP, LAUNCH_GROUP_SGPR, SLOTS};
 use crate::{indented, lowered, DrawError, Lowered, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
+use anaconda_rdna::Wave;
 use anaconda_wave::access::DWORD_BITS;
 use anaconda_wave::compute::{launch_exec, GroupForm, GROUP_THREADS, THREAD_VGPR};
 use anaconda_wave::memory::DWORD_BYTES;
-use anaconda_wave::{LANES, SGPRS};
+use anaconda_wave::SGPRS;
 use std::fmt::Write;
 
-/// The most waves a group of a compute entry: groups of more threads are
-/// refused by name (`ComputeNotMade::GroupShared`).
-// shortcut: four waves, 256 threads, as one host thread runs them in turn;
-// raise it when a refused program shows a larger group.
-pub const COMPUTE_GROUP_WAVES: usize = 4;
+/// The most waves of 64 lanes a group of a compute entry, which is twice
+/// as many waves of 32: groups of more threads are refused by name
+/// (`ComputeNotMade::GroupShared`). They are 1,024 threads, the most a D3D
+/// compute shader may have in a group.
+// shortcut: one host thread runs them all in turn, so a long program in such
+// groups may take the card longer than its driver waits; give each wave of a
+// group that shares nothing a thread of its own once a run shows one.
+pub const COMPUTE_GROUP_WAVES: usize = 16;
 
 /// The bytes of a compute group's LDS: the most a D3D compute shader may
 /// declare `groupshared`. No container field giving the program's own size
@@ -78,9 +82,11 @@ pub const WRITABLE_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
 /// are lowered where the other forms stop at them
 /// (`Wave64::group_refusal`). Its shader ([`Lowered::hlsl`]) binds
 /// [`COMPUTE_REGIONS_FIRST`] regions as UAVs; its only other entry is
-/// [`compute_waves`](Lowered::compute_waves). Every store and atomic is
-/// among its [`approximations`](Lowered::approximations): the lanes'
-/// order is the interpreter's choice. Its waves are given
+/// [`compute_waves`](Lowered::compute_waves). Every store and atomic to
+/// memory, and every LDS access whose result can hang on the lanes' order
+/// (`anaconda_wave::lds::Access::ordered`), is among its
+/// [`approximations`](Lowered::approximations): that order is the
+/// interpreter's choice. Its waves are given
 /// `anaconda_wave::image::FAR_DEPTH` as every texel an image gather reads,
 /// as `anaconda_wave::compute::launch` gives it
 /// ([`depth_assumed`](Lowered::depth_assumed)). Its waves are a compute
@@ -90,10 +96,7 @@ pub const WRITABLE_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
 /// ([`shares_group`](Lowered::shares_group)); a program with neither
 /// lowers as it always did.
 pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(
-        compute_emitter(program, false, COMPUTE_REGIONS_FIRST),
-        step_limit,
-    )
+    lower_compute_sized(program, Wave::Wave64, COMPUTE_REGIONS_FIRST, step_limit)
 }
 
 /// As [`lower_compute`], given [`COMPUTE_REGIONS`] regions: the wide
@@ -107,7 +110,24 @@ pub fn lower_compute(program: &[u32], step_limit: u32) -> Lowered {
 /// dispatch shares: the stops, the layout, the shape tables and what it
 /// assumes.
 pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
-    lowered(compute_emitter(program, false, COMPUTE_REGIONS), step_limit)
+    lower_compute_sized(program, Wave::Wave64, COMPUTE_REGIONS, step_limit)
+}
+
+/// As [`lower_compute`], or as [`lower_compute_wide`] when `regions` is
+/// [`COMPUTE_REGIONS`], for a program whose groups are of the form `group`:
+/// compiled for waves of its size, which its container names
+/// (`Evidence::marked_wave`, docs/shader-draw-form.md §12.4 step 88), and
+/// given its VGPRs.
+pub fn lower_compute_sized(
+    program: &[u32],
+    group: impl Into<GroupForm>,
+    regions: usize,
+    step_limit: u32,
+) -> Lowered {
+    let group = group.into();
+    let mut emitter = compute_emitter(program, group.wave, false, regions);
+    emitter.vgprs = group.vgprs;
+    lowered(emitter, step_limit)
 }
 
 /// As [`lower_compute`], with cases alike in all but their literals
@@ -117,19 +137,20 @@ pub fn lower_compute_wide(program: &[u32], step_limit: u32) -> Lowered {
 #[doc(hidden)]
 pub fn lower_compute_shared(program: &[u32], step_limit: u32) -> Lowered {
     lowered(
-        compute_emitter(program, true, COMPUTE_REGIONS_FIRST),
+        compute_emitter(program, Wave::Wave64, true, COMPUTE_REGIONS_FIRST),
         step_limit,
     )
 }
 
-/// An emitter for `program` as a compute program's, given `regions`
-/// memory regions, sharing functions whatever its size when
-/// `share_always`, its shape tables read from buffers when large
+/// An emitter for `program` as a compute program's, run as waves of size
+/// `wave` given `regions` memory regions, sharing functions whatever its
+/// size when `share_always`, its shape tables read from buffers when large
 /// (`crate::STATIC_SHAPE_BYTES`).
-fn compute_emitter(program: &[u32], share_always: bool, regions: usize) -> Emitter<'_> {
-    let mut emitter = Emitter::new(program, LANES);
+fn compute_emitter(program: &[u32], wave: Wave, share_always: bool, regions: usize) -> Emitter<'_> {
+    let mut emitter = Emitter::whole(program, wave);
     emitter.writable = true;
     emitter.regions = regions;
+    emitter.learns = true;
     emitter.gather_assumed = Some(anaconda_wave::image::FAR_DEPTH);
     emitter.share_always = share_always;
     emitter.lds_dwords = Some(LDS_ASSUMED_BYTES / DWORD_BYTES as u32);
@@ -247,7 +268,8 @@ impl Lowered {
     /// Its bindings are [`Lowered::hlsl`]'s (`waves` holds the pass's
     /// states, which it fills), and `RWStructuredBuffer<uint> stops` at
     /// UAV register [`COMPUTE_STOPS`], of
-    /// [`draw_stop_slots`](Lowered::draw_stop_slots) zeroed dwords: each
+    /// [`draw_stop_slots`](Lowered::draw_stop_slots) and
+    /// [`miss_dwords`](Lowered::miss_dwords) zeroed dwords: each
     /// wave that stops is counted there by its status, as a draw entry
     /// counts a lane, and [`draw_outcome`](Lowered::draw_outcome) reads
     /// them (the slot of an export with no meaning stays 0).
@@ -262,8 +284,10 @@ impl Lowered {
     /// states a group.
     ///
     /// Refused for a program lowered with read-only memory
-    /// ([`DrawError::ReadOnly`]), and for a group of no threads or of more
-    /// than [`COMPUTE_GROUP_WAVES`] waves' ([`DrawError::GroupThreads`]).
+    /// ([`DrawError::ReadOnly`]), for a group of no threads or of more
+    /// than [`COMPUTE_GROUP_WAVES`] waves' ([`DrawError::GroupThreads`]),
+    /// and for a form of waves of another size than the program was lowered
+    /// for ([`DrawError::WaveSize`]).
     pub fn compute_waves(&self, form: impl Into<GroupForm>) -> Result<String, DrawError> {
         let form = form.into();
         let threads = form.threads_in_all();
@@ -273,10 +297,14 @@ impl Lowered {
         if !(1..=COMPUTE_GROUP_WAVES * GROUP_THREADS).contains(&threads) {
             return Err(DrawError::GroupThreads(threads));
         }
-        let waves = threads.div_ceil(LANES);
+        let lanes = self.layout.lanes();
+        if form.wave.lanes() != lanes {
+            return Err(DrawError::WaveSize(lanes));
+        }
+        let waves = form.waves();
         let grouped = waves > 1 || self.shares_group;
         // The last wave's lanes: every other wave's are whole.
-        let exec = launch_exec(threads - (waves - 1) * LANES);
+        let exec = launch_exec(threads - (waves - 1) * lanes);
         let mut text = self.head.clone();
         for (name, value) in [
             ("LAUNCH_DWORDS", SLOTS as u32),
@@ -292,13 +320,6 @@ impl Lowered {
         ] {
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
-        if self.reports_miss() {
-            let _ = writeln!(
-                text,
-                "static const uint STOP_MISS_FLAG = {}u;",
-                self.draw_stop_slots()
-            );
-        }
         if grouped {
             for (name, value) in [("GROUP_WAVES", waves as u32), ("WHOLE_EXEC", u32::MAX)] {
                 let _ = writeln!(text, "static const uint {name} = {value}u;");
@@ -312,9 +333,7 @@ impl Lowered {
         );
         text += &self.program;
         text += COUNT_STOP;
-        if self.reports_miss() {
-            text += REPORT_MISS;
-        }
+        text += &self.report_miss(self.draw_stop_slots());
         if grouped {
             text += &self.group_main(&form);
         } else {
@@ -428,6 +447,11 @@ if (group_sgpr + {}u <= SGPRS)
     /// the waves are `[fastopt]`, as `run()`'s is, so `run()`, called
     /// once, is not unrolled into copies.
     fn group_main(&self, form: &GroupForm) -> String {
+        // The high dword of a wave of 32 lanes is 0 in every wave.
+        let exec_high = match form.wave {
+            Wave::Wave32 => "LAUNCH_EXEC_HIGH",
+            Wave::Wave64 => "last ? LAUNCH_EXEC_HIGH : WHOLE_EXEC",
+        };
         let mut text = String::from(
             "
 // Launches wave `w` of the pass's group `group_x` at its state.
@@ -440,10 +464,7 @@ bool last = w + 1u == GROUP_WAVES;
         text += &self.launch_statements(
             form,
             "group_x",
-            [
-                "last ? LAUNCH_EXEC_LOW : WHOLE_EXEC",
-                "last ? LAUNCH_EXEC_HIGH : WHOLE_EXEC",
-            ],
+            ["last ? LAUNCH_EXEC_LOW : WHOLE_EXEC", exec_high],
             "w * LANES + lane",
         );
         text += "st(STATUS, RUNNING);
@@ -468,20 +489,9 @@ lds_written[b] = 0u;
             ""
         };
         // A wide entry's miss is one static for all the group's waves:
-        // cleared before each run and reported right after the run that
-        // stopped, so a later wave's miss does not overwrite it (§12.4
-        // step 56).
-        let (clear, report) = match (self.reports_miss(), self.barriers.is_empty()) {
-            (false, _) => ("", ""),
-            (true, true) => (
-                "missed_set = 0u;\n",
-                "if (ld(STATUS) != ENDED)\n{\nreport_miss();\n}\n",
-            ),
-            (true, false) => (
-                "missed_set = 0u;\n",
-                "uint after = ld(STATUS);\nif (after != ENDED && after != AT_BARRIER)\n{\nreport_miss();\n}\n",
-            ),
-        };
+        // reported right after the run that stopped, so a later wave's miss
+        // does not overwrite it (§12.4 step 56).
+        let report = if self.learns { "report_miss();\n" } else { "" };
         text += &format!(
             "[fastopt] for (uint w = 0u; w < GROUP_WAVES; w++)
 {{
@@ -496,7 +506,7 @@ live = 0u;
 wave_base = (wave.x * GROUP_WAVES + v) * WAVE_DWORDS;
 if (ld(STATUS) == RUNNING)
 {{
-{clear}run();
+run();
 {report}}}
 {release}}}
 }}
@@ -514,28 +524,23 @@ if (ld(STATUS) != ENDED)
         text
     }
 
-    /// Whether the compute entry reports the last address its loads were
-    /// not given (docs/shader-draw-form.md §12.4 step 56): a wide entry's
-    /// only, so every other entry's text stays as it was, byte for byte.
-    fn reports_miss(&self) -> bool {
-        self.regions > COMPUTE_REGIONS_FIRST
-    }
-
     /// What the one-wave compute entry calls for a wave that stopped; the
     /// grouped entry reports its miss after the run that stopped.
     fn stopped_calls(&self) -> &'static str {
-        if self.reports_miss() {
+        if self.learns {
             "count_stop();\nreport_miss();\n"
         } else {
             "count_stop();\n"
         }
     }
 
-    /// Dwords the compute entry's `stops` buffer has after its
-    /// [`draw_stop_slots`](Lowered::draw_stop_slots): [`MISS_DWORDS`] for
-    /// a wide entry, which reports an address there, else none.
+    /// Dwords the entry's `stops` buffer has after its
+    /// [`draw_stop_slots`](Lowered::draw_stop_slots), or a mesh shader's
+    /// after its [`mesh_stop_names`](crate::mesh_stop_names)': [`MISS_DWORDS`]
+    /// for one that learns ([`Lowered::learns`]), which reports an address
+    /// there, else none.
     pub fn miss_dwords(&self) -> usize {
-        if self.reports_miss() {
+        if self.learns {
             MISS_DWORDS
         } else {
             0
@@ -543,33 +548,69 @@ if (ld(STATUS) != ENDED)
     }
 }
 
-/// Dwords a wide compute entry's `stops` buffer holds after its stop
-/// slots (docs/shader-draw-form.md §12.4 step 56): a flag, then the low
-/// and high halves of the last address a stopped wave's loads were not
-/// given, written whole by the first such wave of the dispatch.
+/// Dwords the `stops` buffer of an entry that learns ([`Lowered::learns`])
+/// holds after its stop slots (docs/shader-draw-form.md §12.4 steps 56 and
+/// 134): a flag, then the low and high halves of the address a stopped
+/// wave's load was not given, written whole by the first such wave of the
+/// dispatch or draw.
 pub const MISS_DWORDS: usize = 3;
 
-/// A wide compute entry's report of the address its loads were not given
-/// (`missed`, regions_wide.hlsl), once a dispatch: the first stopped wave
-/// with one takes the flag and writes it, so its two halves are one
-/// wave's. A wave that stops without a miss reports nothing.
-const REPORT_MISS: &str = "
-// Reports the last address this wave's loads were not given, once a
-// dispatch, after the stop slots.
+impl Lowered {
+    /// An entry's report of the address a load was not given (`missed`,
+    /// learned.hlsl), once a dispatch or a stage of a draw, for a `stops`
+    /// buffer of `slots` slots before its [`MISS_DWORDS`]: the first wave
+    /// that stopped for that takes the flag and writes it, so its two halves
+    /// are one wave's. Nothing for an entry that does not learn.
+    pub(crate) fn report_miss(&self, slots: usize) -> String {
+        if !self.learns {
+            return String::new();
+        }
+        let statuses: String = crate::not_given_stop_slots(self.stops())
+            .iter()
+            .map(|slot| format!("case {}u:\nbreak;\n", slot - FIRST_REASON_SLOT + 1))
+            .collect();
+        // A draw's report does nothing but teach, so an entry FXC compiled,
+        // which has no table, makes none; and it has one a stage, which an
+        // address that could name no commit would take from a wave whose
+        // address does. A dispatch's is logged and names a region too (§12.4
+        // steps 56 and 86).
+        let [only, teaches, end] = match self.writable {
+            true => [""; 3],
+            false => [
+                "#if __SHADER_TARGET_MAJOR >= 6\n",
+                " && missed.y != 0u && (missed.x & 3u) == 0u",
+                "#endif\n",
+            ],
+        };
+        format!(
+            "static const uint STOP_MISS_FLAG = {slots}u;
+
+// Reports what this wave was not given, if that stopped it, once a dispatch
+// or a stage of a draw, after the stop slots.
 void report_miss()
-{
-if (missed_set != 0u)
-{
+{{
+{only}uint not_given = 1u;
+switch (ld(STATUS))
+{{
+default:
+not_given = 0u;
+break;
+{statuses}}}
+if (not_given != 0u && missed_set != 0u{teaches})
+{{
 uint was;
 InterlockedCompareExchange(stops[STOP_MISS_FLAG], 0u, 1u, was);
 if (was == 0u)
-{
+{{
 stops[STOP_MISS_FLAG + 1u] = missed.x;
 stops[STOP_MISS_FLAG + 2u] = missed.y;
+}}
+}}
+{end}}}
+"
+        )
+    }
 }
-}
-}
-";
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

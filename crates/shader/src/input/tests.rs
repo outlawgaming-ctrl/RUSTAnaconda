@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::container::{Evidence, VGPRS_AT};
+use anaconda_rdna::Wave;
 
 /// The VGPR count of the test shaders: room for three entries.
 const VGPRS: u16 = 20;
@@ -711,6 +712,26 @@ fn unsigned_bytes_are_read_as_their_own_format() {
     assert_eq!(fetch_format(R8G8B8A8_UINT), Some(Format::Uint8x4));
 }
 
+/// The formats of step 96: one and four floats, and four half floats, whose
+/// eight bytes count in what a vertex is read for.
+#[test]
+fn one_and_four_floats_and_four_half_floats_are_read() {
+    for (format, read, bytes) in [
+        (R32_FLOAT, Format::Float32 { components: 1 }, 4),
+        (R32G32B32A32_FLOAT, Format::Float32 { components: 4 }, 16),
+        (R16G16B16A16_FLOAT, Format::Float16x4, 8),
+    ] {
+        assert_eq!(fetch_format(format), Some(read), "{format}");
+        let components = u32::from(read.components());
+        assert_eq!(format_shape(format), Some((components, bytes)), "{format}");
+    }
+    let layout = changed(2, |e| e.format = R16G16B16A16_FLOAT);
+    let planned = plan_of(&layout).unwrap();
+    assert_eq!(planned.reads, 24, "eight bytes from 16");
+    let run = planned.executable(&three_record());
+    assert_eq!(run.inputs[2].format, Format::Float16x4);
+}
+
 #[test]
 fn a_used_component_the_format_lacks_is_refused() {
     let layout = changed(1, |e| e.format = R32G32B32_FLOAT);
@@ -837,14 +858,16 @@ const ZERO_V1: u32 = 0x7e02_0280;
 const fn copy_to_v20(n: u32) -> u32 {
     0x7e28_0300 | n
 }
-/// `v_sin_f16_e32 v0, v1`, which the interpreter refuses.
-const HALF_SINE: u32 = 0x7e00_c101;
+/// `v_frexp_mant_f16_e32 v0, v1`, which the interpreter refuses.
+const REFUSED: u32 = 0x7e00_b301;
 /// `s_mov_b64 s[8:9], exec`.
 const READ_EXEC: u32 = 0xbe88_047e;
 /// `s_nop 0`.
 const NOP: u32 = 0xbf80_0000;
 /// `v_fmac_f32_e32 v7, v4, v5`: it adds v7 to the product.
 const FMAC_V7: u32 = 0x560e_0b04;
+/// `v_swap_b32 v4, v7` and `v_swap_b32 v7, v4`: each reads both.
+const SWAPS: [u32; 2] = [0x7e08_cb07, 0x7e0e_cb04];
 /// `v_mov_b32_dpp v20, v4 row_shr:1 row_mask:0xf bank_mask:0xf`: lane 0
 /// of each row keeps v20.
 const DPP_SHIFT: [u32; 2] = [0x7e28_02fa, 0xff01_1104];
@@ -860,6 +883,8 @@ const WRITE_LANE_V1: [u32; 2] = [0xd761_0001, 0x0001_0008];
 const VCCZ_SKIP: u32 = 0xbf86_0001;
 /// `v_interp_p1_f32_e32 v20, v4, attr0.x`: it reads M0.
 const INTERP: u32 = 0xc850_0004;
+/// `v_interp_p1ll_f16 v20, v4, attr0.x`: it reads M0.
+const INTERP_HALF: [u32; 2] = [0xd742_0014, 0x0002_0800];
 /// `s_mov_b32 s8, s0`.
 const READ_S0: u32 = 0xbe88_0300;
 /// `s_mov_b32 s8, s6`.
@@ -877,10 +902,12 @@ const ZERO_S0_PAIR_MISALIGNED: u32 = 0xbe81_0480;
 const ZERO_EXEC_LO: u32 = 0xbefe_0380;
 /// `buffer_load_dword v1, v4, s[8:11], 0 offen`: v1 is written.
 const LOAD_V1: [u32; 2] = [0xe030_1000, 0x8002_0104];
+/// `buffer_store_dword v7, v4, s[8:11], 0 offen`.
+const STORE_V7: [u32; 2] = [0xe070_1000, 0x8002_0704];
 /// `s_cbranch_scc1 65532`, from dword 4 back to dword 1.
 const BACK_TO_1: u32 = 0xbf85_fffc;
-/// `v_sin_f16_e32 v0, s4`, which the interpreter refuses.
-const HALF_SINE_S4: u32 = 0x7e00_c004;
+/// `v_frexp_mant_f16_e32 v0, s4`, which the interpreter refuses.
+const REFUSED_S4: u32 = 0x7e00_b204;
 /// `s_endpgm`.
 const ENDPGM: u32 = 0xbf81_0000;
 
@@ -901,9 +928,11 @@ fn each_scanned_word_is_the_instruction_meant() {
         (JUMP_ONE, "s_branch 1"),
         (ZERO_V1, "v_mov_b32_e32 v1, 0"),
         (copy_to_v20(7), "v_mov_b32_e32 v20, v7"),
-        (HALF_SINE, "v_sin_f16_e32 v0, v1"),
+        (REFUSED, "v_frexp_mant_f16_e32 v0, v1"),
         (READ_EXEC, "s_mov_b64 s[8:9], exec"),
         (FMAC_V7, "v_fmac_f32_e32 v7, v4, v5"),
+        (SWAPS[0], "v_swap_b32 v4, v7"),
+        (SWAPS[1], "v_swap_b32 v7, v4"),
         (VCCZ_SKIP, "s_cbranch_vccz 1"),
         (INTERP, "v_interp_p1_f32_e32 v20, v4, attr0.x"),
         (READ_S0, "s_mov_b32 s8, s0"),
@@ -914,7 +943,7 @@ fn each_scanned_word_is_the_instruction_meant() {
         (ZERO_S0_PAIR_MISALIGNED, "s_mov_b64 s[0:1], 0"),
         (ZERO_EXEC_LO, "s_mov_b32 exec_lo, 0"),
         (BACK_TO_1, "s_cbranch_scc1 65532"),
-        (HALF_SINE_S4, "v_sin_f16_e32 v0, s4"),
+        (REFUSED_S4, "v_frexp_mant_f16_e32 v0, s4"),
     ] {
         let (inst, dwords) = decode_wave(&[word], 0, Wave::Wave64).unwrap();
         assert_eq!((inst.to_string().as_str(), dwords), (text, 1));
@@ -932,6 +961,8 @@ fn each_scanned_word_is_the_instruction_meant() {
         (PERMUTE_FI, "v_permlane16_b32 v20, v4, s8, s9 op_sel:[1,0]"),
         (WRITE_LANE_V1, "v_writelane_b32 v1, s8, 0"),
         (LOAD_V1, "buffer_load_dword v1, v4, s[8:11], 0 offen"),
+        (STORE_V7, "buffer_store_dword v7, v4, s[8:11], 0 offen"),
+        (INTERP_HALF, "v_interp_p1ll_f16 v20, v4, attr0.x"),
     ] {
         let (inst, dwords) = decode_wave(&words, 0, Wave::Wave64).unwrap();
         assert_eq!((inst.to_string().as_str(), dwords), (text, 2));
@@ -945,7 +976,7 @@ fn three_record() -> InputRecord {
 
 /// The scan behind the call of `program`, whose fetch hands back `record`.
 fn scanned(program: &[u32], record: &InputRecord) -> Option<BehindCall> {
-    let cases = crate::emit::reach(&mut crate::emit::Emitter::surveying(program));
+    let cases = crate::emit::reach(&mut crate::emit::Emitter::surveying(program, Wave::Wave64));
     behind_call(&cases, record)
 }
 
@@ -1039,8 +1070,8 @@ fn a_write_on_one_branch_only_leaves_the_read_after_the_join_fetch_reads() {
 
 #[test]
 fn what_stops_every_wave_reads_nothing_and_ends_the_path() {
-    // The refused v_sin reads v1; the read of v7 after it is not reached.
-    let program = [CALL, HALF_SINE, copy_to_v20(7), ENDPGM];
+    // The refused opcode reads v1; the read of v7 after it is not reached.
+    let program = [CALL, REFUSED, copy_to_v20(7), ENDPGM];
     assert_eq!(scan(&program), Ok(()));
 }
 
@@ -1062,8 +1093,10 @@ fn scan_parts(parts: &[&[u32]]) -> Result<(), InputRefusal> {
 }
 
 #[test]
-fn v_fmac_reads_its_destination() {
-    assert_eq!(scan(&[CALL, FMAC_V7, ENDPGM]), fetch_reads(&["v7"]));
+fn v_fmac_and_an_exchange_read_their_destination() {
+    for reads_v7 in [FMAC_V7, SWAPS[0], SWAPS[1]] {
+        assert_eq!(scan(&[CALL, reads_v7, ENDPGM]), fetch_reads(&["v7"]));
+    }
 }
 
 #[test]
@@ -1120,6 +1153,15 @@ fn a_buffer_load_writes_its_data_and_does_not_read_it() {
 }
 
 #[test]
+fn a_buffer_store_reads_its_data_and_its_address_and_writes_neither() {
+    let (inst, name) = decoded(&STORE_V7);
+    for register in [7, 4] {
+        assert!(reads_of(&inst, name).contains(&Reg::Vgpr(register)));
+    }
+    assert!(Written::default().after(&inst, name).regs.is_empty());
+}
+
+#[test]
 fn a_misaligned_tuple_writes_nothing_for_certain() {
     let (inst, name) = decoded(&[ZERO_S0_PAIR_MISALIGNED]);
     let after = Written::default().after(&inst, name);
@@ -1130,8 +1172,8 @@ fn a_misaligned_tuple_writes_nothing_for_certain() {
 fn interpolation_and_an_allocation_request_read_m0() {
     /// `s_sendmsg sendmsg(MSG_GS_ALLOC_REQ)`: it reads M0.
     const ALLOC_REQ: u32 = 0xbf90_0009;
-    for words in [INTERP, ALLOC_REQ] {
-        let (inst, name) = decoded(&[words]);
+    for words in [&[INTERP][..], &INTERP_HALF, &[ALLOC_REQ]] {
+        let (inst, name) = decoded(words);
         assert!(reads_of(&inst, name).contains(&Reg::M0), "{name}");
     }
 }
@@ -1147,10 +1189,10 @@ fn a_loop_bodys_later_write_does_not_count_at_its_head() {
 #[test]
 fn what_stops_every_wave_is_still_looked_at_for_link_read() {
     assert_eq!(
-        scan(&[CALL, HALF_SINE_S4, ENDPGM]),
+        scan(&[CALL, REFUSED_S4, ENDPGM]),
         Err(InputRefusal::LinkRead {
             at: 1,
-            mnemonic: "v_sin_f16_e32",
+            mnemonic: "v_frexp_mant_f16_e32",
         })
     );
 }

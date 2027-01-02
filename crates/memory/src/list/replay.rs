@@ -26,7 +26,7 @@
 //! [`Executed::dispatches_indirect_assumed`]. It is refused by name under
 //! no compute program
 //! ([`Unresolved::ComputeNotBound`]), one that has no entry
-//! ([`Unresolved::ComputeUndescribed`]) or whose group's waves share memory
+//! ([`Unresolved::ComputeUndescribed`]) or whose groups are too large
 //! ([`Unresolved::ComputeGroupShared`]; one of a program the owner named
 //! a partial writer whose writes are not known stales nothing, counted in
 //! [`Executed::group_shared_skipped`], docs/shader-draw-form.md §12.4 step
@@ -66,9 +66,10 @@
 //! C6), and counted [`Executed::draws_mesh_indirect_assumed`]. Whether
 //! the bytes may be read is [`super::indirect::Written`]'s rule, which
 //! replay keeps from the buffer barrier records and the dispatches it
-//! makes or refuses ([`Stale`]): a buffer the CPU writes is read at once,
-//! a fresh one once the host's work so far has run
-//! ([`Executed::indirect_flushes`]). A count of 0 is nothing to draw
+//! makes or refuses ([`Stale`]): a buffer the CPU writes is read at once
+//! (but once the work has run that a made draw's vertices may have stored
+//! it in, which the host alone knows, step 130), a fresh one once the host's
+//! work so far has run ([`Executed::indirect_flushes`]). A count of 0 is nothing to draw
 //! ([`Executed::indirect_empty`]), shown to the host
 //! ([`Host::empty_indirect`]); one from a buffer the CPU writes counts as
 //! assumed ([`Executed::mesh_indirect_empty_assumed`]), since nothing
@@ -139,8 +140,9 @@ use super::barrier::{
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
 };
+use super::query::{Query, Resolve};
 use super::resolve::COMPUTE_GROUPS_MAX;
-use super::table::TableRead;
+use super::table::{TableRead, VIEW_HEAP_INDEX};
 use super::target::{bound_targets, Target, TargetKind};
 use super::{
     draw_refusal, indexed_draw_refusal, u32_at, Bound, Command, ComputeForm, IndexBuffer, MeshGap,
@@ -151,7 +153,7 @@ use super::{
 };
 use anaconda_pipeline::launch::WRITE_SLOT_TABLES;
 use anaconda_pipeline::{TOPOLOGY_RECTANGLE, TOPOLOGY_TRIANGLE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
@@ -211,8 +213,8 @@ pub enum Unresolved {
     /// compiler refuses, a pipeline D3D12 refuses, or a number with no
     /// description.
     PipelineNotMade,
-    /// The host pipeline's entries are still compiling on workers; a draw
-    /// after they are done is made.
+    /// The host pipeline's entries are still compiling on workers, or its
+    /// state is being made there; a draw after both are done is made.
     PipelineCompiling,
     /// A handle names no host view, or a single range of more than one
     /// target, whose later handles only the api side can step to.
@@ -254,9 +256,8 @@ pub enum Unresolved {
     /// A dispatch of a compute program that has no compute entry
     /// ([`super::ComputeForm::Undescribed`], why logged once a program).
     ComputeUndescribed,
-    /// A dispatch of a compute program whose group's waves share memory
-    /// ([`super::ComputeForm::GroupShared`]): the group form is plan step
-    /// C8.
+    /// A dispatch of a compute program whose groups have more threads than
+    /// a compute entry runs together ([`super::ComputeForm::GroupShared`]).
     ComputeGroupShared,
     /// An indirect dispatch (slot 61 with a dispatch argument) whose group
     /// counts were not read: the queue found the argument's bytes outside
@@ -264,8 +265,9 @@ pub enum Unresolved {
     /// (compute replay plan C7).
     ComputeIndirect,
     /// An indirect dispatch whose argument buffer the title's GPU may
-    /// write, by work replay does not order with it: a list copy marked
-    /// it, or no buffer barrier record replay followed opened it
+    /// write, by work replay does not order with it: a list copy or a
+    /// query resolve marked it, or no buffer barrier record replay followed
+    /// opened it
     /// ([`super::indirect::Freshness::Unordered`]).
     ComputeIndirectGpuWritten,
     /// An indirect dispatch whose argument buffer was open for unordered
@@ -281,6 +283,11 @@ pub enum Unresolved {
     /// runs for one ([`groups_in_all`], docs/shader-draw-form.md §12.4 step
     /// 82).
     ComputeGroups,
+    /// A dispatch whose program has a store through a slot that holds a view
+    /// the host made read only ([`read_only_store`], logged once a program
+    /// with the slot). By the program's code: Direct3D takes any descriptor
+    /// in a slot whose store no wave reaches.
+    ComputeStoreReadOnly,
     /// A dispatch whose program's launch rows name a table slot that holds
     /// no view the host made when the queue read it at the execute: a view
     /// of a form not served, a free-list link, or a table not read
@@ -311,10 +318,11 @@ pub enum Unresolved {
     /// root view, or name an SGPR not filled yet
     /// (`list::resolve::launch_sgprs`).
     LaunchSgprs,
-    /// A compute program's launch names the view heap's base (a kind 5
-    /// row) and the list binds no CBV/SRV/UAV heap (slot 32): its SGPR has
-    /// no value (`list::resolve::dispatch_sgprs`, docs/shader-draw-form.md
-    /// §12.4 step 21).
+    /// The launch of a compute program or of a description names the view
+    /// heap's base (a kind 5 row) and the list binds no CBV/SRV/UAV heap
+    /// (slot 32): its SGPR has no value (`list::resolve::dispatch_sgprs`
+    /// and `launch_sgprs`, docs/shader-draw-form.md §12.4 steps 21 and
+    /// 104).
     ViewHeapUnbound,
     /// The root view's address is in no tracked region of title memory,
     /// or its region could not be opened (logged), or holds 2^32 dwords or
@@ -348,8 +356,9 @@ pub enum Unresolved {
     MeshIndirect,
     /// An indirect mesh dispatch whose argument buffer the title's GPU may
     /// write, by work replay does not order with it: a list copy from a
-    /// GPU-written buffer landed in it (on the CPU, before replay), or no
-    /// buffer barrier record replay followed opened it
+    /// GPU-written buffer landed in it (on the CPU, before replay), a query
+    /// resolve names it (written on the CPU, after replay), or no buffer
+    /// barrier record replay followed opened it
     /// ([`super::indirect::Freshness::Unordered`]).
     MeshIndirectGpuWritten,
     /// An indirect mesh dispatch whose argument buffer was open for
@@ -425,6 +434,7 @@ impl Unresolved {
         Unresolved::ComputeIndirectStale,
         Unresolved::ComputeIndirectRange,
         Unresolved::ComputeGroups,
+        Unresolved::ComputeStoreReadOnly,
         Unresolved::ComputeDescriptor,
         Unresolved::Layout,
         Unresolved::Resource,
@@ -682,8 +692,9 @@ pub struct Executed {
     /// writes the fetch (`Hatch::VertexFetchAssumed`, design
     /// vertex-fetch.md F8).
     pub draws_fetch_assumed: u64,
-    /// Made draws whose pixel entry interpolates or runs its pixel's whole
-    /// quad (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6,
+    /// Made draws whose pixel entry interpolates, runs its pixel's whole
+    /// quad or is marked for waves of 32 lanes
+    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6,
     /// §11.7).
     pub draws_interpolation_assumed: u64,
     /// Made draws of a rectangle pipeline whose stream asks for culling
@@ -698,10 +709,19 @@ pub struct Executed {
     /// (`Hatch::TextureLoadAssumed`, docs/shader-draw-form.md §12.4 step
     /// 89).
     pub draws_loaded: u64,
-    /// Made draws whose pixel entry reads an image it was given by an
-    /// `image_sample` (`Hatch::SampleFootprintAssumed`,
-    /// docs/shader-draw-form.md §11.10).
+    /// Made draws that read an image they were given by a sample that picks
+    /// its levels (`Hatch::SampleFootprintAssumed`, docs/shader-draw-form.md
+    /// §11.10).
     pub draws_footprint_assumed: u64,
+    /// Made draws whose pixel entry stores to an image under a depth or
+    /// stencil test that may reject its pixel
+    /// (`Hatch::PixelStoreDepthAssumed`, docs/shader-draw-form.md §12.4
+    /// step 124).
+    pub draws_store_depth_assumed: u64,
+    /// Made draws whose vertex entry was given a region of title memory to
+    /// write (`Hatch::VertexStoreAssumed`, docs/shader-draw-form.md §12.4
+    /// step 130).
+    pub draws_vertex_store_assumed: u64,
     /// Made mesh draws, whose waves are launched by assumed launch facts
     /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
     pub draws_mesh_launch_assumed: u64,
@@ -724,6 +744,10 @@ pub struct Executed {
     /// `Hatch::ScalarLoadPastBoundZero`, docs/shader-draw-form.md §12.4
     /// step 32).
     pub dispatches_past_bound_zero: u64,
+    /// Made dispatches of a program that holds an instruction whose result is
+    /// not established (`MadeDispatch::approximate`,
+    /// `Hatch::ShaderApproximate`, docs/shader-draw-form.md §12.4 step 131).
+    pub dispatches_approximate: u64,
     /// Made dispatches of a program whose entry runs LDS instructions on
     /// an LDS of the assumed size (`MadeDispatch::lds_assumed`,
     /// `Hatch::LdsSizeAssumed`, docs/shader-draw-form.md §12.4 step 35).
@@ -736,6 +760,10 @@ pub struct Executed {
     /// (`MadeDispatch::loaded`, `Hatch::TextureLoadAssumed`,
     /// docs/shader-draw-form.md §12.4 step 89).
     pub dispatches_loaded: u64,
+    /// Made dispatches that read an image by a sample that picks its levels
+    /// (`MadeDispatch::footprint_assumed`, `Hatch::SampleFootprintAssumed`,
+    /// docs/shader-draw-form.md §12.4 step 98).
+    pub dispatches_footprint_assumed: u64,
     /// Indirect draws and dispatches whose count read 0 in x, y or z, from
     /// a buffer the CPU writes or one read fresh: D3D12 runs nothing for
     /// them, so they are neither made nor refused.
@@ -775,7 +803,8 @@ pub struct Executed {
     /// 28). Kept after a host failure: the skip happened.
     pub group_shared_skipped: u64,
     /// Times the host submitted its work so far and waited for it to run,
-    /// so a fresh indirect argument could be read on the CPU
+    /// so an indirect argument that work may have written could be read on
+    /// the CPU
     /// (`Hatch::IndirectFlush`, compute replay plan C6). Counted after a
     /// host failure too: the wait happened.
     pub indirect_flushes: u64,
@@ -787,8 +816,10 @@ pub struct Executed {
     /// step 61), reported with the next execute as `stops_reached` is.
     pub step_limits_hit: u64,
     /// Named table slots the made dispatches passed over with no region,
-    /// their buffer in no held commit (`Hatch::SlotInNoCommitPassedOver`,
-    /// docs/shader-draw-form.md §12.4 step 48).
+    /// their buffer in no held commit, and those of the made draws given a
+    /// list of regions whose buffer it does not hold to its end
+    /// (`Hatch::SlotInNoCommitPassedOver`, docs/shader-draw-form.md §12.4
+    /// steps 48, 86 and 93).
     pub slots_in_no_commit: u64,
     /// View heap records of made dispatches, over held memory, whose
     /// buffer was given regions for part of its span or none of it
@@ -802,16 +833,17 @@ pub struct Executed {
     /// buffer: no host record there, not read, past the records read, or
     /// a base in no held commit (§12.4 step 52).
     pub heap_records_not_given: u64,
-    /// Made dispatches on a wide compute entry whose stop reported an
-    /// address whose held commit was learned for their program
-    /// (`Hatch::RegionLearnedFromStop`, docs/shader-draw-form.md §12.4
-    /// step 56), reported with the next execute as `stops_reached` is.
+    /// Made dispatches on a wide compute entry, and stages of made draws,
+    /// whose stop reported an address whose held commit was learned for
+    /// their program or for every draw (`Hatch::RegionLearnedFromStop`,
+    /// docs/shader-draw-form.md §12.4 steps 56 and 134), reported with the
+    /// next execute as `stops_reached` is.
     pub regions_learned_from_stop: u64,
-    /// Title regions that draws read kept in system RAM since the last
-    /// execute, with `ANACONDA_VRAM_TWINS` on, for the card's budget or a
-    /// refused buffer (`Hatch::TwinSpilled`, docs/shader-draw-form.md
-    /// §12.4 step 67.5). Kept after a host failure: decided at a use, not
-    /// by the work.
+    /// Title regions that draws, or dispatches' tables of learned commits,
+    /// read, kept in system RAM since the last execute, with
+    /// `ANACONDA_VRAM_TWINS` on, for the card's budget or a refused buffer
+    /// (`Hatch::TwinSpilled`, docs/shader-draw-form.md §12.4 step 67.5).
+    /// Kept after a host failure: decided at a use, not by the work.
     pub twins_spilled: u64,
     /// As [`Self::twins_spilled`], for regions the OS does not
     /// write-watch (`Hatch::TwinNotWatched`).
@@ -864,6 +896,13 @@ pub struct Executed {
     /// Indirect mesh dispatches not made, by reason, as
     /// [`Self::mesh_direct_refused`].
     pub mesh_indirect_refused: Tally,
+    /// The results of the queries the title resolved (slot 30).
+    pub query_results: u64,
+    /// The results of [`Self::query_results`] the host does not know and
+    /// writes as [`super::query::UNKNOWN_SAMPLES`]
+    /// (`Hatch::QueryResultUnknown`, docs/shader-draw-form.md §12.4 step
+    /// 126).
+    pub query_results_unknown: u64,
 }
 
 impl Executed {
@@ -916,6 +955,8 @@ impl Executed {
                 self.draws_placeholder += u64::from(made.placeholder);
                 self.draws_loaded += u64::from(made.loaded);
                 self.draws_footprint_assumed += u64::from(made.footprint_assumed);
+                self.draws_store_depth_assumed += u64::from(made.store_depth_assumed);
+                self.draws_vertex_store_assumed += u64::from(made.vertex_store_assumed);
                 self.draws_mesh_launch_assumed += u64::from(made.mesh_launch_assumed);
                 self.draws_mesh_indirect_assumed += u64::from(made.mesh_indirect_assumed);
             }
@@ -941,14 +982,29 @@ impl Executed {
         }
     }
 
+    /// Draws so far that may leave out some of the title's: each refused,
+    /// each indirect count of 0 assumed to be the CPU's, which draws
+    /// nothing and is not refused, and each indirect argument read past
+    /// work that may have written it. Compute's reads are in it too: they
+    /// only leave more query results not known (docs/shader-draw-form.md
+    /// §12.4 step 126).
+    fn draws_in_doubt(&self) -> u64 {
+        self.draws_refused.total()
+            + self.mesh_indirect_empty_assumed
+            + self.partial_writer_reads
+            + self.unseen_past_unknown_reads
+            + self.seen_past_unknown_reads
+    }
+
     /// These counts after the host failed to submit its work or to see it
     /// finish: what it recorded is not shown to have been made (the GPU
     /// may have run some of it), so every made draw, clear and dispatch is
     /// counted refused for [`Unresolved::Host`], and none waited, approximated,
     /// drew a placeholder or a loaded texture, sampled by an assumed
     /// footprint, launched a mesh wave, read an indirect count, assumed a
-    /// depth pyramid or reached a stop.
+    /// depth pyramid or reached a stop. No query result of it is known.
     pub fn host_failed(mut self) -> Executed {
+        self.query_results_unknown = self.query_results;
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
         self.clears_refused
@@ -979,14 +1035,18 @@ impl Executed {
         self.draws_placeholder = 0;
         self.draws_loaded = 0;
         self.draws_footprint_assumed = 0;
+        self.draws_store_depth_assumed = 0;
+        self.draws_vertex_store_assumed = 0;
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
         self.dispatches_indirect_assumed = 0;
         self.dispatches_depth_assumed = 0;
         self.dispatches_past_bound_zero = 0;
+        self.dispatches_approximate = 0;
         self.dispatches_lds_assumed = 0;
         self.dispatches_placeholder = 0;
         self.dispatches_loaded = 0;
+        self.dispatches_footprint_assumed = 0;
         self.stops_reached = 0;
         self.step_limits_hit = 0;
         self.slots_in_no_commit = 0;
@@ -1033,6 +1093,10 @@ pub struct Bindings {
     pub targets: Vec<Target>,
     /// The depth target, `None` for none.
     pub depth: Option<Target>,
+    /// The CBV/SRV/UAV heap the list bound (slot 32), as
+    /// [`ComputeDispatch::view_heap`] (docs/shader-draw-form.md §12.4 step
+    /// 104).
+    pub view_heap: Option<super::ViewHeap>,
 }
 
 impl Bindings {
@@ -1298,7 +1362,8 @@ pub struct Made {
     pub approximate: bool,
     /// Whether its vertex entry fetches its inputs.
     pub fetch_assumed: bool,
-    /// Whether its pixel entry interpolates or runs its pixel's whole quad.
+    /// Whether its pixel entry interpolates, runs its pixel's whole quad or
+    /// is marked for waves of 32 lanes.
     pub interpolation_assumed: bool,
     /// Whether its targets' earlier contents count and the host does not
     /// carry them.
@@ -1306,9 +1371,15 @@ pub struct Made {
     /// Whether it read a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`).
     pub loaded: bool,
-    /// Whether its pixel entry reads an image it was given by an
-    /// `image_sample` (`Hatch::SampleFootprintAssumed`).
+    /// Whether it reads an image it was given by a sample that picks its
+    /// levels (`Hatch::SampleFootprintAssumed`).
     pub footprint_assumed: bool,
+    /// Whether its pixel entry stores to an image under a depth or stencil
+    /// test that may reject its pixel (`Hatch::PixelStoreDepthAssumed`).
+    pub store_depth_assumed: bool,
+    /// Whether its vertex entry was given a region of title memory to write
+    /// (`Hatch::VertexStoreAssumed`).
+    pub vertex_store_assumed: bool,
     /// Whether it is a mesh draw, whose waves are launched by assumed
     /// launch facts (`Hatch::MeshLaunchAssumed`).
     pub mesh_launch_assumed: bool,
@@ -1329,6 +1400,9 @@ pub struct MadeDispatch {
     /// dword wholly past the bound (`Hatch::ScalarLoadPastBoundZero`, step
     /// 32).
     pub past_bound_zero: bool,
+    /// Whether it holds an instruction whose result is not established
+    /// (`Hatch::ShaderApproximate`, step 131).
+    pub approximate: bool,
     /// Whether it runs LDS instructions on an LDS of the assumed size
     /// (`Hatch::LdsSizeAssumed`, step 35).
     pub lds_assumed: bool,
@@ -1338,6 +1412,9 @@ pub struct MadeDispatch {
     /// Whether it read a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`, step 89).
     pub loaded: bool,
+    /// Whether a sample that picks its levels reads an image it was given
+    /// (`Hatch::SampleFootprintAssumed`, step 98).
+    pub footprint_assumed: bool,
 }
 
 /// Where a dispatch's group counts come from.
@@ -1448,7 +1525,21 @@ impl fmt::Display for Dispatch<'_> {
             tables_said(&self.bound.compute_tables),
             constants_said(self.constants()),
             tables_read_said(self.recording, self.index)
-        )
+        )?;
+        let store = (self.why == Unresolved::ComputeStoreReadOnly)
+            .then(|| read_only_store((self.recording, self.index), self.bound));
+        match store.flatten() {
+            Some((VIEW_HEAP_INDEX, slot)) => {
+                write!(f, ", a store through the view heap's read-only slot {slot}")
+            }
+            Some((table, slot)) => {
+                write!(
+                    f,
+                    ", a store through root table {table}'s read-only slot {slot}"
+                )
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -1457,26 +1548,38 @@ impl fmt::Display for Dispatch<'_> {
 pub const DISPATCHES_LOGGED_EACH: u32 = 8;
 
 /// How many dispatches of each compute program a host logged, so that it
-/// logs each program's first [`DISPATCHES_LOGGED_EACH`] and no more.
+/// logs each program's first [`DISPATCHES_LOGGED_EACH`] and no more, but for
+/// its first refused as [`Unresolved::ComputeStoreReadOnly`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct FirstDispatches(BTreeMap<Option<usize>, u32>);
+pub struct FirstDispatches {
+    logged: BTreeMap<Option<usize>, u32>,
+    /// The programs whose first dispatch refused so was logged.
+    read_only_stores: BTreeSet<Option<usize>>,
+}
 
 impl FirstDispatches {
     /// None logged yet.
     pub const fn new() -> FirstDispatches {
-        FirstDispatches(BTreeMap::new())
+        FirstDispatches {
+            logged: BTreeMap::new(),
+            read_only_stores: BTreeSet::new(),
+        }
     }
 
-    /// Whether `dispatch` is one of its program's first; counted when it
-    /// is.
+    /// Whether `dispatch` is one of its program's first, or its first
+    /// refused for a read-only store; counted when it is.
     pub fn take(&mut self, dispatch: &Dispatch) -> bool {
-        self.take_program(dispatch.program())
+        let program = dispatch.program();
+        // A table's views change, so this reason can come after the first.
+        let first_store = dispatch.why == Unresolved::ComputeStoreReadOnly
+            && self.read_only_stores.insert(program);
+        self.take_program(program) || first_store
     }
 
     /// Whether a dispatch of `program` is one of its first; counted when
     /// it is.
     pub fn take_program(&mut self, program: Option<usize>) -> bool {
-        let logged = self.0.entry(program).or_default();
+        let logged = self.logged.entry(program).or_default();
         let first = *logged < DISPATCHES_LOGGED_EACH;
         *logged += u32::from(first);
         first
@@ -1484,7 +1587,7 @@ impl FirstDispatches {
 
     /// Whether `program` has had its first dispatches.
     pub fn full(&self, program: Option<usize>) -> bool {
-        self.0
+        self.logged
             .get(&program)
             .is_some_and(|&logged| logged >= DISPATCHES_LOGGED_EACH)
     }
@@ -1780,7 +1883,9 @@ pub trait Host {
     fn staled_every_open(&mut self, _program: Option<usize>, _why: Unresolved) {}
     /// Reads the three u32 group counts at title address `at`, on the
     /// CPU: when `after_work`, only once the work it made so far has run
-    /// (compute replay plan C6). By default it reads nothing and refuses
+    /// (compute replay plan C6), and whatever `after_work` says, once a draw
+    /// has run whose vertices may have stored there, as replay does not
+    /// follow those ([`Made::vertex_store_assumed`]). By default it reads nothing and refuses
     /// as [`Unresolved::Host`].
     fn read_argument(&mut self, _at: u64, _after_work: bool) -> Result<ArgumentRead, Unresolved> {
         Err(Unresolved::Host)
@@ -1812,6 +1917,20 @@ pub trait Host {
     /// and what became of it: a host may log the first ones
     /// (docs/shader-draw-form.md §12.4 step 49).
     fn mesh_read(&mut self, _read: &MeshRead) {}
+    /// Counts in `query`, which is not open, the samples the draws from
+    /// here on pass.
+    fn begin_query(&mut self, _query: Query) {}
+    /// Ends `query`, `whole` when every draw since its begin was made and
+    /// none may have read an old count; otherwise its result is not known.
+    /// One not open has none.
+    fn end_query(&mut self, _query: Query, _whole: bool) {}
+    /// Keeps which host queries hold the results `resolve` names, as they
+    /// are at this command, to be read once the work has run
+    /// ([`GpuMemory::query_results`](crate::GpuMemory::query_results)), and
+    /// says how many are not known. By default none is.
+    fn resolve_queries(&mut self, resolve: &Resolve) -> u64 {
+        resolve.count.into()
+    }
 }
 
 /// An indirect mesh dispatch whose count read an x not 0, and what became
@@ -1823,6 +1942,9 @@ pub struct MeshRead {
     pub at: u64,
     /// The counts x, y and z, as read.
     pub counts: [u32; 3],
+    /// Whether they were read once the host's work before had run, as it
+    /// wrote their buffer, and not where the CPU left them (step 123).
+    pub after_work: bool,
     /// The description of the mesh pipeline bound, `None` when none is.
     pub description: Option<usize>,
     /// Drawn (`true`), nothing to draw for a count of 0 in y or z
@@ -1835,8 +1957,13 @@ impl fmt::Display for MeshRead {
         let [x, y, z] = self.counts;
         write!(
             f,
-            "indirect mesh read at {:#x}: counts [{x}, {y}, {z}], ",
-            self.at
+            "indirect mesh read at {:#x}{}: counts [{x}, {y}, {z}], ",
+            self.at,
+            if self.after_work {
+                " after GPU work"
+            } else {
+                ""
+            }
         )?;
         match self.description {
             Some(description) => write!(f, "description {description}, ")?,
@@ -1951,6 +2078,8 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         let mut since_mesh = 0;
         // The work of the call that marked the list has been counted.
         let mut unrecorded = false;
+        // The open queries, with the draws in doubt when each began.
+        let mut queries: BTreeMap<Query, u64> = BTreeMap::new();
         for (index, &command) in recording.commands().iter().enumerate() {
             let mark = recording.marked_before(index);
             let marked = mark.is_some();
@@ -1975,7 +2104,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     }
                 }
                 // It stales nothing, as a refused direct draw does not:
-                // replay follows the buffer writes of dispatches only.
+                // what its vertices would have stored is not known here.
                 Command::DrawIndirect { .. } => {
                     executed.draws_refused.add(Unresolved::DrawIndirect)
                 }
@@ -2010,10 +2139,12 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                             made.map(|_| true)
                         }
                     });
-                    if let Some((at, counts)) = seen.filter(|&(_, counts)| counts[0] != 0) {
+                    let drawing = seen.filter(|&(_, counts, _)| counts[0] != 0);
+                    if let Some((at, counts, after_work)) = drawing {
                         host.mesh_read(&MeshRead {
                             at,
                             counts,
+                            after_work,
                             description,
                             outcome,
                         });
@@ -2156,6 +2287,23 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     stale.buffers.lose();
                 }
                 Command::SampleMask(mask) if mask != SAMPLE_MASK_ALL => keep_sample_mask(mask),
+                Command::BeginQuery(query) => {
+                    let in_doubt = executed.draws_in_doubt();
+                    if queries.insert(query, in_doubt).is_some() {
+                        host.end_query(query, false);
+                    }
+                    host.begin_query(query);
+                }
+                // The call a mark stands for may have been a draw.
+                Command::EndQuery(query) => {
+                    let in_doubt = Some(executed.draws_in_doubt());
+                    let whole = queries.remove(&query) == in_doubt && !marked;
+                    host.end_query(query, whole);
+                }
+                Command::ResolveQueries(resolve) => {
+                    executed.query_results += u64::from(resolve.count);
+                    executed.query_results_unknown += host.resolve_queries(&resolve);
+                }
                 _ => {}
             }
             if matches!(
@@ -2165,6 +2313,11 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 since_mesh = index + 1;
             }
             bound.apply(command);
+        }
+        // D3D12 ends a query in its list: the next list's draws are not
+        // in it.
+        for query in queries.into_keys() {
+            host.end_query(query, false);
         }
         // A mark after the last command.
         let end = recording.commands().len();
@@ -2247,9 +2400,11 @@ fn dispatch(
             executed.dispatches_indirect_assumed += u64::from(indirect);
             executed.dispatches_depth_assumed += u64::from(made.depth_assumed);
             executed.dispatches_past_bound_zero += u64::from(made.past_bound_zero);
+            executed.dispatches_approximate += u64::from(made.approximate);
             executed.dispatches_lds_assumed += u64::from(made.lds_assumed);
             executed.dispatches_placeholder += u64::from(made.placeholder);
             executed.dispatches_loaded += u64::from(made.loaded);
+            executed.dispatches_footprint_assumed += u64::from(made.footprint_assumed);
             // A stopped wave writes part of what its program may: the
             // refused dispatch's rule (§12.4 step 29).
             let writes = writes_named((recording, index), bound, false);
@@ -2265,8 +2420,8 @@ fn dispatch(
 /// The number of the compute program `bound` holds (compute replay plan
 /// C3), or why a dispatch under it cannot be decoded: none bound
 /// ([`Unresolved::ComputeNotBound`]), one that has no entry
-/// ([`Unresolved::ComputeUndescribed`]), one whose group's waves share
-/// memory ([`Unresolved::ComputeGroupShared`]).
+/// ([`Unresolved::ComputeUndescribed`]), one whose groups are too large
+/// ([`Unresolved::ComputeGroupShared`]).
 fn compute_program(bound: &Bound) -> Result<usize, Unresolved> {
     let compute = bound.compute.ok_or(Unresolved::ComputeNotBound)?;
     match compute.form {
@@ -2287,9 +2442,10 @@ pub fn groups_in_all([x, y, z]: [u32; 3]) -> Option<u32> {
 /// holds in `recording` (compute replay plan C3), or the first reason it
 /// cannot be decoded: too many groups in all ([`Unresolved::ComputeGroups`]),
 /// then a root constants span the recording does not hold whole
-/// ([`Unresolved::Payload`]). The groups are handed on as given: slot 14
-/// recorded only counts D3D12 takes, and an indirect count past them is
-/// refused when read.
+/// ([`Unresolved::Payload`]), then a store through a read-only view
+/// ([`Unresolved::ComputeStoreReadOnly`]). The groups are handed on as given:
+/// slot 14 recorded only counts D3D12 takes, and an indirect count past them
+/// is refused when read.
 fn decode_dispatch<'a>(
     (recording, index): (&'a Recording, usize),
     bound: &Bound,
@@ -2298,6 +2454,9 @@ fn decode_dispatch<'a>(
 ) -> Result<ComputeDispatch<'a>, Unresolved> {
     groups_in_all(groups).ok_or(Unresolved::ComputeGroups)?;
     let constants = root_constants(recording, &bound.compute_constants)?;
+    if read_only_store((recording, index), bound).is_some() {
+        return Err(Unresolved::ComputeStoreReadOnly);
+    }
     Ok(ComputeDispatch {
         program,
         root_signature: bound.compute_root_signature,
@@ -2306,6 +2465,22 @@ fn decode_dispatch<'a>(
         groups,
         tables_read: recording.dispatch_tables(index).unwrap_or_default(),
         view_heap: bound.view_heap,
+    })
+}
+
+/// The first slot, after its table's [`TableRead::index`], that holds a view
+/// the host made read only ([`TableRead::read_only_in`]) and that the program
+/// `bound` holds is known to store through, of the tables read for the
+/// dispatch at command `index` of `recording`. Direct3D has no such store,
+/// and no program run 334 logged has one. One whose stores its tables do not
+/// name gives none: it is taken to write every open buffer.
+fn read_only_store((recording, index): (&Recording, usize), bound: &Bound) -> Option<(u32, u16)> {
+    let named = |writes| matches!(writes, ProgramWrites::Named | ProgramWrites::Partly);
+    let compute = bound.compute.filter(|compute| named(compute.writes))?;
+    let slots = recording.program_slots(compute.program)?;
+    recording.dispatch_tables(index)?.iter().find_map(|table| {
+        let stored = compute.write_slots_of(Some(slots), table.index);
+        Some((table.index, table.read_only_in(stored)?))
     })
 }
 
@@ -2341,6 +2516,8 @@ fn refuse_dispatch(
 /// under the state `bound` holds, may have written
 /// (docs/shader-draw-form.md §12.4 step 18): unknown after a mark, when a
 /// slot it names holds no host record ([`Unresolved::ComputeDescriptor`]),
+/// when it stores through a view its tables do not name as written
+/// ([`Unresolved::ComputeStoreReadOnly`]),
 /// under no program or one whose writes are not named by its tables
 /// ([`ProgramWrites::Unknown`]), under one whose launch names the view
 /// heap when none is bound, or when a table bound for it (the view heap's
@@ -2364,7 +2541,10 @@ fn refused_writes(
             ProgramWrites::Partly | ProgramWrites::PartlyUnknown
         )
     });
-    let unknown = matches!(why, Unresolved::Marked | Unresolved::ComputeDescriptor);
+    let unknown = matches!(
+        why,
+        Unresolved::Marked | Unresolved::ComputeDescriptor | Unresolved::ComputeStoreReadOnly
+    );
     match writes_named((recording, index), bound, unknown) {
         Writes::Unknown(_) if accepted && why == Unresolved::ComputeGroupShared => Writes::Skipped,
         writes => writes,
@@ -2467,6 +2647,10 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
     range: Unresolved::ComputeIndirectRange,
 };
 
+/// Group counts as [`indirect_counts`] read them: where, the counts, and
+/// whether after GPU work.
+type CountsSeen = (u64, [u32; 3], bool);
+
 /// The group counts of the indirect dispatch at command `index` of
 /// `recording`, read by `host` in command order (compute replay plan C6):
 /// `None` when a count is 0, so nothing runs, counted in `executed` and
@@ -2481,12 +2665,12 @@ const COMPUTE_INDIRECT_NAMES: IndirectNames = IndirectNames {
 /// `executed`. Each refusal but the host's is shown to `host`, with where
 /// the argument lies; a stale one with its first staler, and a mesh one
 /// with the description of the mesh pipeline it draws with, `mesh`. Groups in y or z are left to the
-/// direct dispatch's rule. The counts read, and where, are kept in
-/// `seen`, whatever became of them.
+/// direct dispatch's rule. The counts read are kept in `seen`, whatever
+/// became of them.
 fn indirect_counts(
     (recording, index): (&Recording, usize),
     names: &IndirectNames,
-    (mesh, seen): (Option<usize>, &mut Option<(u64, [u32; 3])>),
+    (mesh, seen): (Option<usize>, &mut Option<CountsSeen>),
     written: &mut Written,
     host: &mut dyn Host,
     executed: &mut Executed,
@@ -2518,7 +2702,7 @@ fn indirect_counts(
             }
         }
         let counts = read.counts.ok_or(names.not_read)?;
-        *seen = Some((argument.at, counts));
+        *seen = Some((argument.at, counts, after_work || read.waited));
         // The read goes ahead, past a writer replay did not make.
         executed.partial_writer_reads += u64::from(freshness == Freshness::Partial);
         executed.unseen_past_unknown_reads += u64::from(written.unseen_past_unknown(&argument));
@@ -2541,8 +2725,10 @@ fn indirect_counts(
 
 /// Counts in `executed` one indirect dispatch of `kind` whose count at
 /// `at` read 0, and shows it to `host`. A 0 read `after_work` is the
-/// title's GPU's, as replayed; one read at once rests on the assumption
-/// that the CPU wrote it, and counts with that kind's assumed hatch.
+/// title's GPU's, as replayed; one in a buffer nothing marked GPU-written
+/// rests on the assumption that the CPU wrote it, and counts with that
+/// kind's assumed hatch, whether the host waited for a draw that stored near
+/// it or not.
 fn empty(
     kind: IndirectKind,
     at: u64,
@@ -2888,6 +3074,7 @@ fn decode_bindings<T>(
         depth_bounds: bound.depth_bounds.map(|b| b.map(f32::from_bits)),
         targets: render,
         depth,
+        view_heap: bound.view_heap,
     };
     Ok((bindings, topology))
 }
@@ -3061,7 +3248,7 @@ mod tests {
     use super::super::barrier::tests::record;
     use super::super::fixtures::{compute, indexed, le};
     use super::super::resolve::dispatch_sgprs;
-    use super::super::table::{named_view, VIEW_HEAP_INDEX};
+    use super::super::table::named_view;
     use super::super::target::fixture::{
         depth_desc, entry, render_target_desc, texture_desc, COLOR_FORMAT, DEPTH_FORMAT,
     };
@@ -3282,6 +3469,9 @@ mod tests {
         /// Whether each dispatch it makes stops, in order; past its end,
         /// none does.
         stop_answers: Vec<bool>,
+        /// Whether it waits before each argument it reads, as after a draw
+        /// whose vertices may have stored there.
+        stored: bool,
         /// Dispatches it made.
         made_dispatches: usize,
         /// Each indirect dispatch shown refused for its argument.
@@ -3313,9 +3503,25 @@ mod tests {
         /// What it refuses a dispatch for with no `dispatch_map`:
         /// [`Unresolved::Compute`] when `None`.
         dispatch_refused: Option<Unresolved>,
+        /// Each query begun (`None`) or ended, whole or not, in order.
+        queries: Vec<(Query, Option<bool>)>,
+        /// How many results of each resolve it knows.
+        known_results: u64,
     }
 
     impl Host for Fake {
+        fn begin_query(&mut self, query: Query) {
+            self.queries.push((query, None));
+        }
+
+        fn end_query(&mut self, query: Query, whole: bool) {
+            self.queries.push((query, Some(whole)));
+        }
+
+        fn resolve_queries(&mut self, resolve: &Resolve) -> u64 {
+            u64::from(resolve.count) - self.known_results
+        }
+
         fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
             self.calls.push("draw");
             self.draws.push(draw.clone());
@@ -3361,7 +3567,7 @@ mod tests {
 
         fn read_argument(&mut self, at: u64, after_work: bool) -> Result<ArgumentRead, Unresolved> {
             self.reads.push((at, after_work));
-            let waited = after_work && !self.unwaited.is_empty();
+            let waited = self.stored || after_work && !self.unwaited.is_empty();
             let stopped = if waited {
                 std::mem::take(&mut self.unwaited)
             } else {
@@ -3455,6 +3661,158 @@ mod tests {
             .iter()
             .find(|&&why| executed.draws_refused.of(why) == 1)
             .unwrap()
+    }
+
+    const fn query(index: u32) -> Query {
+        Query {
+            heap: 0x9000,
+            index,
+        }
+    }
+
+    const QUERIES: [Query; 2] = [query(0), query(1)];
+
+    /// Whether each query of a list of `commands`, of which command `mark`
+    /// is a call not recorded, is ended whole, in order, when the host
+    /// answers its draws with `answers`.
+    fn ended(
+        commands: &[Command],
+        mark: Option<usize>,
+        answers: Vec<Result<Made, Unresolved>>,
+    ) -> Vec<(Query, bool)> {
+        let mut r = bound();
+        for (n, &command) in commands.iter().enumerate() {
+            if mark == Some(n) {
+                r.mark(UNSERVED);
+            } else {
+                r.push(command);
+            }
+        }
+        // A second list, whose draws are in none of them.
+        let other = drawn(|_| Vec::new());
+        let mut host = Fake {
+            draw_answers: answers,
+            ..Fake::default()
+        };
+        replay(&[&r, &other], &mut host);
+        let ends = host.queries.iter();
+        ends.filter_map(|&(q, whole)| Some((q, whole?))).collect()
+    }
+
+    #[test]
+    fn a_query_is_whole_when_each_of_its_draws_was_made() {
+        let [q, p] = QUERIES;
+        let (begin, end) = (Command::BeginQuery(q), Command::EndQuery(q));
+        let one = [begin, DRAW, end];
+        assert_eq!(ended(&one, None, vec![]), [(q, true)]);
+        assert_eq!(ended(&[begin, end], None, vec![]), [(q, true)]);
+        let refused = Err(Unresolved::Pipeline);
+        assert_eq!(ended(&one, None, vec![refused]), [(q, false)]);
+        // A draw refused before the begin or after the end is not its.
+        let around = [DRAW, begin, DRAW, end, DRAW];
+        let made = Ok(Made::default());
+        assert_eq!(
+            ended(&around, None, vec![refused, made, refused]),
+            [(q, true)]
+        );
+        // Overlapping: only the one open at the refused draw.
+        let both = [
+            begin,
+            DRAW,
+            Command::BeginQuery(p),
+            DRAW,
+            Command::EndQuery(p),
+            end,
+        ];
+        assert_eq!(
+            ended(&both, None, vec![refused]),
+            [(p, true), (q, false)],
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn a_query_over_a_count_that_may_be_old_is_not_whole() {
+        let [q, _] = QUERIES;
+        // Whether a query over one mesh dispatch that reads `counts`, in a
+        // buffer `writer` marked, is ended whole after the list `before`.
+        let whole = |before: &Recording, writer, counts| {
+            let mut asked = mesh_bound();
+            asked.push(Command::BeginQuery(q));
+            push_indirect(&mut asked, Some(writer));
+            asked.push(Command::EndQuery(q));
+            let mut host = Fake {
+                dispatch_map: Some(stage_map(&[])),
+                ..holding(counts)
+            };
+            let executed = replay(&[before, &asked], &mut host);
+            assert_eq!(executed.draws_refused.total(), 0);
+            host.queries[1].1.unwrap()
+        };
+        let (none, some) = ([0, 1, 1], [6, 1, 1]);
+        // The 0 a made dispatch wrote is the title's.
+        let written = written_then_read();
+        assert!(whole(&written, Writer::Barrier, none));
+        // One in a buffer no barrier marked is only assumed the CPU's.
+        assert!(!whole(&written, Writer::Cpu, none));
+        assert!(whole(&written, Writer::Cpu, some), "its groups are drawn");
+        // Work whose writes are not known ran while the buffer was open.
+        let past = marked_while_open(MESH_BUFFER);
+        assert!(!whole(&past, Writer::Barrier, none));
+        assert!(!whole(&past, Writer::Unseen, some), "its view not seen");
+        // A refused dispatch wrote part of the buffer.
+        let partial = writer(ComputeForm::GroupShared, ProgramWrites::Partly);
+        let (mut partly, dispatch) = mesh_written_through(partial);
+        let read = super::super::table::TableRead::naming(0, 0xabc0, Some(vec![MESH_BUFFER]));
+        partly.set_dispatch_tables(vec![(dispatch, vec![read])]);
+        assert!(!whole(&partly, Writer::Barrier, none));
+    }
+
+    #[test]
+    fn a_query_is_not_whole_past_a_mark_or_without_both_its_ends() {
+        let [q, _] = QUERIES;
+        let (begin, end) = (Command::BeginQuery(q), Command::EndQuery(q));
+        // The call not recorded may have been a draw in it.
+        assert_eq!(ended(&[begin, DRAW, end], Some(1), vec![]), [(q, false)]);
+        assert_eq!(ended(&[begin, end, DRAW], Some(2), vec![]), [(q, true)]);
+        assert_eq!(ended(&[DRAW, end], None, vec![]), [(q, false)]);
+        // Begun again, and never ended: each ended before the next begin
+        // or the next list.
+        assert_eq!(ended(&[begin, DRAW, begin, end], None, vec![]), {
+            [(q, false), (q, true)]
+        });
+        let mut r = bound();
+        r.push(begin);
+        let mut host = Fake::default();
+        replay(&[&r, &drawn(|_| vec![begin, end])], &mut host);
+        let want = [None, Some(false), None, Some(true)].map(|end| (q, end));
+        assert_eq!(host.queries, want);
+    }
+
+    #[test]
+    fn resolved_results_are_counted_and_none_is_known_after_a_host_failure() {
+        let mut r = Recording::new();
+        // Also after a mark: a resolve reads no bound state.
+        r.mark(UNSERVED);
+        let resolve = |count| {
+            Command::ResolveQueries(Resolve {
+                first: QUERIES[0],
+                count,
+                buffer: 0x1000,
+                at: 0x2000,
+            })
+        };
+        r.push(resolve(3));
+        r.push(resolve(2));
+        let counts = |e: Executed| (e.query_results, e.query_results_unknown);
+        let mut host = Fake {
+            known_results: 1,
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(counts(executed), (5, 3));
+        assert_eq!(counts(executed.host_failed()), (5, 5));
+        assert_eq!(counts(refuse_all(&[&r])), (5, 5));
     }
 
     /// A list slot no handler serves.
@@ -4164,6 +4522,7 @@ mod tests {
                     depth_bounds: None,
                     targets: vec![held(TARGET, color_view())],
                     depth: None,
+                    view_heap: None,
                 },
                 plan_changed: None,
                 vertex_buffers: BTreeMap::new(),
@@ -4594,6 +4953,32 @@ mod tests {
             }),
         };
         assert_eq!(refusal(&drawn(|_| vec![far])), Unresolved::Payload);
+    }
+
+    #[test]
+    fn each_kind_of_draw_carries_the_view_heap_bound_before_it() {
+        let heaps = |view_heap| Command::DescriptorHeaps {
+            ids: [Some(1), None],
+            view_heap,
+        };
+        let mesh = Command::DispatchMesh { x: 1, y: 1, z: 1 };
+        let mut r = bound();
+        r.push(heaps(Some(HEAP)));
+        r.push(DRAW);
+        r.push(Command::IndexBuffer(Some(index_buffer(28))));
+        r.push(indexed(0, 0));
+        r.push(mesh_pipeline(DESCRIPTION, TOPOLOGY_TRIANGLE));
+        r.push(mesh);
+        // A call that binds no such heap leaves none bound.
+        r.push(heaps(None));
+        r.push(mesh);
+        let mut host = Fake::default();
+        assert_eq!(replay(&[&r], &mut host).draws_made, 4);
+        let draws: Vec<_> = host.draws.iter().map(|draw| draw.view_heap).collect();
+        assert_eq!(draws, [Some(HEAP); 2]);
+        assert!(host.draws[1].indexed.is_some());
+        let meshes: Vec<_> = host.meshes.iter().map(|mesh| mesh.view_heap).collect();
+        assert_eq!(meshes, [Some(HEAP), None]);
     }
 
     #[test]
@@ -5066,6 +5451,7 @@ mod tests {
             Unresolved::ComputeIndirectStale,
             Unresolved::ComputeIndirectRange,
             Unresolved::ComputeGroups,
+            Unresolved::ComputeStoreReadOnly,
             Unresolved::ComputeDescriptor,
         ];
         let places: Vec<_> = order.into_iter().map(at).collect();
@@ -5142,6 +5528,13 @@ mod tests {
         assert!(!first.take(&dispatch(&bound)), "past the cap");
         assert!(!first.take(&dispatch(&bound)), "and stays past it");
         assert!(first.take(&dispatch(&none)), "another program has its own");
+        // Its first refused for a read-only store, however late.
+        let store = Dispatch {
+            why: Unresolved::ComputeStoreReadOnly,
+            ..dispatch(&bound)
+        };
+        assert!(first.take(&store) && !first.take(&store));
+        assert!(!first.take(&dispatch(&bound)), "no more of the others");
     }
 
     #[test]
@@ -5388,6 +5781,7 @@ mod tests {
         let read = |counts, outcome| MeshRead {
             at: MESH_AT,
             counts,
+            after_work: false,
             description: Some(DESCRIPTION),
             outcome,
         };
@@ -5409,12 +5803,21 @@ mod tests {
         let read = MeshRead {
             at: 0x1040,
             counts: [4, 1, 1],
+            after_work: false,
             description: Some(7),
             outcome: Ok(true),
         };
         assert_eq!(
             read.to_string(),
             "indirect mesh read at 0x1040: counts [4, 1, 1], description 7, made"
+        );
+        let after_work = MeshRead {
+            after_work: true,
+            ..read
+        };
+        assert_eq!(
+            after_work.to_string(),
+            "indirect mesh read at 0x1040 after GPU work: counts [4, 1, 1], description 7, made"
         );
         let none = MeshRead {
             description: None,
@@ -5777,6 +6180,8 @@ mod tests {
         assert_eq!(executed.dispatches_made, 1);
         assert_eq!(executed.draws_made, 1);
         assert_eq!(host.meshes[0].groups, 6);
+        // Shown as read after GPU work, so apart from the CPU's counts.
+        assert!(host.mesh_reads[0].after_work);
         // A second read with no dispatch made since does not wait again.
         let mut twice = written_then_read();
         push_indirect(&mut twice, None);
@@ -5806,7 +6211,25 @@ mod tests {
         };
         let executed = replay(&[&cpu], &mut host);
         assert_eq!(host.reads, [(MESH_AT, false)]);
+        assert!(!host.mesh_reads[0].after_work);
         assert_eq!(executed.indirect_flushes, 0);
+        // But once the work has run when a draw's vertices may have stored
+        // it, which the host alone knows (§12.4 step 130): it is shown so,
+        // and a 0 there is still taken to be the CPU's, as the draw may have
+        // stored beside it alone.
+        for (counts, shown, empty) in [([6, 1, 1], &[true][..], 0), ([0, 1, 1], &[], 1)] {
+            let mut host = Fake {
+                dispatch_map: Some(stage_map(&[])),
+                stored: true,
+                ..holding(counts)
+            };
+            let executed = replay(&[&cpu], &mut host);
+            assert_eq!(host.reads, [(MESH_AT, false)]);
+            let reads = host.mesh_reads.iter().map(|read| read.after_work);
+            assert!(reads.eq(shown.iter().copied()), "{counts:?}");
+            assert_eq!(executed.indirect_flushes, 1);
+            assert_eq!(executed.mesh_indirect_empty_assumed, empty);
+        }
     }
 
     #[test]
@@ -6578,15 +7001,19 @@ mod tests {
                 executed.dispatches_lds_assumed,
                 executed.dispatches_placeholder,
                 executed.dispatches_loaded,
+                executed.dispatches_footprint_assumed,
+                executed.dispatches_approximate,
             ]
         };
-        for n in 0..5 {
+        for n in 0..7 {
             let made_dispatch = MadeDispatch {
                 depth_assumed: n == 0,
                 past_bound_zero: n == 1,
                 lds_assumed: n == 2,
                 placeholder: n == 3,
                 loaded: n == 4,
+                footprint_assumed: n == 5,
+                approximate: n == 6,
             };
             let mut host = Fake {
                 made_dispatch,
@@ -6594,10 +7021,10 @@ mod tests {
             };
             let executed = replay(&[&r, &r], &mut host);
             assert_eq!(executed.dispatches_made, 2);
-            let mut once_each = [0; 5];
+            let mut once_each = [0; 7];
             once_each[n] = 2;
             assert_eq!(counted(executed), once_each, "{made_dispatch:?}");
-            assert_eq!(counted(executed.host_failed()), [0; 5]);
+            assert_eq!(counted(executed.host_failed()), [0; 7]);
             // A host that makes none refuses it: nothing ran.
             let mut host = Fake {
                 made_dispatch,
@@ -6605,7 +7032,7 @@ mod tests {
             };
             let refused = replay(&[&r], &mut host);
             assert_eq!(refused.dispatches_refused.of(Unresolved::Compute), 1);
-            assert_eq!(counted(refused), [0; 5]);
+            assert_eq!(counted(refused), [0; 7]);
         }
     }
 
@@ -7053,6 +7480,119 @@ mod tests {
         assert_eq!(host.staled, both);
     }
 
+    #[test]
+    fn a_dispatch_that_stores_through_a_read_only_view_is_refused() {
+        use super::super::table::{TableRead, WriteTargets, DESCRIPTORS_READ};
+        use super::super::view::{fixture::shader_resource_desc, BufferView, DESCRIPTOR_BYTES};
+        const STORE_SLOT: u16 = 4;
+        let why = Unresolved::ComputeStoreReadOnly;
+        let desc = shader_resource_desc(62, 0, 0x10, 0, 0);
+        let view = BufferView::shader_resource(OTHER_BUFFER, 0x10, &desc).unwrap();
+        // Table `index` with `view` in `slot`, zeros elsewhere.
+        let read_of = |index, view: BufferView, slot: u16| {
+            let mut bytes = [0; DESCRIPTORS_READ * DESCRIPTOR_BYTES];
+            let at = usize::from(slot) * DESCRIPTOR_BYTES;
+            bytes[at..at + DESCRIPTOR_BYTES].copy_from_slice(&view.descriptor());
+            TableRead::of(index, 0xabc0, Some(&bytes), &WriteTargets::new(), false)
+        };
+        let read = |slot| read_of(0, view, slot);
+        let slots = write_slots([(0, 1 << STORE_SLOT)]);
+        let writer = |writes| writer(ComputeForm::Waves, writes);
+        let refused_over = |writes, read| {
+            let r = written_through_slots(writer(writes), slots, vec![read], 1);
+            let executed = replay(&[&r], &mut making([3, 1, 1]));
+            executed.dispatches_refused.of(why)
+        };
+        let refused = |writes, slot| refused_over(writes, read(slot));
+        for named in [ProgramWrites::Named, ProgramWrites::Partly] {
+            assert_eq!(refused(named, STORE_SLOT), 1, "{named:?}");
+            assert_eq!(refused(named, STORE_SLOT + 1), 0, "{named:?}: read there");
+            let writable = BufferView {
+                writable: true,
+                ..view
+            };
+            let over = refused_over(named, read_of(0, writable, STORE_SLOT));
+            assert_eq!(over, 0, "{named:?}: a view it may write");
+        }
+        // Its stores are not known to go through the slot.
+        assert_eq!(refused(ProgramWrites::Unknown, STORE_SLOT), 0);
+        // A program the recording keeps no slots of names every slot, which
+        // says nothing of its stores.
+        let mut r = Recording::new();
+        r.push(writer(ProgramWrites::Named));
+        r.push(Command::ComputeRootTable {
+            index: 0,
+            handle: 0xabc0,
+        });
+        r.push(Command::Dispatch { x: 1, y: 1, z: 1 });
+        r.set_dispatch_tables(vec![(2, vec![read(STORE_SLOT)])]);
+        let executed = replay(&[&r], &mut making([3, 1, 1]));
+        assert_eq!(executed.dispatches_made, 1);
+        // Each table, and the view heap's records, by its own store slots.
+        for (index, kept, named) in [
+            (1, 1, "root table 1's"),
+            (VIEW_HEAP_INDEX, WRITE_SLOTS_HEAP, "the view heap's"),
+        ] {
+            let slots = write_slots([(kept, 1 << STORE_SLOT)]);
+            let shown = |held| {
+                // The view in the store slot of the table `held`, and past it
+                // in the other.
+                let slot_in = |table| STORE_SLOT + u16::from(table != held);
+                let reads = [0, index].map(|table| read_of(table, view, slot_in(table)));
+                let writer = writer(ProgramWrites::Named);
+                let r = written_through_slots(writer, slots, reads.to_vec(), 2);
+                let mut host = making([3, 1, 1]);
+                replay(&[&r], &mut host);
+                (host.every_open, host.dispatches)
+            };
+            let (every_open, dispatches) = shown(index);
+            // What the store would have written is not known.
+            assert_eq!(every_open, [(Some(1), why)]);
+            let end = format!(", a store through {named} read-only slot {STORE_SLOT}");
+            assert!(dispatches[0].ends_with(&end), "{dispatches:?}");
+            let (every_open, dispatches) = shown(0);
+            assert!(every_open.is_empty() && dispatches.is_empty());
+        }
+    }
+
+    /// What this proves: a store slot holding a view of no resource names no
+    /// write, so the dispatch is made and not refused as a store through a
+    /// read-only view, and one that is refused or stops leaves no buffer
+    /// stale; the same bytes left by a creation the host did not serve leave
+    /// every open one stale.
+    #[test]
+    fn a_dispatch_that_stores_through_a_null_view_writes_nothing() {
+        use super::super::shader_view::Shape;
+        use super::super::table::{TableRead, WriteTargets, DESCRIPTORS_READ};
+        use super::super::view::{NullView, DESCRIPTOR_BYTES};
+        const STORE_SLOT: u16 = 4;
+        let at = usize::from(STORE_SLOT) * DESCRIPTOR_BYTES;
+        let slots = write_slots([(0, 1 << STORE_SLOT)]);
+        let mut unserved = WriteTargets::new();
+        unserved.view_created(0xabc0 + at as u64, false);
+        for null in [NullView::Buffer, NullView::Image(Shape::Plane)] {
+            let replayed = |targets, form, stops| {
+                let mut bytes = [0; DESCRIPTORS_READ * DESCRIPTOR_BYTES];
+                bytes[at..at + DESCRIPTOR_BYTES].copy_from_slice(&null.descriptor());
+                let read = TableRead::of(0, 0xabc0, Some(&bytes), targets, false);
+                let r = written_through_slots(named_writer(form), slots, vec![read], 1);
+                let mut host = Fake {
+                    stop_answers: vec![stops],
+                    ..making([3, 1, 1])
+                };
+                let made = replay(&[&r], &mut host).dispatches_made;
+                (made, host.staled.len() + host.every_open.len())
+            };
+            let served = &WriteTargets::new();
+            // The storing dispatch, and the indirect one after it.
+            assert_eq!(replayed(served, ComputeForm::Waves, false), (2, 0));
+            assert_eq!(replayed(served, ComputeForm::Waves, true), (2, 0));
+            assert_eq!(replayed(served, ComputeForm::Undescribed, false), (1, 0));
+            let (_, staled) = replayed(&unserved, ComputeForm::Waves, true);
+            assert_eq!(staled, 2, "{null:?}: both open buffers");
+        }
+    }
+
     /// Write slots of `masks` (a table's index and its mask), none
     /// elsewhere.
     fn write_slots(masks: impl IntoIterator<Item = (usize, u64)>) -> WriteSlots {
@@ -7159,7 +7699,7 @@ mod tests {
         assert_eq!(host.every_open, unknown_writer);
     }
 
-    /// The view heap's start in [`written_through_heap`].
+    /// The view heap's start in the tests that bind one.
     const HEAP_START: u64 = 0x7000_0000;
 
     /// The view heap at [`HEAP_START`], as slot 32 binds it.
@@ -7908,6 +8448,8 @@ mod tests {
                     placeholder: false,
                     loaded: true,
                     footprint_assumed: false,
+                    store_depth_assumed: true,
+                    vertex_store_assumed: false,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -7920,6 +8462,8 @@ mod tests {
                     placeholder: true,
                     loaded: false,
                     footprint_assumed: true,
+                    store_depth_assumed: false,
+                    vertex_store_assumed: true,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -7938,6 +8482,8 @@ mod tests {
             (executed.draws_loaded, executed.draws_footprint_assumed),
             (1, 1)
         );
+        assert_eq!(executed.draws_store_depth_assumed, 1);
+        assert_eq!(executed.draws_vertex_store_assumed, 1);
         assert_eq!(executed.draws_fetch_assumed, 1);
         assert_eq!(executed.draws_interpolation_assumed, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
@@ -8011,6 +8557,8 @@ mod tests {
             draws_placeholder: 2,
             draws_loaded: 2,
             draws_footprint_assumed: 2,
+            draws_store_depth_assumed: 2,
+            draws_vertex_store_assumed: 2,
             stops_reached: 4,
             step_limits_hit: 2,
             slots_in_no_commit: 2,
@@ -8036,6 +8584,8 @@ mod tests {
                 failed.draws_placeholder,
                 failed.draws_loaded,
                 failed.draws_footprint_assumed,
+                failed.draws_store_depth_assumed,
+                failed.draws_vertex_store_assumed,
                 failed.stops_reached,
                 failed.step_limits_hit,
                 failed.slots_in_no_commit,
@@ -8044,7 +8594,7 @@ mod tests {
                 failed.heap_records_not_given,
                 failed.regions_learned_from_stop
             ],
-            [0; 14],
+            [0; 16],
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

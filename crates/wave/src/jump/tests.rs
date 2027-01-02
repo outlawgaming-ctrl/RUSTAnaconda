@@ -42,7 +42,7 @@ const ADD_TO_LINK: Line = ("s_add_u32 s30, s30, 4", &[0x801e841e]);
 const SET_V1: Line = ("v_mov_b32_e32 v1, 7", &[0x7e020287]);
 const SET_V2: Line = ("v_mov_b32_e32 v2, 9", &[0x7e040289]);
 const BUMP_V1: Line = ("v_add_nc_u32_e32 v1, 1, v1", &[0x4a020281]);
-const NOT_RUN: Line = ("s_abs_i32 s0, s1", &[0xbe803401]);
+const NOT_RUN: Line = ("s_bitreplicate_b64_b32 s[0:1], s2", &[0xbe803b02]);
 
 /// A wave with every lane active and the callees' entries in s[2:3] and
 /// s[4:5].
@@ -284,4 +284,98 @@ fn a_link_token_names_its_run_and_dword() {
     assert_ne!(link(0, 1), link(1, 1));
     assert_ne!(link(0, 1), link(0, 2));
     assert_eq!(link(1, 1) >> TAG_SHIFT, LINK_TAG);
+}
+
+/// Reads its own address into s[0:1] and adds `past` bytes, which goes into
+/// its second dword.
+const READ_OWN: [u32; 4] = [
+    0xbe80_1f00, // s_getpc_b64 s[0:1]
+    0x8000_ff00, // s_add_u32 s0, s0, past
+    0,
+    0x8201_8001, // s_addc_u32 s1, s1, 0
+];
+/// `s_load_dwordx2 s[4:5], s[0:1], 0x0`.
+const LOAD_TWO: [u32; 2] = [0xf404_0100, 0xfa00_0000];
+/// The data after the programs' end.
+const OWN_DATA: [u32; 3] = [0x1111_1111, 0x2222_2222, 0x3333_3333];
+
+/// The program that loads two dwords `past` bytes from its dword 1, with
+/// [`OWN_DATA`] from its dword 7 on.
+fn loads_own(past: u32) -> Vec<u32> {
+    let mut program = [&READ_OWN[..], &LOAD_TWO, &[END], &OWN_DATA].concat();
+    program[2] = past;
+    program
+}
+
+/// What this proves: the address of the dword after an `s_getpc_b64` is the
+/// one [`place`] gives it, and the dwords after the program's end are read
+/// by it, but none past them, none of the instructions, and none by its low
+/// half alone.
+#[test]
+fn a_program_reads_the_data_after_its_end_by_its_own_address() {
+    let ran = |program: &[u32]| {
+        let mut wave = Wave64::new();
+        let ran = wave.run_code(&Code::main(program), STEP_LIMIT);
+        (wave, ran)
+    };
+    let (wave, steps) = ran(&loads_own(6 * 4));
+    assert_eq!(steps, Ok(5));
+    assert_eq!(pair(&wave, 0), place(7));
+    assert_eq!(wave.sgprs[4..6], OWN_DATA[..2]);
+    assert_eq!(place(7), 0xc0de_0000_0034);
+    let (wave, _) = ran(&loads_own(7 * 4));
+    assert_eq!(wave.sgprs[4..6], OWN_DATA[1..]);
+
+    let refused = |program: &[u32], why: &str| {
+        let (wave, ran) = ran(program);
+        assert_eq!(refusal(ran), crate::memory::NOT_GIVEN, "{why}");
+        assert_eq!(wave.sgprs[4..6], [0; 2], "{why}");
+    };
+    refused(&loads_own(8 * 4), "one dword past the data");
+    refused(&loads_own(5 * 4), "the program's end and one dword");
+    let mut low = loads_own(6 * 4);
+    low[3] = 0xbe81_0380; // s_mov_b32 s1, 0
+    refused(&low, "the low half alone");
+    refused(&loads_own(6 * 4)[..7], "a program with no data");
+
+    // Memory given at the same address does not stand before the data.
+    let mut wave = Wave64::new();
+    wave.memory = crate::memory::Memory {
+        base: CODE_ADDRESS,
+        dwords: vec![7; 64],
+    };
+    wave.run_code(&Code::main(&loads_own(6 * 4)), STEP_LIMIT)
+        .unwrap();
+    assert_eq!(wave.sgprs[4..6], OWN_DATA[..2]);
+}
+
+/// What this proves: the data is what follows the last `s_endpgm`, and no
+/// more of it than an entry holds.
+#[test]
+fn the_data_of_a_program_is_what_follows_its_last_end() {
+    assert_eq!(data(&[1, END, 2, END, 3, 4]), 4..6);
+    assert_eq!(data(&[1, 2]), 2..2);
+    let long = [vec![END], vec![0; MOST_DATA + 1]].concat();
+    assert_eq!(data(&long), 1..1 + MOST_DATA);
+}
+
+/// What this proves: a callee that reads its own address is refused, and the
+/// main run's read of its own stands.
+#[test]
+fn a_callee_is_given_no_address_of_its_own() {
+    const READ: Line = ("s_getpc_b64 s[0:1]", &[0xbe801f00]);
+    let mut wave = calling_wave();
+    let ran = run_with(&mut wave, &[READ, CALL, ENDPGM], [&[READ, RETURN], &[]]);
+    match ran {
+        Err(Error::InRun { run: 1, error }) => assert!(matches!(
+            *error,
+            Error::Refused {
+                offset: 0,
+                refusal: PLACE_IN_CALLEE,
+                ..
+            }
+        )),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(pair(&wave, 0), place(1));
 }

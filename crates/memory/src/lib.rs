@@ -11,7 +11,7 @@
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
 use anaconda_wave::compute::GroupForm;
-use anaconda_wave::image::ImageUse;
+use anaconda_wave::image::{BufferSite, ImageUse};
 use list::indirect::WrittenCounts;
 use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
@@ -235,10 +235,19 @@ pub trait GpuMemory: Send + Sync + fmt::Debug {
         list::replay::refuse_all(lists)
     }
 
+    /// For each resolve of the last [`execute`](GpuMemory::execute)'s
+    /// lists, in order, what reads the results once the GPU has run them
+    /// (docs/shader-draw-form.md §12.4 step 126); each is given once. One
+    /// past the end is of queries nobody counted.
+    fn query_results(&self) -> Vec<list::query::ReadSamples> {
+        Vec::new()
+    }
+
     /// Makes `action` once this GPU has run every list executed so far,
     /// after every action given before it (docs/shader-draw-form.md §12.4
-    /// step 23): the title's value writes, timestamps and fence signals,
-    /// which the title must not see before the work they follow has run.
+    /// step 23): the title's value writes, timestamps, query results and
+    /// fence signals, which the title must not see before the work they
+    /// follow has run.
     /// `writes` names the title bytes the action writes, as (address,
     /// bytes): a free of other pages need not wait for it
     /// ([`release`](GpuMemory::release), §12.4 step 62). A GPU that runs
@@ -356,8 +365,9 @@ impl fmt::Debug for Released {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HostCounters {
     /// Host lists closed and submitted early so a dispatch could write a
-    /// region the list's draws read or its passes had room; `None` when the host could not read
-    /// it without waiting.
+    /// region the list's draws, or a dispatch's table of learned commits,
+    /// read, or a dispatch or draw had room; `None` when the host could not
+    /// read it without waiting.
     pub list_splits: Option<u64>,
     /// The indirect argument buffers replay follows and the refusals that
     /// staled them ([`WrittenCounts`]); `None` when the host could not
@@ -366,6 +376,15 @@ pub struct HostCounters {
     /// The waits for the GPU to run each execute's host lists; `None` when
     /// the host could not read them without waiting.
     pub gpu_waits: Option<GpuWaits>,
+    /// The times a draw was given the regions its tables, their buffers and
+    /// the view heap are in, or refused by them (docs/shader-draw-form.md
+    /// §12.4 steps 93 and 104); `None` when the host could not read it
+    /// without waiting.
+    pub draw_regions: Option<StageTime>,
+    /// The times the T# of an image a draw or dispatch names was found in
+    /// title memory and read, or refused, its texture not counted
+    /// (docs/shader-draw-form.md §12.4 step 108); `None` as the one before.
+    pub t_sharps: Option<StageTime>,
     /// The title's frees of GPU-visible memory and what they waited for
     /// (docs/shader-draw-form.md §12.4 step 62).
     pub releases: ReleaseCounts,
@@ -432,9 +451,10 @@ pub struct CompileCounts {
     /// Entries queued now: compute entries DXC compiles, compute entries
     /// FXC compiles, draw entries DXC compiles, draw entries FXC compiles.
     pub queued: [usize; 4],
-    /// Entries queued now that are urgent: what a mesh draw waits on, and
-    /// the entries of refused plain draws (docs/shader-draw-form.md §12.4
-    /// step 70).
+    /// Entries queued now that are urgent: what a mesh draw waits on, the
+    /// entries of refused plain draws (docs/shader-draw-form.md §12.4 step
+    /// 70) and the graphics states queued (step 105), which `queued` counts
+    /// as draw entries, a DXC one when DXC compiled any of their entries.
     pub queued_urgent: usize,
     /// Of those, the entries in the two mesh tiers: what a refused mesh
     /// dispatch waits on (docs/shader-draw-form.md §12.4 step 51).
@@ -448,7 +468,8 @@ pub struct CompileCounts {
     /// Bytes of text the queued entries compile (§12.4 step 66).
     pub queued_text_bytes: usize,
     /// The compile workers' time lowering a compute entry, in FXC, in DXC,
-    /// in the driver (a compute pipeline state) and idle, in that order.
+    /// in the driver (a compute or graphics pipeline state) and idle, in
+    /// that order.
     pub stages: [StageTime; 5],
     /// Workers in a stage other than idle now.
     pub busy: usize,
@@ -465,8 +486,8 @@ pub struct PipelineCounts {
     /// Programs and descriptions that got no host pipeline ("no host
     /// pipeline" lines).
     pub not_made: u64,
-    /// The graphics pipeline states made on the replay thread (a mesh
-    /// pipeline's waves are made on a compile worker, §12.4 step 55).
+    /// The graphics pipeline states made, on the replay thread or on a
+    /// compile worker (§12.4 step 105); a mesh pipeline's waves are not.
     pub draw_driver: StageTime,
     /// Each driver create on the calling thread, graphics and waves apart:
     /// the slow ones and the longest (§12.4 step 53).
@@ -558,7 +579,8 @@ impl fmt::Display for CompileCounts {
 
 /// A driver create on the thread that asked for it (a title thread when
 /// it replays) longer than this is slow: about 30 s with no title frame
-/// ends a run (docs/shader-draw-form.md §12.4 step 53).
+/// ends a run (docs/shader-draw-form.md §12.4 step 53). After one, a compile
+/// worker makes each new graphics state that is not waited for (step 105).
 pub const SLOW_CALLING_CREATE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The driver creates made on the calling thread, not a compile worker:
@@ -654,15 +676,22 @@ impl WaitCaller {
 /// held (run 233's loading lists took 80 to 130 ms each).
 pub const SLOW_GPU_WAIT: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// The most slow waits logged in a run, so a slow loading phase does not
-/// flood the log.
+/// The first slow waits of a run logged, each of them, so a slow loading
+/// phase does not flood the log; past them one is logged when it is the
+/// longest yet by [`GpuWaits::add`]'s rule.
 pub const SLOW_GPU_WAITS_LOGGED: u64 = 32;
 
 impl GpuWaits {
-    /// Counts one wait by `caller` that took `waited`; true when it is slow
-    /// and one of the first [`SLOW_GPU_WAITS_LOGGED`] slow ones, so it is
-    /// logged.
+    /// Counts one wait by `caller` that took `waited`; true when it is to
+    /// be logged: a slow one that is one of the first
+    /// [`SLOW_GPU_WAITS_LOGGED`], or the longest yet by reaching a multiple
+    /// of [`SLOW_GPU_WAIT`] none before it did. So a list slower than all
+    /// before it by a whole [`SLOW_GPU_WAIT`] is logged however late it
+    /// comes, and in few lines however slowly the waits grow
+    /// (docs/shader-draw-form.md §12.4 step 111).
     pub fn add(&mut self, caller: WaitCaller, waited: std::time::Duration) -> bool {
+        let multiple = |wait: std::time::Duration| wait.as_millis() / SLOW_GPU_WAIT.as_millis();
+        let longest_yet = multiple(waited) > multiple(self.longest);
         self.by_caller[caller as usize].add(waited);
         self.count += 1;
         self.total += waited;
@@ -671,7 +700,7 @@ impl GpuWaits {
             return false;
         }
         self.slow += 1;
-        self.slow <= SLOW_GPU_WAITS_LOGGED
+        self.slow <= SLOW_GPU_WAITS_LOGGED || longest_yet
     }
 
     /// The waits `caller` took.
@@ -816,6 +845,14 @@ impl fmt::Display for HostCounters {
             Some(waits) => write!(f, "{waits}, ")?,
             None => write!(f, "GPU waits busy, ")?,
         }
+        match self.draw_regions {
+            Some(time) => write!(f, "draw regions {time}, ")?,
+            None => write!(f, "draw regions busy, ")?,
+        }
+        match self.t_sharps {
+            Some(time) => write!(f, "T#s {time}, ")?,
+            None => write!(f, "T#s busy, ")?,
+        }
         write!(f, "{}, ", self.releases)?;
         match self.written {
             Some(written) => write!(f, "{written}, ")?,
@@ -874,31 +911,68 @@ pub struct DrawPipeline<'a> {
     /// (`anaconda_pipeline::launch::combined`). Per description, not per
     /// host pipeline: it is not part of what makes one.
     pub launch: Result<&'a Launch, LaunchRefusal>,
-    /// The dwords of the vertex, pixel and geometry entries' `stops`
-    /// buffers; 0 for the geometry of a pipeline with no geometry entry.
+    /// The stop slots of the vertex, pixel and geometry entries' `stops`
+    /// buffers, a dword each, before the address one that learns reports
+    /// ([`DrawPipeline::learns`]); 0 for the geometry of a pipeline with no
+    /// geometry entry.
     pub stop_slots: [usize; 3],
     /// What each slot of the vertex and pixel entries' `stops` buffers
     /// counts (`anaconda_shader::draw_stop_names`), for the log; a slot
     /// past them is named by its number. Empty at the title's create of a
     /// pipeline, where no draw keeps them.
     pub stop_names: [&'a [String]; 2],
+    /// For the vertex entry (a mesh pipeline's waves') and for the pixel
+    /// entry, where it learns from its stops
+    /// (`anaconda_shader::container::DrawEntry::learns`,
+    /// docs/shader-draw-form.md §12.4 step 134), the slots of its `stops`
+    /// buffer that count a load from memory not given: the buffer then has
+    /// the `anaconda_shader::MISS_DWORDS` of that load's address after its
+    /// slots. `None` for an entry that does not.
+    pub learns: [Option<&'a [usize]>; 2],
     /// What the vertex entry's fetch plan reads of a vertex
     /// (`anaconda_shader::input::plan`, design vertex-fetch.md F4), `None`
     /// for an entry that fetches nothing or whose plan is refused.
     pub fetch: Option<&'a FetchFacts>,
     /// Whether the pixel entry interpolates, given its differences and
-    /// barycentrics by the geometry entry, or runs its pixel's whole quad
-    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6, §11.7).
+    /// barycentrics by the geometry entry, runs its pixel's whole quad, or
+    /// is run as waves of 32 lanes by its record's mark
+    /// (`Hatch::InterpolationAssumed`, docs/shader-draw-form.md §11.6, §11.7
+    /// and §12.4 step 88).
     pub interpolates: bool,
     /// The images the vertex entry reads (a mesh pipeline's waves do), then
-    /// the pixel entry (docs/shader-draw-form.md §11.10): the draw's
+    /// those the pixel entry reads or stores to (docs/shader-draw-form.md §11.10): the draw's
     /// resolver reads each one's T# where it says and binds the image it
     /// names.
     pub images: [&'a [ImageUse]; 2],
+    /// The descriptor table slots the rows of the vertex entry (a mesh
+    /// pipeline's waves') name, then the pixel entry's, root parameter and
+    /// slot, once each, where that entry is wide
+    /// (`anaconda_shader::container::DrawEntry::table_slots`), else none:
+    /// what a draw's entries are given regions for (docs/shader-draw-form.md
+    /// §12.4 steps 86 and 93, `list::resolve::table_buffers`).
+    pub table_slots: [&'a [(u8, u16)]; 2],
+    /// Where the V# of the buffer the vertex entry stores to has its base
+    /// from (`anaconda_shader::container::DrawEntry::written`,
+    /// docs/shader-draw-form.md §12.4 step 130), `None` for one that stores
+    /// nothing: that entry is wide, and is told which of its regions holds
+    /// the buffer.
+    pub written: Option<&'a BufferSite>,
     /// For a mesh pipeline (docs/shader-draw-form.md §12.3), the compute
     /// pass that runs its waves before `vertex`, its assembly entry, draws
     /// them; `None` for every other.
     pub mesh: Option<MeshPipeline<'a>>,
+}
+
+impl DrawPipeline<'_> {
+    /// Whether a draw of the pipeline is given a list of regions
+    /// ([`DrawPipeline::table_slots`]) and not the first two alone: a mesh
+    /// pipeline's always, as its waves are, and every other's when an entry
+    /// is wide.
+    pub fn wide(&self) -> bool {
+        let named = self.table_slots.iter().any(|slots| !slots.is_empty());
+        let learns = self.learns.iter().any(Option::is_some);
+        self.mesh.is_some() || named || learns || self.written.is_some()
+    }
 }
 
 /// The compute pass of a mesh pipeline's draw (docs/shader-draw-form.md
@@ -1008,6 +1082,15 @@ pub trait Descriptions: Send + Sync {
     /// is none.
     fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
         Err(format!("no compute program {program}"))
+    }
+
+    /// Whether the last view the title made, or copied, into the descriptor
+    /// at title address `descriptor` is one the host did not serve, so the
+    /// bytes there name another (docs/shader-draw-form.md §12.4 step 130).
+    /// By default none is.
+    fn unserved(&self, descriptor: u64) -> bool {
+        let _ = descriptor;
+        false
     }
 }
 
@@ -1208,6 +1291,11 @@ mod tests {
                     StageTime::default(),
                 ],
             }),
+            draw_regions: Some(StageTime {
+                longest: std::time::Duration::from_millis(5),
+                ..stage(6, 12)
+            }),
+            t_sharps: Some(stage(7, 3)),
             releases: ReleaseCounts {
                 untracked: 5,
                 closed: 3,
@@ -1279,7 +1367,8 @@ mod tests {
              totalling 110 ms, longest 110 ms, execute 0 totalling 0 ms, longest 0 ms, inside an \
              execute 0 totalling 0 ms, longest 0 ms, commit 0 \
              totalling 0 ms, longest 0 ms, release 1 totalling 20 ms, longest 20 ms, read-back 0 \
-             totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), releases \
+             totalling 0 ms, longest 0 ms, drop 0 totalling 0 ms, longest 0 ms), draw regions 6 \
+             totalling 12 ms, longest 5 ms, T#s 7 totalling 3 ms, longest 3 ms, releases \
              untracked 5 closed 3 open 1, release write waits 2 totalling 30 ms, longest 30 ms, \
              release lock waits 4 totalling 6 ms, longest 6 ms, buffers open 3 \
              (most 9), refusals of unknown writes 20 of named \
@@ -1299,6 +1388,8 @@ mod tests {
         counters.list_splits = None;
         counters.written = None;
         counters.gpu_waits = None;
+        counters.draw_regions = None;
+        counters.t_sharps = None;
         counters.key_bytes = None;
         counters.releases = ReleaseCounts::default();
         counters.compile = CompileCounts {
@@ -1308,7 +1399,7 @@ mod tests {
         };
         assert_eq!(
             counters.to_string(),
-            "list splits busy, GPU waits busy, releases untracked 0 closed 0 open 0, release \
+            "list splits busy, GPU waits busy, draw regions busy, T#s busy, releases untracked 0 closed 0 open 0, release \
              write waits 0 totalling 0 ms, longest 0 ms, release lock waits 0 totalling 0 ms, \
              longest 0 ms, buffers busy, compile queue 12 deep (compute 0 \
              DXC 0 FXC, draw 0 DXC 12 FXC, urgent 0, wanted 0), longest compile wait 0 ms, lowering 0 totalling 0 ms, longest 0 ms, FXC 0 totalling 0 ms, \
@@ -1348,18 +1439,36 @@ mod tests {
             assert!(waits.add(at, SLOW_GPU_WAIT * 2));
         }
         assert!(
-            !waits.add(at, SLOW_GPU_WAIT * 3),
+            !waits.add(at, SLOW_GPU_WAIT * 2),
             "past the cap: not logged"
         );
         assert_eq!(waits.count, SLOW_GPU_WAITS_LOGGED + 2);
         assert_eq!(waits.slow, SLOW_GPU_WAITS_LOGGED + 1);
-        assert_eq!(waits.longest, SLOW_GPU_WAIT * 3);
-        let total = short + SLOW_GPU_WAIT * (2 * SLOW_GPU_WAITS_LOGGED as u32 + 2);
+        assert_eq!(waits.longest, SLOW_GPU_WAIT * 2);
+        let total = short + SLOW_GPU_WAIT * (2 * SLOW_GPU_WAITS_LOGGED as u32 + 1);
         assert_eq!(waits.total, total);
         assert!(waits.to_string().starts_with(&format!(
-            "GPU waits 34 totalling {} ms, longest 150 ms (",
+            "GPU waits 34 totalling {} ms, longest 100 ms (",
             total.as_millis()
         )));
+    }
+
+    #[test]
+    fn a_wait_past_the_first_slow_ones_is_logged_when_it_is_the_longest_yet() {
+        let mut waits = GpuWaits::default();
+        let at = WaitCaller::Inside;
+        for _ in 0..SLOW_GPU_WAITS_LOGGED {
+            waits.add(at, SLOW_GPU_WAIT * 2);
+        }
+        assert!(waits.add(at, SLOW_GPU_WAIT * 5), "the longest yet");
+        assert!(!waits.add(at, SLOW_GPU_WAIT * 4), "slow, not the longest");
+        assert!(!waits.add(at, SLOW_GPU_WAIT * 5), "no longer than it");
+        assert!(waits.add(at, SLOW_GPU_WAIT * 6));
+        // Waits that grow by a millisecond each, to past the time a GPU is
+        // given: a line for each multiple reached, not one for each wait.
+        let ms = std::time::Duration::from_millis;
+        let logged = (300..=2100).filter(|&n| waits.add(at, ms(n))).count();
+        assert_eq!(logged, 36, "350 ms to 2100 ms in steps of 50");
     }
 
     #[test]

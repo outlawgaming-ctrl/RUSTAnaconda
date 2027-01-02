@@ -42,7 +42,9 @@ impl fmt::Display for Span {
     }
 }
 
-/// Why a dispatch is given no writable region for its memory.
+/// Why a dispatch is given no writable region for its memory, or a mesh
+/// draw none to read for its waves' (docs/shader-draw-form.md §12.4 step
+/// 86).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RegionRefusal {
     /// No root table its launch rows name is bound.
@@ -56,10 +58,10 @@ pub enum RegionRefusal {
     Unordered(Span, Arc<str>),
     /// The region is over 4 GiB.
     Over4GiB(Span),
-    /// A named buffer lies in none of the regions given, which are
-    /// already the most the program's entry holds: three
+    /// A named buffer does not lie whole in the regions given, which are
+    /// already the most the entry holds: for a program three
     /// (`anaconda_shader::COMPUTE_REGIONS_FIRST`) until its wide entry is
-    /// made, then `anaconda_shader::COMPUTE_REGIONS`.
+    /// made, then `anaconda_shader::COMPUTE_REGIONS`, as for a wide draw.
     PastMost {
         /// The buffer, its root table and slot.
         buffer: Span,
@@ -68,14 +70,17 @@ pub enum RegionRefusal {
         /// The regions given, the table's first.
         regions: Vec<Span>,
     },
-    /// The region opened at a named buffer does not hold all of it.
+    /// A named buffer runs on past the regions given for it, and none could
+    /// be opened where they end (§12.4 step 127).
     Straddles {
         /// The buffer, its root table and slot.
         buffer: Span,
         parameter: u8,
         slot: u16,
-        /// The region opened at its address.
-        region: Span,
+        /// Its first byte in no region.
+        at: u64,
+        /// Why no region was opened there.
+        why: Box<RegionRefusal>,
     },
     /// A named buffer based below 4 GiB, read by its low half, lands in
     /// a region given before the one that holds it (§12.4 step 43).
@@ -100,7 +105,7 @@ pub enum RegionRefusal {
     Shadowed {
         /// The heap's span.
         heap: Span,
-        /// That region: the first one or a table's.
+        /// That region: one given before the heap's or a table's.
         region: Span,
     },
     /// The view heap starts at or above 4 GiB and its low half plus its
@@ -123,8 +128,8 @@ pub enum RegionRefusal {
 pub enum TableRefusal {
     /// None could be opened at it, and why.
     NotOpened(Box<RegionRefusal>),
-    /// It lies in none of these regions, the first table's first, already
-    /// the most the program's entry holds.
+    /// It does not lie whole in these regions, already the most the entry
+    /// holds.
     PastMost(Vec<Span>),
     /// Read by its low half, it lands in this region, given before the one
     /// that holds it.
@@ -155,16 +160,17 @@ impl fmt::Display for RegionRefusal {
                     f,
                     "the buffer {buffer} of root table {parameter} slot {slot} "
                 )?;
-                in_none(f, regions)
+                not_whole(f, regions)
             }
             RegionRefusal::Straddles {
                 buffer,
                 parameter,
                 slot,
-                region,
+                at,
+                why,
             } => write!(
                 f,
-                "the buffer {buffer} of root table {parameter} slot {slot} runs past the region {region} opened at it"
+                "the buffer {buffer} of root table {parameter} slot {slot} runs on past the regions given for it at {at:#x}: {why}"
             ),
             RegionRefusal::BufferShadowed {
                 buffer,
@@ -191,7 +197,7 @@ impl fmt::Display for RegionRefusal {
                     TableRefusal::NotOpened(why) => write!(f, ": {why}"),
                     TableRefusal::PastMost(regions) => {
                         f.write_str(" ")?;
-                        in_none(f, regions)
+                        not_whole(f, regions)
                     }
                     TableRefusal::Shadowed(region) => write!(
                         f,
@@ -207,12 +213,12 @@ impl fmt::Display for RegionRefusal {
 /// The end of a line on a table or heap whose low half carries.
 const CARRIES: &str = "starts at or above 4 GiB and its low half plus its bytes cross 4 GiB";
 
-/// The end of a line on what is past the most `regions` a dispatch is
-/// given, naming them.
-fn in_none(f: &mut fmt::Formatter<'_>, regions: &[Span]) -> fmt::Result {
+/// The end of a line on what is past the most `regions` a dispatch's waves
+/// or a wide draw's entries are given, naming them.
+fn not_whole(f: &mut fmt::Formatter<'_>, regions: &[Span]) -> fmt::Result {
     write!(
         f,
-        "is in none of the {} regions a dispatch is given:",
+        "is not whole in the {} regions its waves are given:",
         regions.len()
     )?;
     regions.iter().try_for_each(|region| write!(f, " {region}"))
@@ -277,17 +283,28 @@ pub enum Said {
     /// A description whose descriptor table's low half names a dword of
     /// its first memory region: its first such draw only.
     TableShadowed(usize),
-    /// A compute program refused for its memory, and why.
-    Memory(usize, RegionRefusal),
-    /// A compute program refused for the table of this root parameter, by
-    /// kind and by how many regions it lies in none of: its first such
-    /// table only, as a title's ring gives nearly every dispatch another
-    /// ([`SaidOnce::memory_refused`]).
-    Table(usize, u8, std::mem::Discriminant<TableRefusal>, usize),
-    /// A compute program refused for the buffer named at this table and
-    /// slot, in none of that many regions: its first such buffer only, as
+    /// A dispatch or wide draw refused for its memory, and why.
+    Memory(Subject, RegionRefusal),
+    /// A dispatch or wide draw refused for the table of this root
+    /// parameter, by kind and by how many regions it does not lie whole in:
+    /// its program's or description's first such table only, as a title's ring
+    /// gives nearly every one another ([`SaidOnce::memory_refused`]).
+    Table(Subject, u8, std::mem::Discriminant<TableRefusal>, usize),
+    /// A dispatch or wide draw refused for the view heap, which a region
+    /// would serve at another address: its program's or description's first
+    /// such region only, as a title's root views lie in a great many.
+    HeapShadowed(Subject),
+    /// A dispatch or wide draw refused for the buffer named at this table
+    /// and slot, by kind and by how many regions it does not lie whole in:
+    /// its program's or description's first such buffer only, as
     /// [`Said::Table`].
-    BufferPastMost(usize, u8, u16, usize),
+    Buffer(
+        Subject,
+        u8,
+        u16,
+        std::mem::Discriminant<RegionRefusal>,
+        usize,
+    ),
     /// A dumped compute program's evidence of what its tables want
     /// (docs/shader-draw-form.md §12.4 step 41): its first dispatch the
     /// host takes, made or refused.
@@ -304,11 +321,21 @@ pub enum Said {
     /// open, and why (docs/shader-draw-form.md §12.4 step 52): its first
     /// failure only.
     HeapRecordCommit(u64),
-    /// A compute program's wide entry reported an address its loads were
-    /// not given, and what it taught, by kind (docs/shader-draw-form.md
-    /// §12.4 step 56): its first such report only.
+    /// A held commit at this base that the walk over the buffers a wide
+    /// draw's slots name could not open, and why (docs/shader-draw-form.md
+    /// §12.4 steps 86 and 93): its first failure only.
+    SlotCommit(u64),
+    /// A held commit at this base that a wide compute entry's table of
+    /// learned commits, or the one draws share, could not be given, and why
+    /// (docs/shader-draw-form.md §12.4 steps 123 and 134): its first failure
+    /// only.
+    LearnedCommit(u64),
+    /// An entry of a compute program or a description reported an address
+    /// its loads were not given, and what it taught, by kind
+    /// (docs/shader-draw-form.md §12.4 steps 56 and 134): its first such
+    /// report only.
     Miss(
-        usize,
+        Subject,
         std::mem::Discriminant<anaconda_memory::list::learned::Miss>,
     ),
     /// A made draw or dispatch that reached no stop.
@@ -316,6 +343,10 @@ pub enum Said {
     /// A draw or dispatch whose arguments were refused, and which check
     /// refused them (docs/shader-draw-form.md §12.4 step 38).
     Arguments(Subject, ArgumentsRefusal),
+    /// A description whose vertices store to a region of title memory the
+    /// draw could not be given to write (docs/shader-draw-form.md §12.4 step
+    /// 130): its first such draw only.
+    WrittenNotGiven(usize),
     /// An image a draw's or dispatch's program names and was not given
     /// (docs/shader-draw-form.md §12.4 step 87), once for each such image.
     ImageNotGiven(Subject, ImageUse),
@@ -334,21 +365,23 @@ impl fmt::Display for Said {
             Said::SecondRegion(description) => write!(f, "second region {description}"),
             Said::NoRegion(description) => write!(f, "no region {description}"),
             Said::TableShadowed(description) => write!(f, "table shadowed {description}"),
-            Said::Memory(program, why) => {
-                write!(f, "{}: memory: {why}", Subject::Program(*program))
+            Said::Memory(subject, why) => write!(f, "{subject}: memory: {why}"),
+            Said::Table(subject, parameter, why, regions) => {
+                write!(f, "table {subject} {parameter} {why:?} {regions}")
             }
-            Said::Table(program, parameter, why, regions) => {
-                write!(f, "table {program} {parameter} {why:?} {regions}")
-            }
-            Said::BufferPastMost(program, parameter, slot, regions) => {
-                write!(f, "buffer past most {program} {parameter} {slot} {regions}")
+            Said::HeapShadowed(subject) => write!(f, "heap shadowed {subject}"),
+            Said::Buffer(subject, parameter, slot, why, regions) => {
+                write!(f, "buffer {subject} {parameter} {slot} {why:?} {regions}")
             }
             Said::TablesWanted(program) => write!(f, "tables wanted {program}"),
             Said::UnheldSlots(program) => write!(f, "unheld slots {program}"),
             Said::HeapRecords(program) => write!(f, "heap records {program}"),
             Said::HeapRecordCommit(base) => write!(f, "heap record commit {base:#x}"),
-            Said::Miss(program, kind) => write!(f, "miss {program} {kind:?}"),
+            Said::SlotCommit(base) => write!(f, "mesh slot commit {base:#x}"),
+            Said::LearnedCommit(base) => write!(f, "learned commit {base:#x}"),
+            Said::Miss(subject, kind) => write!(f, "miss {subject} {kind:?}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
+            Said::WrittenNotGiven(description) => write!(f, "written region {description}"),
             Said::ImageNotGiven(subject, image) => write!(f, "{subject}: {image:?} not given"),
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }
@@ -418,28 +451,40 @@ impl SaidOnce {
         Some(made)
     }
 
-    /// The line on compute program `program` refused for its memory for
-    /// `why`, the first time it is refused for that reason; a table's, or
-    /// a buffer's past the most regions, is the same reason at another
-    /// address ([`Said::Table`], [`Said::BufferPastMost`]).
-    pub fn memory_refused(&mut self, program: usize, why: RegionRefusal) -> Option<String> {
+    /// The line on a dispatch or wide draw of `subject` refused for its
+    /// memory for `why`, the first time it is refused for that reason; a
+    /// table's, a named buffer's, or a region the view heap would be read
+    /// in, is the same reason at another address ([`Said::Table`],
+    /// [`Said::Buffer`], [`Said::HeapShadowed`]).
+    pub fn memory_refused(&mut self, subject: Subject, why: RegionRefusal) -> Option<String> {
         let key = match &why {
             RegionRefusal::Table { parameter, why, .. } => {
                 let regions = match why {
                     TableRefusal::PastMost(regions) => regions.len(),
                     _ => 0,
                 };
-                Said::Table(program, *parameter, std::mem::discriminant(why), regions)
+                Said::Table(subject, *parameter, std::mem::discriminant(why), regions)
             }
             RegionRefusal::PastMost {
-                parameter,
-                slot,
-                regions,
-                ..
-            } => Said::BufferPastMost(program, *parameter, *slot, regions.len()),
-            _ => return self.first(Said::Memory(program, why), Said::to_string),
+                parameter, slot, ..
+            }
+            | RegionRefusal::Straddles {
+                parameter, slot, ..
+            }
+            | RegionRefusal::BufferShadowed {
+                parameter, slot, ..
+            } => {
+                let regions = match &why {
+                    RegionRefusal::PastMost { regions, .. } => regions.len(),
+                    _ => 0,
+                };
+                let kind = std::mem::discriminant(&why);
+                Said::Buffer(subject, *parameter, *slot, kind, regions)
+            }
+            RegionRefusal::Shadowed { .. } => Said::HeapShadowed(subject),
+            _ => return self.first(Said::Memory(subject, why), Said::to_string),
         };
-        self.first(key, |_| Said::Memory(program, why).to_string())
+        self.first(key, |_| Said::Memory(subject, why).to_string())
     }
 
     /// Whether `key` is said now for the first time, for a line made from
@@ -458,7 +503,7 @@ mod tests {
         let mut said = SaidOnce::default();
         let mut formatted = 0;
         let mut refuse = |why: RegionRefusal| {
-            said.first(Said::Memory(3, why), |key| {
+            said.first(Said::Memory(Subject::Program(3), why), |key| {
                 formatted += 1;
                 format!("{key:?}")
             })
@@ -469,7 +514,10 @@ mod tests {
         assert_eq!(formatted, 2);
         // Another program, or another kind of line, is its own key.
         assert!(said
-            .first(Said::Memory(4, RegionRefusal::NoTable), |_| String::new())
+            .first(
+                Said::Memory(Subject::Program(4), RegionRefusal::NoTable),
+                |_| String::new()
+            )
             .is_some());
         assert!(said.first(Said::Descriptor(3), |_| String::new()).is_some());
         assert!(said
@@ -484,7 +532,7 @@ mod tests {
     }
 
     #[test]
-    fn a_region_refused_is_said_once_a_program_place_and_kind_whatever_its_address() {
+    fn a_region_refused_is_said_once_a_subject_place_and_kind_whatever_its_address() {
         let mut said = SaidOnce::default();
         let past = |regions| TableRefusal::PastMost(vec![Span { base: 0, bytes: 1 }; regions]);
         let mut refuse = |program, parameter, base, why| {
@@ -496,20 +544,25 @@ mod tests {
             };
             said.memory_refused(program, why)
         };
+        let of = Subject::Program;
         assert_eq!(
-            refuse(3, 1, 0x5000, past(3)).as_deref(),
+            refuse(of(3), 1, 0x5000, past(3)).as_deref(),
             Some(
-                "compute program 3: memory: root table 1 at 0x5000+0x20 is in none of the 3 \
-                 regions a dispatch is given: 0x0+0x1 0x0+0x1 0x0+0x1"
+                "compute program 3: memory: root table 1 at 0x5000+0x20 is not whole in the 3 \
+                 regions its waves are given: 0x0+0x1 0x0+0x1 0x0+0x1"
             )
         );
-        assert_eq!(refuse(3, 1, 0x6000, past(3)), None, "another handle");
+        assert_eq!(refuse(of(3), 1, 0x6000, past(3)), None, "another handle");
+        // A mesh draw's description of the same number is another subject.
+        let line = refuse(Subject::Description(3), 1, 0x5000, past(3)).unwrap();
+        let start = "description 3: memory: root table 1 at 0x5000+0x20 is not whole";
+        assert!(line.starts_with(start), "{line}");
         for (program, parameter, why) in [
-            (3, 1, TableRefusal::Carries),
-            (3, 1, TableRefusal::Shadowed(Span { base: 0, bytes: 1 })),
-            (3, 1, past(8)),
-            (3, 2, past(3)),
-            (4, 1, past(3)),
+            (of(3), 1, TableRefusal::Carries),
+            (of(3), 1, TableRefusal::Shadowed(Span { base: 0, bytes: 1 })),
+            (of(3), 1, past(8)),
+            (of(3), 2, past(3)),
+            (of(4), 1, past(3)),
         ] {
             assert!(refuse(program, parameter, 0x5000, why).is_some());
         }
@@ -521,21 +574,53 @@ mod tests {
                 slot,
                 regions: vec![Span { base: 0, bytes: 1 }; regions],
             };
-            said.memory_refused(3, why)
+            said.memory_refused(of(3), why)
         };
         assert!(past(0x5000, 2, 3).is_some());
         assert_eq!(past(0x6000, 2, 3), None, "another address");
         assert!(past(0x5000, 3, 3).is_some(), "another slot");
         assert!(past(0x5000, 2, 8).is_some(), "on the wide entry");
+        let (parameter, slot) = (1, 2);
+        let [near, far, region] = [0x5000, 0x6000, 0].map(|base| Span { base, bytes: 1 });
+        let straddles = |buffer| RegionRefusal::Straddles {
+            buffer,
+            parameter,
+            slot,
+            at: 0x7000,
+            why: Box::new(RegionRefusal::NotHeld(0x7000)),
+        };
+        let shadowed = |buffer| RegionRefusal::BufferShadowed {
+            buffer,
+            parameter,
+            slot,
+            region,
+        };
+        assert!(said.memory_refused(of(3), straddles(near)).is_some());
+        assert_eq!(said.memory_refused(of(3), straddles(far)), None);
+        assert!(said.memory_refused(of(3), shadowed(near)).is_some());
+        assert_eq!(said.memory_refused(of(3), shadowed(far)), None);
+        // The view heap in a region at another address, of a mesh draw.
+        let mut heap_in = |subject, base| {
+            let heap = Span {
+                base: 0x2_0000_5000,
+                bytes: 0x2000,
+            };
+            let region = Span { base, bytes: 1 };
+            said.memory_refused(subject, RegionRefusal::Shadowed { heap, region })
+        };
+        let draw = Subject::Description(3);
+        assert!(heap_in(draw, 0x5000).is_some());
+        assert_eq!(heap_in(draw, 0x6000), None, "another region");
+        assert!(heap_in(Subject::Description(4), 0x6000).is_some());
         // Any other refusal is its own, as its addresses say it.
         assert!(said
-            .memory_refused(3, RegionRefusal::NotHeld(0x1000))
+            .memory_refused(of(3), RegionRefusal::NotHeld(0x1000))
             .is_some());
         assert!(said
-            .memory_refused(3, RegionRefusal::NotHeld(0x1000))
+            .memory_refused(of(3), RegionRefusal::NotHeld(0x1000))
             .is_none());
         assert!(said
-            .memory_refused(3, RegionRefusal::NotHeld(0x2000))
+            .memory_refused(of(3), RegionRefusal::NotHeld(0x2000))
             .is_some());
     }
 
@@ -615,18 +700,19 @@ mod tests {
                         span(0x7000, 0x100),
                     ],
                 },
-                "the buffer 0x9000+0x10 of root table 2 slot 4 is in none of the 3 regions a \
-                 dispatch is given: 0x1000+0x100 0x5000+0x100 0x7000+0x100",
+                "the buffer 0x9000+0x10 of root table 2 slot 4 is not whole in the 3 regions its \
+                 waves are given: 0x1000+0x100 0x5000+0x100 0x7000+0x100",
             ),
             (
                 RegionRefusal::Straddles {
                     buffer: span(0x50f0, 0x20),
                     parameter: 2,
                     slot: 1,
-                    region: span(0x5000, 0x100),
+                    at: 0x5100,
+                    why: Box::new(RegionRefusal::NotHeld(0x5100)),
                 },
-                "the buffer 0x50f0+0x20 of root table 2 slot 1 runs past the region \
-                 0x5000+0x100 opened at it",
+                "the buffer 0x50f0+0x20 of root table 2 slot 1 runs on past the regions \
+                 given for it at 0x5100: no region holds 0x5100",
             ),
             (
                 RegionRefusal::BufferShadowed {
@@ -669,7 +755,7 @@ mod tests {
                     span(0x1000, 0x100),
                     span(0x7000, 0x100),
                 ])),
-                "root table 1 at 0x5000+0x40 is in none of the 2 regions a dispatch is given: \
+                "root table 1 at 0x5000+0x40 is not whole in the 2 regions its waves are given: \
                  0x1000+0x100 0x7000+0x100",
             ),
             (
@@ -692,7 +778,7 @@ mod tests {
             (Said::Descriptor(3), "descriptor 3"),
             (Said::Made(3), "made compute program 3"),
             (
-                Said::Memory(3, RegionRefusal::NotHeld(0x40)),
+                Said::Memory(Subject::Program(3), RegionRefusal::NotHeld(0x40)),
                 "compute program 3: memory: no region holds 0x40",
             ),
             (
@@ -738,6 +824,16 @@ mod tests {
         assert_eq!(
             Said::HeapRecordCommit(0x1000).to_string(),
             "heap record commit 0x1000"
+        );
+        assert!(said.first_time(Said::SlotCommit(0x1000)), "its own key");
+        assert_eq!(
+            Said::SlotCommit(0x1000).to_string(),
+            "mesh slot commit 0x1000"
+        );
+        assert!(said.first_time(Said::LearnedCommit(0x1000)), "its own key");
+        assert_eq!(
+            Said::LearnedCommit(0x1000).to_string(),
+            "learned commit 0x1000"
         );
     }
 }

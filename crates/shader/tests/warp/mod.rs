@@ -23,6 +23,7 @@ use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
 use anaconda_measure::HatchTally;
+use anaconda_rdna::Wave;
 use anaconda_shader::{
     lower, lower_compute, lower_lane, lower_lane_fetching, ColourTarget, Launch, Linkage, Lowered,
     PixelLaunch, Region, Slot, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, ENTRY, PIXEL_PROFILE,
@@ -52,9 +53,9 @@ const DWORD: usize = 4;
 // `memory1` is bound to `memory` again when it gives no second region
 // (its header's count is 0).
 use anaconda_d3d12::gpu::draw::{
-    COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_MEMORY1_ROOT as MEMORY1,
-    COMPUTE_MEMORY_ROOT as MEMORY, COMPUTE_STOPS_ROOT as STOPS, COMPUTE_WAVES_ROOT as WAVES,
-    COMPUTE_WRITABLE_MEMORY_ROOTS as WRITABLE_MEMORY,
+    COMPUTE_IMAGE_ROOT, COMPUTE_LAUNCH_ROOT as LAUNCH, COMPUTE_STOPS_ROOT as STOPS,
+    COMPUTE_WAVES_ROOT as WAVES, COMPUTE_WRITABLE_MEMORY_ROOTS as WRITABLE_MEMORY,
+    MESH_MEMORY_ROOTS as MESH_MEMORY,
 };
 use draw::Counter;
 
@@ -81,7 +82,7 @@ fn turn() -> MutexGuard<'static, ()> {
 /// cargo-nextest on Windows) runs them on WARP side by side; in one process
 /// the parts take turns. So many that, with no shader compiled before,
 /// each ends well inside CI's limit per test.
-const PARTS: usize = 8;
+const PARTS: usize = 16;
 
 #[test]
 fn every_program_of_part_0_leaves_each_wave_as_the_interpreter_does() {
@@ -121,6 +122,46 @@ fn every_program_of_part_6_leaves_each_wave_as_the_interpreter_does() {
 #[test]
 fn every_program_of_part_7_leaves_each_wave_as_the_interpreter_does() {
     every_program_of_part_leaves_each_wave_as_the_interpreter_does(7);
+}
+
+#[test]
+fn every_program_of_part_8_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(8);
+}
+
+#[test]
+fn every_program_of_part_9_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(9);
+}
+
+#[test]
+fn every_program_of_part_10_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(10);
+}
+
+#[test]
+fn every_program_of_part_11_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(11);
+}
+
+#[test]
+fn every_program_of_part_12_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(12);
+}
+
+#[test]
+fn every_program_of_part_13_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(13);
+}
+
+#[test]
+fn every_program_of_part_14_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(14);
+}
+
+#[test]
+fn every_program_of_part_15_leaves_each_wave_as_the_interpreter_does() {
+    every_program_of_part_leaves_each_wave_as_the_interpreter_does(15);
 }
 
 /// Every [`PARTS`]th program of the corpus from the `part`th compiles in
@@ -168,7 +209,42 @@ fn every_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
     assert!(refused.is_empty(), "{}", refused.join("\n"));
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves, None)
+        run(&gpu, &root, &code, before, &[image], launch, waves, None)
+    });
+}
+
+/// The corpus's programs of waves of 32 lanes are checked in this many
+/// parts, for the reason of [`PARTS`].
+const NARROW_PARTS: usize = 2;
+
+#[test]
+fn every_narrow_program_of_part_0_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_narrow_program_of_part_leaves_each_wave_as_the_interpreter_does(0);
+}
+
+#[test]
+fn every_narrow_program_of_part_1_leaves_each_wave_of_32_lanes_as_the_interpreter_does() {
+    every_narrow_program_of_part_leaves_each_wave_as_the_interpreter_does(1);
+}
+
+/// Every [`NARROW_PARTS`]th of the programs whose instructions follow the
+/// wave's size, from the `part`th, leaves each wave of 32 lanes as the
+/// interpreter does (docs/shader-draw-form.md §12.4 step 88).
+fn every_narrow_program_of_part_leaves_each_wave_as_the_interpreter_does(part: usize) {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let root = root_signature(&gpu);
+    let programs: Vec<Vec<u32>> = corpus::narrow_programs()
+        .into_iter()
+        .skip(part)
+        .step_by(NARROW_PARTS)
+        .collect();
+    let mut compiled = Compiled::default();
+    corpus::check_narrow(&programs, |lowered, before, image, launch, waves| {
+        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
+        run(&gpu, &root, &code, before, &[image], launch, waves, None)
     });
 }
 
@@ -182,7 +258,7 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     // The draw form's vertex entry of each fetching program compiles too.
     for program in corpus::FETCH_PROGRAMS {
         for fetch in &corpus::fetches() {
-            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch);
+            let lane = lower_lane_fetching(program, corpus::STEP_LIMIT, fetch, false);
             let vertex = lane.vertex(&VERTEX_INDEX).unwrap();
             if let Err(error) = compile(&vertex, VERTEX_PROFILE) {
                 panic!("{program:#x?}, vertex: {error}");
@@ -192,7 +268,7 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves, None)
+        run(&gpu, &root, &code, before, &[image], launch, waves, None)
     });
 }
 
@@ -204,10 +280,12 @@ fn a_pixels_helper_lanes_leave_each_wave_as_the_interpreter_does() {
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
     let mut compiled = Compiled::default();
-    corpus::check_helpers(|lowered, before, image, launch, waves| {
-        let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves, None)
-    });
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        corpus::check_helpers(wave, |lowered, before, image, launch, waves| {
+            let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
+            run(&gpu, &root, &code, before, &[image], launch, waves, None)
+        });
+    }
 }
 
 #[test]
@@ -217,10 +295,13 @@ fn a_pixels_quad_leaves_each_wave_as_the_interpreter_does() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let root = root_signature(&gpu);
-    corpus::quad::check_quads(|lowered, before, image, launch, waves| {
-        let code = compile(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves, None)
-    });
+    let mut compiled = Compiled::default();
+    for wave in [Wave::Wave64, Wave::Wave32] {
+        corpus::quad::check_quads(wave, |lowered, before, image, launch, waves| {
+            let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
+            run(&gpu, &root, &code, before, &[image], launch, waves, None)
+        });
+    }
 }
 
 #[test]
@@ -232,13 +313,13 @@ fn the_sine_and_cosine_of_every_exponent_are_the_interpreters() {
     let root = root_signature(&gpu);
     corpus::check_turns(|lowered, before, image, launch, waves| {
         let code = compile(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves, None)
+        run(&gpu, &root, &code, before, &[image], launch, waves, None)
     });
 }
 
 /// The corpus's writing programs are checked in this many parts, for the
 /// reason of [`PARTS`].
-const WRITING_PARTS: usize = 12;
+const WRITING_PARTS: usize = 60;
 
 #[test]
 fn every_writing_program_of_part_0_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
@@ -300,6 +381,246 @@ fn every_writing_program_of_part_11_leaves_each_wave_and_its_memory_as_the_inter
     every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(11);
 }
 
+#[test]
+fn every_writing_program_of_part_12_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(12);
+}
+
+#[test]
+fn every_writing_program_of_part_13_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(13);
+}
+
+#[test]
+fn every_writing_program_of_part_14_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(14);
+}
+
+#[test]
+fn every_writing_program_of_part_15_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(15);
+}
+
+#[test]
+fn every_writing_program_of_part_16_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(16);
+}
+
+#[test]
+fn every_writing_program_of_part_17_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(17);
+}
+
+#[test]
+fn every_writing_program_of_part_18_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(18);
+}
+
+#[test]
+fn every_writing_program_of_part_19_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(19);
+}
+
+#[test]
+fn every_writing_program_of_part_20_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(20);
+}
+
+#[test]
+fn every_writing_program_of_part_21_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(21);
+}
+
+#[test]
+fn every_writing_program_of_part_22_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(22);
+}
+
+#[test]
+fn every_writing_program_of_part_23_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(23);
+}
+
+#[test]
+fn every_writing_program_of_part_24_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(24);
+}
+
+#[test]
+fn every_writing_program_of_part_25_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(25);
+}
+
+#[test]
+fn every_writing_program_of_part_26_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(26);
+}
+
+#[test]
+fn every_writing_program_of_part_27_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(27);
+}
+
+#[test]
+fn every_writing_program_of_part_28_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(28);
+}
+
+#[test]
+fn every_writing_program_of_part_29_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(29);
+}
+
+#[test]
+fn every_writing_program_of_part_30_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(30);
+}
+
+#[test]
+fn every_writing_program_of_part_31_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(31);
+}
+
+#[test]
+fn every_writing_program_of_part_32_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(32);
+}
+
+#[test]
+fn every_writing_program_of_part_33_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(33);
+}
+
+#[test]
+fn every_writing_program_of_part_34_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(34);
+}
+
+#[test]
+fn every_writing_program_of_part_35_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(35);
+}
+
+#[test]
+fn every_writing_program_of_part_36_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(36);
+}
+
+#[test]
+fn every_writing_program_of_part_37_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(37);
+}
+
+#[test]
+fn every_writing_program_of_part_38_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(38);
+}
+
+#[test]
+fn every_writing_program_of_part_39_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(39);
+}
+
+#[test]
+fn every_writing_program_of_part_40_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(40);
+}
+
+#[test]
+fn every_writing_program_of_part_41_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(41);
+}
+
+#[test]
+fn every_writing_program_of_part_42_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(42);
+}
+
+#[test]
+fn every_writing_program_of_part_43_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(43);
+}
+
+#[test]
+fn every_writing_program_of_part_44_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(44);
+}
+
+#[test]
+fn every_writing_program_of_part_45_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(45);
+}
+
+#[test]
+fn every_writing_program_of_part_46_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(46);
+}
+
+#[test]
+fn every_writing_program_of_part_47_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(47);
+}
+
+#[test]
+fn every_writing_program_of_part_48_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(48);
+}
+
+#[test]
+fn every_writing_program_of_part_49_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(49);
+}
+
+#[test]
+fn every_writing_program_of_part_50_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(50);
+}
+
+#[test]
+fn every_writing_program_of_part_51_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(51);
+}
+
+#[test]
+fn every_writing_program_of_part_52_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(52);
+}
+
+#[test]
+fn every_writing_program_of_part_53_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(53);
+}
+
+#[test]
+fn every_writing_program_of_part_54_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(54);
+}
+
+#[test]
+fn every_writing_program_of_part_55_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(55);
+}
+
+#[test]
+fn every_writing_program_of_part_56_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(56);
+}
+
+#[test]
+fn every_writing_program_of_part_57_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(57);
+}
+
+#[test]
+fn every_writing_program_of_part_58_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(58);
+}
+
+#[test]
+fn every_writing_program_of_part_59_leaves_each_wave_and_its_memory_as_the_interpreter_does() {
+    every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpreter_does(59);
+}
+
 /// Every [`WRITING_PARTS`]th writing program from the `part`th compiles in
 /// both compute entries and leaves each wave and its memory as the
 /// interpreter does.
@@ -319,6 +640,7 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
         .skip(part)
         .step_by(WRITING_PARTS)
         .collect();
+    let mut times: Vec<Timed> = Vec::new();
     for program in &programs {
         let lowered = lower_compute(program, corpus::STEP_LIMIT);
         let entries = [
@@ -326,13 +648,17 @@ fn every_writing_program_of_part_leaves_each_wave_and_its_memory_as_the_interpre
             ("pass", lowered.compute_waves(GROUP_THREADS).unwrap()),
         ];
         for (form, hlsl) in entries {
-            if let Err(error) = compiled.code(&hlsl, PROFILE) {
+            let started = Instant::now();
+            let code = compiled.code(&hlsl, PROFILE);
+            times.push((form, started.elapsed(), program.clone()));
+            if let Err(error) = code {
                 refused.push(format!("{program:#x?}, {form}: {error}"));
             }
         }
     }
+    report(&times);
     assert!(refused.is_empty(), "{}", refused.join("\n"));
-    corpus::check_writing(&programs, |lowered, before, image, launch| {
+    corpus::check_writing(&programs, Wave::Wave64, |lowered, before, image, launch| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
         let [states, memory, _]: [Vec<u32>; 3] = run_writing(
             &gpu,
@@ -374,7 +700,7 @@ fn a_scalar_load_partly_or_wholly_past_its_bound_leaves_each_wave_as_the_interpr
     let mut compiled = Compiled::default();
     corpus::check_all(&programs, |lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, image, None, launch, waves, None)
+        run(&gpu, &root, &code, before, &[image], launch, waves, None)
     });
 }
 
@@ -429,8 +755,7 @@ fn a_load_reads_the_first_region_where_it_gives_the_address_else_the_second() {
         &root,
         &code,
         &before,
-        &first,
-        Some(&second),
+        &[&first, &second],
         &launch,
         worlds.len(),
         None,
@@ -513,7 +838,7 @@ fn colour_targets(pixel: &Lowered, format: ColourFormat) -> Vec<ColourTarget> {
 /// capture, so a passing run shows them (docs/shader-draw-form.md §7).
 fn report(times: &[Timed]) {
     let mut log = std::io::stderr();
-    for form in ["wave", "lane", "vertex", "pixel"] {
+    for form in ["wave", "lane", "vertex", "pixel", "state", "pass"] {
         let of: Vec<&Timed> = times.iter().filter(|t| t.0 == form).collect();
         let total: Duration = of.iter().map(|t| t.1).sum();
         let Some(slowest) = of.iter().max_by_key(|t| t.1) else {
@@ -563,18 +888,18 @@ fn pipeline(gpu: &GpuContext, root: &ID3D12RootSignature, code: &[u8]) -> ID3D12
 }
 
 /// Runs a lowered shader's compiled `code` on the `waves` waves of
-/// `before`, one thread a wave, with the memory `image`, the second
-/// region's `image1` (with none, `image` is bound again), the `launch`
-/// block and the images' `table` if any, and gives their states back:
-/// uploaded, run in place, and read back.
+/// `before`, one thread a wave, with `images` bound as its memory regions
+/// in order (`memory1` the first again when it is alone, and those past
+/// the second only over `root`s of a mesh pass), the `launch` block and
+/// the images' `table` if any, and gives their states back: uploaded, run
+/// in place, and read back.
 #[allow(clippy::too_many_arguments)]
 fn run(
     gpu: &GpuContext,
     root: &ID3D12RootSignature,
     code: &ID3DBlob,
     before: &[u32],
-    image: &[u32],
-    image1: Option<&[u32]>,
+    images: &[&[u32]],
     launch: &[u32],
     waves: usize,
     table: Option<&ID3D12DescriptorHeap>,
@@ -592,8 +917,7 @@ fn run(
 
     let upload = uploaded(device, before);
     // The shader reads the memory where it was uploaded.
-    let memory = uploaded(device, image);
-    let memory1 = image1.map_or_else(|| memory.clone(), |image1| uploaded(device, image1));
+    let memory: Vec<_> = images.iter().map(|image| uploaded(device, image)).collect();
     let launch = uploaded(device, launch);
     let mut desc = buffer_desc(bytes as u64);
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
@@ -623,9 +947,15 @@ fn run(
         list.SetComputeRootSignature(root);
         list.SetPipelineState(&pipeline);
         list.SetComputeRootUnorderedAccessView(WAVES, states.GetGPUVirtualAddress());
-        list.SetComputeRootShaderResourceView(MEMORY, memory.GetGPUVirtualAddress());
         list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
-        list.SetComputeRootShaderResourceView(MEMORY1, memory1.GetGPUVirtualAddress());
+        for (n, root) in MESH_MEMORY
+            .into_iter()
+            .enumerate()
+            .take(memory.len().max(2))
+        {
+            let region = memory.get(n).unwrap_or(&memory[0]);
+            list.SetComputeRootShaderResourceView(root, region.GetGPUVirtualAddress());
+        }
         bind_images(&list, table);
         list.Dispatch(waves as u32, 1, 1);
         list.ResourceBarrier(&[transition(

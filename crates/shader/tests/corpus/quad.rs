@@ -1,16 +1,18 @@
 //! A pixel's wave of its whole quad (docs/shader-draw-form.md §11.7): the
 //! programs run in one, the waves they start from, and a pixel program to
-//! draw. Encodings by llvm-mc (gfx1030, wave64).
+//! draw. Encodings by llvm-mc (gfx1030, wave64); in waves of 32 lanes as
+//! [`program_of`] has them.
 
 use super::image::T_OFFSET;
-use super::{check_pixels, has, Run, ENDPGM, HELPER_PROGRAMS, STEP_LIMIT};
+use super::{check_pixels, has, helper_programs, program_of, worlds_of, Run, ENDPGM, STEP_LIMIT};
+use anaconda_rdna::Wave;
 use anaconda_shader::lower_quad;
 use anaconda_wave::export::{meaning, ColourFormat, Output};
 use anaconda_wave::image::{Image, CHANNELS};
 use anaconda_wave::input::{setup, Param};
 use anaconda_wave::launch::stays_in_quad;
 use anaconda_wave::memory::Memory;
-use anaconda_wave::{Wave64, QUAD_LANES};
+use anaconda_wave::{Refusal, Wave64, QUAD_LANES};
 
 /// What a quad's pixels do with each other over several instructions, and
 /// what is refused in a wave of one quad as in a wave of one lane.
@@ -41,39 +43,40 @@ pub const QUAD_PROGRAMS: [&[u32]; 3] = [
     &[0xbe80_107e, ENDPGM],
 ];
 
-/// The programs run in a wave of a quad: those of the interpreter's tests
-/// that move a value inside each quad, a pixel's helper programs, whose
-/// helpers the wave then holds, and [`QUAD_PROGRAMS`]. The rest run there as
-/// in the one-lane and the whole waves.
-pub fn programs() -> Vec<Vec<u32>> {
+/// The programs run in a quad of a wave of `wave`: those of the
+/// interpreter's tests that move a value inside each quad, a pixel's helper
+/// programs, whose helpers the wave then holds, and [`QUAD_PROGRAMS`]. The
+/// rest run there as in the one-lane and the whole waves.
+pub fn programs(wave: Wave) -> Vec<Vec<u32>> {
     let moves = super::programs().into_iter();
     let moves = moves.filter(|program| has(program, stays_in_quad));
-    let own = HELPER_PROGRAMS.iter().chain(&QUAD_PROGRAMS);
-    moves.chain(own.map(|program| program.to_vec())).collect()
+    let own = QUAD_PROGRAMS.map(|program| program_of(program, wave));
+    moves.chain(helper_programs(wave)).chain(own).collect()
 }
 
 /// The quads of each world that are also run alone: in some worlds all
-/// their lanes are active, in others some or none.
-pub const QUADS: [usize; 3] = [1, 9, 15];
+/// their lanes are active, in others some or none. Those past a wave of 32
+/// lanes are taken from its start again.
+pub const QUADS: [usize; 3] = [1, 10, 15];
 
 /// Each of [`QUADS`] of `world` as a pixel's wave of its own.
 pub fn of(world: &Wave64) -> [Wave64; QUADS.len()] {
     let mut world = world.clone();
     (world.pixel_quads, world.writable) = (true, false);
-    QUADS.map(|quad| world.quad(quad))
+    QUADS.map(|quad| world.quad(quad % (world.wave.lanes() / QUAD_LANES)))
 }
 
-/// The quads of every world.
-pub fn worlds() -> Vec<Wave64> {
-    super::worlds().iter().flat_map(of).collect()
+/// The quads of every world of waves of `wave`.
+pub fn worlds(wave: Wave) -> Vec<Wave64> {
+    worlds_of(wave).iter().flat_map(of).collect()
 }
 
 /// Runs each of [`programs`] on every quad, on the interpreter and lowered
 /// for a quad ([`lower_quad`]), and compares them as
 /// [`check_all`](super::check_all) does.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn check_quads(run: impl Run) {
-    check_pixels(programs(), lower_quad, &worlds(), run);
+pub fn check_quads(wave: Wave, run: impl Run) {
+    check_pixels(&programs(wave), lower_quad, &worlds(wave), run);
 }
 
 /// A pixel program that needs its quad in each way one does, drawn by the
@@ -153,47 +156,68 @@ pub fn barycentrics(lane: usize, drawn: &Drawn) -> [[u32; 2]; QUAD_LANES] {
     std::array::from_fn(|of| read[lane ^ of])
 }
 
-/// A pixel's wave launched with a lane for each of `barycentrics`, `covered`
-/// of them active, [`PARAMETERS`] set up and `image` given, its T# at the
-/// start of `memory`; `prim_mask` is the primitive mask and M0.
+/// A pixel's wave of `size` launched with a lane for each of `barycentrics`,
+/// `covered` of them active, [`PARAMETERS`] set up and `image` given, its T#
+/// at the start of `memory`; `prim_mask` is the primitive mask and M0.
 pub fn launched(
+    size: Wave,
     memory: &Memory,
     prim_mask: u32,
     barycentrics: &[[u32; 2]],
     covered: u64,
     image: &Image,
 ) -> Wave64 {
+    let given = (PARAMETERS, std::slice::from_ref(image));
+    launched_with(size, memory, prim_mask, barycentrics, covered, given)
+}
+
+/// As [`launched`], attribute 0 set up from the vertices' `parameters` and
+/// `images` given, whose first T# is at the start of `memory`.
+pub fn launched_with(
+    size: Wave,
+    memory: &Memory,
+    prim_mask: u32,
+    barycentrics: &[[u32; 2]],
+    covered: u64,
+    (parameters, images): ([[u32; CHANNELS]; 3], &[Image]),
+) -> Wave64 {
     let mut wave = Wave64::launched_pixel(barycentrics.len());
-    wave.exec = covered;
+    (wave.wave, wave.exec) = (size, covered);
     (wave.m0, wave.prim_mask) = (prim_mask, prim_mask);
     wave.memory = memory.clone();
     wave.sgprs[0] = (memory.base as u32).wrapping_sub(T_OFFSET);
-    wave.images = vec![image.clone()];
+    wave.images = images.to_vec();
     for (lane, [i, j]) in barycentrics.iter().enumerate() {
         wave.set_vgpr(0, lane, *i);
         wave.set_vgpr(1, lane, *j);
-        set_up(&mut wave, lane, PARAMETERS);
+        set_up(&mut wave, (0, lane), parameters, setup);
     }
     wave
 }
 
-/// Gives lane `lane` attribute 0 as set up from the three vertices'
-/// `parameters`.
-pub fn set_up(wave: &mut Wave64, lane: usize, parameters: [[u32; CHANNELS]; 3]) {
+/// Gives lane `lane` attribute `attr` as `set_up` has it from the three
+/// vertices' `parameters`, a channel each.
+pub fn set_up(
+    wave: &mut Wave64,
+    (attr, lane): (u8, usize),
+    parameters: [[u32; CHANNELS]; 3],
+    set_up: fn([u32; 3]) -> Result<[u32; 3], Refusal>,
+) {
     for chan in 0..CHANNELS {
         let values = parameters.map(|parameter| parameter[chan]);
-        let params = setup(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
+        let params = set_up(values).unwrap_or_else(|why| panic!("{values:x?}: {why:?}"));
         for (param, value) in [Param::P0, Param::P10, Param::P20].into_iter().zip(params) {
-            wave.set_attribute_param(0, chan as u8, param, lane, value);
+            wave.set_attribute_param(attr, chan as u8, param, lane, value);
         }
     }
 }
 
 /// What [`PIXEL`] hands on in each launched lane of `wave` on the
-/// interpreter; `None` where the lane was not active, as the pixel is then
-/// discarded.
+/// interpreter; `None` where the lane was not active at either export, as
+/// the pixel is then discarded.
 pub fn handed_on(mut wave: Wave64) -> Vec<Option<Drawn>> {
-    wave.run(PIXEL, u64::from(STEP_LIMIT)).unwrap();
+    let program = program_of(PIXEL, wave.wave);
+    wave.run(&program, u64::from(STEP_LIMIT)).unwrap();
     let lane = |lane| {
         let mut drawn = Drawn::default();
         for (target, colour) in (0..).zip(&mut drawn) {

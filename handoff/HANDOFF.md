@@ -77,7 +77,7 @@ Main includes PR 250 (triangle strips, merged at hand-off). Built but not on mai
 - The GitHub pr-check workflow fails at startup. The owner declined to fix it; don't raise it again.
 - **Windows CI** normally takes 3.5 to 4.5 minutes; over 15 minutes is a bug.
   - In emitted HLSL, never use `[branch] switch(pc)` or run-time-indexed static arrays: FXC then takes minutes.
-  - Use `[unroll]`, not `[loop]`, over values copied from the GS `v[]` input (otherwise X4576).
+  - Copy the GS `v[]` input into one flat array and use `[loop]` over it. FXC refuses a loop over an array of arrays copied from `v` (X4576), and `[unroll]` takes it up to 24 s (docs/shader-draw-form.md §12.4 step 100).
 
 ### Owner's working rules
 

@@ -21,9 +21,11 @@
 //! only (`lane_exec()`), and what a helper lane would hand on stops by
 //! name after those two (docs/shader-draw-form.md §11.2). A pixel's wave of
 //! its whole quad (§11.7) holds the helpers as lanes of its own: nothing
-//! stops for them, a move inside the quad runs
+//! but an image write stops for them, a move inside the quad runs
 //! (`anaconda_wave::launch::stays_in_quad`), and an image sample's footprint
-//! is the difference of the quad's own coordinates.
+//! is the difference of the quad's own coordinates. Each of the quad's
+//! pixels runs the whole wave, so each writes its own lane's texels alone
+//! (`QUAD_STORES`).
 //!
 //! A vertex program lowered with a fetch ([`Emitter::fetching`], design
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
@@ -34,62 +36,68 @@
 //! [`NO_CALLEE`].
 
 use crate::container::VERTEX_INDEX;
-use crate::sample::{image_name, ImageFacts, DESCRIPTOR_NOT_TRACED};
+use crate::sample::{image_name, integers_name, narrowed_text, ImageFacts, DESCRIPTOR_NOT_TRACED};
 use crate::state::{
     done_bit, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC, ALLOC_SENT, EXEC,
     EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
     VCC,
 };
-use crate::{Cost, COMPUTE_REGIONS_FIRST};
-use anaconda_rdna::table::Field;
-use anaconda_rdna::{
-    decode_wave, Encoding, InputMods, Instruction, Modifiers, Operand, Value, Wave,
-};
-use anaconda_wave::access::{vgpr, LaneSource, Register, Source, DWORD_BITS};
+use crate::{Cost, COMPUTE_REGIONS_FIRST, FLOAT_SOURCES};
+use anaconda_rdna::table::{Field, LiteralClass};
+use anaconda_rdna::{decode_wave, Encoding, Instruction, Modifiers, Operand, Value, Wave};
+use anaconda_wave::access::{vgpr, vgpr_pair, LanePair, LaneSource, Register, Source, DWORD_BITS};
+use anaconda_wave::double;
 use anaconda_wave::export::{Plan, REPEATED};
 use anaconda_wave::fetch::{self, unorm8_table, Format, FETCH_RANGE, UNORM8_VALUES};
 use anaconda_wave::float::{self, Basis};
 use anaconda_wave::image::{
-    ImageAccess, ImageGather, ImageOp, CHANNELS, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER,
-    DERIVATIVES, FORMAT as IMAGE_FORMAT, GATHER_NOT_GIVEN, GATHER_TEXELS, LEVEL_MOVED,
-    NOT_GIVEN as IMAGE_NOT_GIVEN, SAMPLER_FORM,
+    ImageAccess, ImageGather, ImageOp, ImageSize, Shape, Texels, BASE_LEVEL, CHANNELS,
+    CUBE_COORDINATE, DEPTH_COMPARE_FUNC, DEPTH_COMPARE_NEVER, DERIVATIVES, FORMAT as IMAGE_FORMAT,
+    FORMAT_32_UINT, GATHER_NOT_GIVEN, GATHER_TEXELS, HEIGHT, IMG_2D, LAST_LEVEL, LEVEL_MOVED,
+    MOST_BIAS, MOST_COORDINATES, MOST_LEVEL, NOT_GIVEN as IMAGE_NOT_GIVEN, OFFSET, SAMPLER_FORM,
+    TEXTURE_FORM, TYPE, WIDTH_HI, WIDTH_LO,
 };
-use anaconda_wave::input::{interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK};
+use anaconda_wave::input::{
+    interpolates, interpolation_op, Interpolated, Param, Read, NOT_THE_PRIM_MASK,
+};
 use anaconda_wave::jump::{
-    link, link_destination, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
+    link, link_destination, place, CALLS, CALL_PLACE, CALL_REGISTER, CODE_NOT_GIVEN, JUMP_REGISTER,
+    READ_PLACE,
 };
 use anaconda_wave::lanes::{
-    dpp16_source, one_destination, swizzle_pattern, swizzle_source, DPP8_INACTIVE_SOURCE,
-    PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMUTE_ACROSS_HALVES, ROW_LANES,
+    dpp16_source, one_destination, permute_refusal, swizzle_pattern, swizzle_source,
+    DPP8_INACTIVE_SOURCE, PERMLANE_BOUND_CTRL, PERMLANE_FI, PERMLANE_WITH_FI, ROW_LANES,
 };
 use anaconda_wave::launch::{
-    refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, LANE_NOT_LAUNCHED,
-    LOD_FROM_QUAD,
+    refusal_unlaunched, refusal_with_helpers, runs_lanes, HELPER_FIRST, HELPER_STORE,
+    LANE_NOT_LAUNCHED, LOD_FROM_QUAD,
 };
-use anaconda_wave::lds::{self, Access, PLACE_REFUSALS};
+use anaconda_wave::lds::{self, Access, Word, BOTH_WORDS, PLACE_REFUSALS, WORD_BYTES};
 use anaconda_wave::memory::{
-    LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID, DESCRIPTOR, DWORD_BYTES,
-    ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER, NOT_GIVEN, OOB_MODE, SCALAR_PAST_BOUND,
-    SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS, SELECT_X, SOFFSET_RANGE, STORE_VALUE,
-    STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
+    registers, GlobalLoad, LaneLoad, Number, ScalarBase, ScalarLoad, Typed, TypedFrom, ADD_TID,
+    D16_VALUES, DESCRIPTOR, DWORD_BYTES, ELEMENT_STRADDLES, FORMAT, HALF_NAN, LOAD_POINTER,
+    NOT_GIVEN, OOB_MODE, SCALAR_PAST_BOUND, SCALAR_UNALIGNED, SELECT, SELECTS_ONE, SELECT_BITS,
+    SELECT_X, SOFFSET_RANGE, STORE_VALUE, STRADDLES, SWIZZLED, TYPED_FORMATS, UNALIGNED,
 };
 use anaconda_wave::mesh::SECOND_ALLOC;
 use anaconda_wave::mix::{self, Part};
 use anaconda_wave::scalar::{
-    destination, immediate, is_64, Condition, Control, Saved, ADD_CONSTANT, CLEAR_BIT,
-    CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64, COUNTER_WAITS, EXEC_OPS, EXTRACT_FIELD,
-    EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT, MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64,
-    SET_REGISTER, SIGNED_FIELD_END,
+    self, compare_constant, compared_constant, destination, immediate, is_64, set_mode, Condition,
+    Control, Saved, ADD_CONSTANT, CLEAR_BIT, CLEAR_BIT_64, CONDITIONAL_MOVE, CONDITIONAL_MOVE_64,
+    COUNTER_WAITS, EXTRACT_FIELD, EXTRACT_SIGNED_FIELD, FIELD_WIDTH, MOVE_CONSTANT,
+    MULTIPLY_CONSTANT, PURE, SET_BIT, SET_BIT_64, SET_REGISTER, SIGNED_FIELD_END,
 };
 use anaconda_wave::sdwa::{self, SubDword, Unused};
 use anaconda_wave::store::{
     Atomic, LaneWrite, WriteOp, ATOMIC_RETURN, SHARED_BARRIER, STORE_CHANNELS, STORE_SELECT,
 };
 use anaconda_wave::vector::{
-    clamps, dpp16_ctrl, lanewise, split, Lanewise, MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE,
+    dpp16_ctrl, lanewise, rests_on_half_mode, split, Lanewise, INDEXED_DESTINATION, INDEXED_SOURCE,
+    MASK_BIT_OF_DISABLED_LANE, MASK_SOURCE, PAST_THE_VGPRS, SWAP, WIDE_SHIFTS,
 };
-use anaconda_wave::{base_name, branch_target, Error, Refusal, Wave64, HALF_LANES};
-use anaconda_wave::{LANES, QUAD_LANES};
+use anaconda_wave::{
+    base_name, branch_target, Error, Refusal, Wave64, HALF_LANES, QUAD_LANES, VGPRS,
+};
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -106,6 +114,8 @@ const HELD_EXEC: &str = "lane_exec()";
 const FIRST_LANE_HELPER: &str = "nonzero(pair(EXEC)) && first_lane(pair(EXEC)) >= HELD";
 /// A 64-bit zero, the value of a source an opcode does not have.
 const ZERO: &str = "uint2(0u, 0u)";
+/// Whether the wave rounds half floats and doubles toward zero.
+const TOWARD_ZERO: &str = "ld(HALF_TOWARD_ZERO) != 0u";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
 
@@ -183,59 +193,120 @@ const TYPED_LANE_REFUSALS: [(Refusal, &str); 7] = [
 const TYPED_LOAD_REFUSALS: usize = 5;
 /// A typed store's helpers, added to a program's tables once.
 const TYPED_STORE: &str = include_str!("store.hlsl");
+/// The helpers of the typed `d16` forms, added to a program's tables once.
+const D16: &str = include_str!("d16.hlsl");
+/// The arithmetic of doubles, added to a program's tables once.
+const DOUBLE: &str = include_str!("double.hlsl");
+/// The helpers of the typed loads and stores that may meet a packed or a
+/// scaled format ([`may_meet_packed`]), added to a program's tables once.
+pub(crate) const PACKED: &str = include_str!("packed.hlsl");
+/// What a typed store needs past [`PACKED`], added once.
+const PACKED_STORE: &str = include_str!("packed_store.hlsl");
 /// The locals a lane's `typed_store` fills and `typed_write` writes.
 const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
 /// facts ([`typed_facts`]).
-const TYPED_NUMBERS: [(Number, &str); 5] = [
+const TYPED_NUMBERS: [(Number, &str); 7] = [
     (Number::Unorm, "TYPED_UNORM"),
     (Number::Snorm, "TYPED_SNORM"),
     (Number::Uint, "TYPED_UINT"),
     (Number::Sint, "TYPED_SINT"),
     (Number::Float, "TYPED_FLOAT"),
+    (Number::Uscaled, "TYPED_USCALED"),
+    (Number::Sscaled, "TYPED_SSCALED"),
 ];
+/// How many of [`TYPED_NUMBERS`] the prelude reads itself.
+const TYPED_PLAIN_NUMBERS: u32 = 5;
 /// A typed format's facts' fields: the log2 of its channel bytes in the
-/// low bits, then its channels, then its number.
+/// low bits (of a packed one's 4), then its channels, then its number; then,
+/// of a packed or a scaled format alone, the bits of each channel.
 const TYPED_SIZE_LOG: u32 = 3;
 const TYPED_CHANNELS_SHIFT: u32 = 2;
 const TYPED_NUMBER_SHIFT: u32 = 5;
+const TYPED_BITS_SHIFT: u32 = 8;
+const TYPED_BITS_WIDTH: u32 = 5;
 /// Entries of the facts table: every value of the 7-bit format field.
 const TYPED_FACTS_ENTRIES: u32 = 1 << 7;
 
-/// The facts prelude.hlsl reads of typed format `typed`: never 0.
+/// Whether the prelude alone does not read typed format `typed`: it is
+/// packed or scaled, so [`PACKED`] makes its channels.
+fn needs_packed(typed: Typed) -> bool {
+    u32::from(typed.bits[0]) != u32::from(typed.bytes) * u8::BITS
+        || matches!(typed.number, Number::Uscaled | Number::Sscaled)
+}
+
+/// Whether a typed load or store whose format comes `from` there may meet a
+/// format that needs [`PACKED`]: a descriptor's is not known here.
+fn may_meet_packed(from: TypedFrom) -> bool {
+    match from {
+        TypedFrom::Descriptor => true,
+        TypedFrom::Instruction(typed) => needs_packed(typed),
+    }
+}
+
+/// The facts prelude.hlsl reads of typed format `typed`, and packed.hlsl of
+/// one that needs it: never 0.
 pub(crate) fn typed_facts(typed: Typed) -> u32 {
     let number = (1..)
         .zip(TYPED_NUMBERS)
         .find(|(_, (n, _))| *n == typed.number)
         .map_or(0, |(i, _)| i);
+    let bits = match needs_packed(typed) {
+        true => typed.bits,
+        false => [0; 4],
+    };
+    let bits = bits
+        .iter()
+        .rev()
+        .fold(0, |all, bits| all << TYPED_BITS_WIDTH | u32::from(*bits));
     u32::from(typed.bytes).trailing_zeros()
         | u32::from(typed.channels) << TYPED_CHANNELS_SHIFT
         | number << TYPED_NUMBER_SHIFT
+        | bits << TYPED_BITS_SHIFT
 }
 
 /// The constants prelude.hlsl's typed loads read: the facts' fields, the
 /// number formats, the lane codes, and `TYPED_FACTS`, each format
-/// number's facts (0 for one not read).
-pub(crate) fn typed_constants() -> String {
+/// number's facts (0 for one not read). With `packed`, a program's that
+/// holds [`PACKED`], also what that reads and the facts of the formats that
+/// need it: no other program reads those, and its text is as it was.
+pub(crate) fn typed_constants(packed: bool) -> String {
     let mut text = String::new();
     let fields = [
         ("TYPED_SIZE_LOG", TYPED_SIZE_LOG),
         ("TYPED_CHANNELS_SHIFT", TYPED_CHANNELS_SHIFT),
         ("TYPED_NUMBER_SHIFT", TYPED_NUMBER_SHIFT),
     ];
+    let read = |typed: &Typed| packed || !needs_packed(*typed);
+    let facts = |format| {
+        let typed = TYPED_FORMATS.iter().find(|(n, _)| *n == format);
+        typed
+            .filter(|(_, typed)| read(typed))
+            .map_or(0, |(_, typed)| typed_facts(*typed))
+    };
+    let of_packed = [
+        ("TYPED_BITS_SHIFT", TYPED_BITS_SHIFT),
+        ("TYPED_BITS_WIDTH", TYPED_BITS_WIDTH),
+        // What a packed element is moved as: its dword. One number names the
+        // format for images and for buffers.
+        ("TYPED_DWORD", facts(FORMAT_32_UINT)),
+    ];
     let numbered = (1..).zip(TYPED_NUMBERS.map(|(_, name)| name));
+    let (plain, scaled): (Vec<_>, Vec<_>) = numbered.partition(|(n, _)| *n <= TYPED_PLAIN_NUMBERS);
     let codes = (1..).zip(TYPED_LANE_REFUSALS.map(|(_, name)| name));
+    let of_packed = scaled
+        .into_iter()
+        .map(|(n, name)| (name, n))
+        .chain(of_packed);
     for (name, value) in fields
         .into_iter()
-        .chain(numbered.chain(codes).map(|(n, name)| (name, n)))
+        .chain(plain.into_iter().chain(codes).map(|(n, name)| (name, n)))
+        .chain(of_packed.filter(|_| packed))
     {
         text += &format!("static const uint {name} = {value}u;\n");
     }
     let facts: Vec<String> = (0..TYPED_FACTS_ENTRIES)
-        .map(|format| {
-            let typed = TYPED_FORMATS.iter().find(|(n, _)| *n == format);
-            format!("{}u", typed.map_or(0, |(_, typed)| typed_facts(*typed)))
-        })
+        .map(|format| format!("{}u", facts(format)))
         .collect();
     text += &format!(
         "static const uint TYPED_FACTS[{TYPED_FACTS_ENTRIES}] = {{ {} }};\n",
@@ -438,7 +509,10 @@ pub(crate) fn reach(emitter: &mut Emitter) -> BTreeMap<usize, Reached> {
 /// Lowers a program's instructions one by one, collecting what the whole
 /// shader needs: its VGPRs, lane patterns and stop reasons.
 pub(crate) struct Emitter<'a> {
-    program: &'a [u32],
+    pub(crate) program: &'a [u32],
+    /// The size of the waves the program is compiled for, by which it is
+    /// decoded: what an instruction's operands are follows from it.
+    pub(crate) wave: Wave,
     /// Whether this is a survey (`crate::survey`): the dword after an
     /// instruction that stops every wave is then a successor too.
     survey: bool,
@@ -465,8 +539,10 @@ pub(crate) struct Emitter<'a> {
     /// ([`float_unit`]).
     pub(crate) float_ops: Vec<&'static str>,
     /// The float opcode, by number, the case being made asks the float
-    /// unit for.
-    float_pass: Option<usize>,
+    /// unit for, and how many values a lane.
+    float_pass: Option<(usize, usize)>,
+    /// The most values a lane any case asks it for.
+    pub(crate) float_words: usize,
     /// Whether the waves are a pixel's (`Wave64::pixel_quads`): the lanes of
     /// the launched lanes' quads that are not launched are helper lanes, none
     /// where whole quads are.
@@ -477,15 +553,35 @@ pub(crate) struct Emitter<'a> {
     pub(crate) images: Option<ImageFacts>,
     /// Whether an image access was met with no facts to lower it by.
     pub(crate) samples: bool,
+    /// The VGPRs the program is given (`Wave64::vgpr_count`).
+    pub(crate) vgprs: usize,
+    /// Whether a move through an index in M0 was met
+    /// ([`Emitter::move_indexed`]).
+    pub(crate) indexes: bool,
+    /// Whether the program reads its own address, and so may read its own
+    /// data ([`Emitter::read_place`]).
+    pub(crate) reads_place: bool,
     /// The VGPR a pixel's wave is launched with I in, J in the next, if
     /// any (`crate::LaneLaunch::barycentrics`).
     pub(crate) barycentrics: Option<u8>,
     /// Whether the waves are given writable memory (`Wave64::writable`, a
     /// compute program's): stores and atomics are lowered, not stopped.
     pub(crate) writable: bool,
+    /// Whether the waves are a vertex's that may write one of the regions
+    /// they read (`Wave64::stores`, `crate::LaneLaunch::stores`): buffer
+    /// stores are lowered, and no atomic.
+    pub(crate) stores: bool,
+    /// Whether the waves, if given more regions than
+    /// [`COMPUTE_REGIONS_FIRST`], read commits that earlier stops named after
+    /// them, and report what they were not given (`crate::Lowered::learns`):
+    /// a compute program's, and a draw's whose launch names the view heap
+    /// (`crate::LaneLaunch::learns`).
+    pub(crate) learns: bool,
     /// The memory regions writable waves are given
     /// (`crate::COMPUTE_REGIONS_FIRST`, or `crate::COMPUTE_REGIONS` for a
-    /// wide entry, §12.4 step 46); the stores and atomics reach each.
+    /// wide entry, §12.4 step 46); the stores and atomics reach each. Of
+    /// the others only the wide ones have more than the two every entry
+    /// reads ([`Emitter::wide`]).
     pub(crate) regions: usize,
     /// The value every texel an image gather reads is assumed to hold, if
     /// the waves are given one (`Wave64::gather_assumed`).
@@ -516,10 +612,12 @@ pub(crate) struct Emitter<'a> {
 }
 
 impl<'a> Emitter<'a> {
-    /// An emitter for `program` in waves launched with `launched` lanes.
+    /// An emitter for `program` in waves of 64 lanes launched with
+    /// `launched` of them.
     pub(crate) fn new(program: &'a [u32], launched: usize) -> Self {
         Emitter {
             program,
+            wave: Wave::Wave64,
             survey: false,
             always: false,
             called: None,
@@ -532,11 +630,17 @@ impl<'a> Emitter<'a> {
             fetches: false,
             float_ops: Vec::new(),
             float_pass: None,
+            float_words: 1,
             pixel_quads: false,
             images: None,
             samples: false,
+            vgprs: VGPRS,
+            indexes: false,
+            reads_place: false,
             barycentrics: None,
             writable: false,
+            stores: false,
+            learns: false,
             regions: COMPUTE_REGIONS_FIRST,
             gather_assumed: None,
             gathers: false,
@@ -549,15 +653,35 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// A new emitter for the same program and launch, to lower it again
-    /// knowing what this one found.
-    pub(crate) fn again(&self) -> Self {
+    /// An emitter for `program` in whole waves of size `wave`, each of
+    /// which holds its own lanes alone.
+    pub(crate) fn whole(program: &'a [u32], wave: Wave) -> Self {
         Emitter {
+            wave,
+            ..Emitter::new(program, wave.lanes())
+        }
+    }
+
+    /// A new emitter for the same program and launch, to lower it again
+    /// knowing what this one found: an index in M0 names a VGPR by its
+    /// place, so a program with one has state for each it is given, in
+    /// order.
+    pub(crate) fn again(&self) -> Self {
+        let mut layout = Layout::holding(self.layout.lanes());
+        for reg in (0..self.vgprs).filter(|_| self.indexes) {
+            layout.vgpr(reg as u8);
+        }
+        Emitter {
+            layout,
+            vgprs: self.vgprs,
+            wave: self.wave,
             survey: self.survey,
             fetching: self.fetching,
             pixel_quads: self.pixel_quads,
             barycentrics: self.barycentrics,
             writable: self.writable,
+            stores: self.stores,
+            learns: self.learns,
             regions: self.regions,
             gather_assumed: self.gather_assumed,
             share_always: self.share_always,
@@ -576,6 +700,26 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// This emitter, when `wide` for waves given
+    /// [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS) memory regions to read
+    /// and none to write, but for the one a vertex's may (`stores`): a mesh
+    /// shader's (docs/shader-draw-form.md §12.4
+    /// step 86), and a vertex's or pixel's whose launch names a table after
+    /// the first (step 93) or the view heap (step 104). Its cases share
+    /// functions however small the program: a case that loads tests eight
+    /// regions, so a function for each instruction comes to twice the code it
+    /// had with two.
+    pub(crate) fn wide(self, wide: bool) -> Self {
+        match wide {
+            true => Emitter {
+                regions: crate::COMPUTE_REGIONS,
+                share_always: true,
+                ..self
+            },
+            false => self,
+        }
+    }
+
     /// EXEC as a lane instruction reads it: in a pixel's waves, the
     /// launched lanes only (`lane_exec()`, as `Wave64::execute` narrows
     /// it); otherwise all of it, as it always was.
@@ -588,7 +732,7 @@ impl<'a> Emitter<'a> {
     }
 
     /// Whether the waves are a pixel's that hold every lane of their quads.
-    fn holds_quads(&self) -> bool {
+    pub(crate) fn holds_quads(&self) -> bool {
         self.pixel_quads && self.layout.lanes() % QUAD_LANES == 0
     }
 
@@ -606,13 +750,13 @@ impl<'a> Emitter<'a> {
         Some((refusal, test))
     }
 
-    /// An emitter that surveys `program` in a whole wave: as
-    /// [`Emitter::new`], and its worklist goes on past an instruction that
-    /// stops every wave. Its shader is not one to run.
-    pub(crate) fn surveying(program: &'a [u32]) -> Self {
+    /// An emitter that surveys `program` in a whole wave of size `wave`:
+    /// as [`Emitter::whole`], and its worklist goes on past an instruction
+    /// that stops every wave. Its shader is not one to run.
+    pub(crate) fn surveying(program: &'a [u32], wave: Wave) -> Self {
         Emitter {
             survey: true,
-            ..Emitter::new(program, LANES)
+            ..Emitter::whole(program, wave)
         }
     }
 
@@ -623,7 +767,7 @@ impl<'a> Emitter<'a> {
     fn case(&mut self, at: usize, successors: &mut Vec<usize>) -> Case {
         let first_stop = self.reasons.len();
         self.always = false;
-        let (text, inst) = match decode_wave(self.program, at, Wave::Wave64) {
+        let (text, inst) = match decode_wave(self.program, at, self.wave) {
             Ok((inst, dwords)) => {
                 let code = self.instruction(at, &inst, at + dwords, successors);
                 (format!("// {inst}\n{code}"), Some(inst))
@@ -683,7 +827,7 @@ impl<'a> Emitter<'a> {
         // then a lane instruction run with a lane active that was not
         // launched (`Wave64::launch_refusal`).
         let lanes = self.layout.lanes();
-        let partial = lanes < LANES;
+        let partial = lanes < self.wave.lanes();
         if let Some(refusal) = refusal_unlaunched(inst, lanes).filter(|_| partial) {
             self.stops_always(at, inst, next, successors);
             return self.stop(refused(refusal));
@@ -693,6 +837,10 @@ impl<'a> Emitter<'a> {
             Wave64::group_refusal(inst)
         } else if self.writable {
             Wave64::writable_refusal(inst)
+        } else if self.pixel_quads {
+            Wave64::pixel_refusal(inst)
+        } else if self.stores {
+            Wave64::vertex_refusal(inst)
         } else {
             Wave64::refusal(inst)
         };
@@ -720,24 +868,29 @@ impl<'a> Emitter<'a> {
         self.float_pass = None;
         let body = match inst.encoding {
             Encoding::Sopp => return self.control(at, inst, name, next, successors),
+            Encoding::Sop1 if name == READ_PLACE => self.read_place(inst, next),
             Encoding::Sop1 | Encoding::Sop2 | Encoding::Sopc | Encoding::Sopk => scalar(inst, name),
-            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 => {
+            _ if interpolates(inst, name) => self.interpolated(inst, name),
+            Encoding::Vop1 | Encoding::Vop2 | Encoding::Vopc | Encoding::Vop3 | Encoding::Vop3p => {
                 self.vector(at, inst, name)
             }
-            Encoding::Vop3p if name == mix::NAME => self.mix(inst),
             Encoding::Ds => self.data_share(at, inst, name),
-            Encoding::Vintrp => self.interpolated(inst, name),
             Encoding::Exp => self.exported(inst),
             Encoding::Smem => self.scalar_load(inst, name),
             Encoding::Mubuf | Encoding::Mtbuf => match LaneWrite::of(inst, name) {
                 // A write the refusal above let through: the wave's memory
-                // is writable.
+                // is writable, or one region of a vertex's.
                 Ok(write) => Some(self.lane_write(inst, &write)),
                 Err(_) => self.lane_load(inst, name),
             },
-            Encoding::Mimg => match ImageGather::of(inst, name) {
-                Ok(gather) => Some(self.image_gather(&gather)),
-                Err(_) => self.image_access(at, inst, name),
+            Encoding::Global => self.global_load(inst, name),
+            Encoding::Mimg => match (ImageGather::of(inst, name), ImageSize::of(inst, name)) {
+                (Ok(gather), _) => Some(self.image_gather(&gather)),
+                (_, Ok(size)) => {
+                    self.approximate.push(name);
+                    Some(self.image_size(&size))
+                }
+                _ => self.image_access(at, inst, name),
             },
             _ => None,
         };
@@ -781,10 +934,14 @@ impl<'a> Emitter<'a> {
         }
         tail += &format!("\n{{\n{}{advance}}}\n", body.commit);
         let text = format!("uint refused = 0u;\n{}", body.compute);
-        if let Some(number) = self.float_pass.take() {
+        if let Some((number, words)) = self.float_pass.take() {
             // The first run only gathers the lanes' operands: the case runs
             // again, on the same step, with the float unit's values.
-            return format!("{text}if (float_given)\n{{\nfloat_given = false;\n{tail}}}\nelse\n{{\nfloat_wanted = {number}u;\n}}\n");
+            let words = match words {
+                1 => String::new(),
+                _ => format!("float_words = {words}u;\n"),
+            };
+            return format!("{text}if (float_given)\n{{\nfloat_given = false;\n{tail}}}\nelse\n{{\nfloat_wanted = {number}u;\n{words}}}\n");
         }
         text + &tail
     }
@@ -793,6 +950,27 @@ impl<'a> Emitter<'a> {
     fn stop(&mut self, reason: Stop) -> String {
         self.reasons.push(reason);
         format!("stop = {}u;\n", self.reasons.len())
+    }
+
+    /// The program's own address (`Wave64::read_place`), of its dword `next`:
+    /// one the interpreter makes up, so counted approximate. The entry's
+    /// `mem_dword` then gives the program's data there (`lib.rs`,
+    /// `program_data`).
+    fn read_place(&mut self, inst: &Instruction, next: usize) -> Option<Body> {
+        let address = place(next);
+        let value = format!(
+            "uint2({:#x}u, {:#x}u)",
+            address as u32,
+            address >> DWORD_BITS
+        );
+        let commit = write(inst, destination(inst).ok()?, &value)?;
+        self.approximate.push(inst.info.name);
+        self.reads_place = true;
+        Some(Body {
+            compute: String::new(),
+            commit,
+            refusals: Vec::new(),
+        })
     }
 
     /// The vertex fetch (design vertex-fetch.md F5) in place of the call
@@ -831,7 +1009,7 @@ impl<'a> Emitter<'a> {
         self.fetches = true;
         // As a lane instruction, in a wave not launched whole
         // (`Wave64::fetch`); tested first in `fetch`.
-        let partial = self.layout.lanes() < LANES;
+        let partial = self.layout.lanes() < self.wave.lanes();
         let mut refusals = FETCH_REFUSALS.to_vec();
         if partial {
             refusals.push(LANE_NOT_LAUNCHED);
@@ -896,35 +1074,49 @@ impl<'a> Emitter<'a> {
             }
             Err(outside) => self.stop(Stop::Program(outside)),
         };
+        let vcc = vcc_mask(inst.wave);
         let condition = match when {
             Condition::Always => return taken,
-            Condition::Scc(true) => "ld(SCC) != 0u",
-            Condition::Scc(false) => "ld(SCC) == 0u",
-            Condition::VccZero(true) => "!nonzero(pair(VCC))",
-            Condition::VccZero(false) => "nonzero(pair(VCC))",
-            Condition::ExecZero(true) => "!nonzero(pair(EXEC))",
-            Condition::ExecZero(false) => "nonzero(pair(EXEC))",
+            Condition::Scc(true) => "ld(SCC) != 0u".to_string(),
+            Condition::Scc(false) => "ld(SCC) == 0u".to_string(),
+            Condition::VccZero(true) => format!("!nonzero({vcc})"),
+            Condition::VccZero(false) => format!("nonzero({vcc})"),
+            Condition::ExecZero(true) => "!nonzero(pair(EXEC))".to_string(),
+            Condition::ExecZero(false) => "nonzero(pair(EXEC))".to_string(),
         };
         successors.push(next);
         format!("if ({condition})\n{{\n{taken}}}\nelse\n{{\ngo = {next}u;\n}}\n")
     }
 
-    /// A VINTRP instruction, while M0 is the wave's primitive mask: every
+    /// An interpolation, while M0 is the wave's primitive mask: every
     /// active lane takes a copy of its attribute's parameter (`Read::Mov`),
     /// or the float unit's `I * P10 + P0` (`Read::P1`) or `J * P20 + D`
-    /// (`Read::P2`), run as `input::INTERPOLATED_AS`. Each lane's inputs
-    /// are read before any lane is written.
+    /// (`Read::P2`), run as `input::INTERPOLATED_AS`. A half-float form
+    /// widens its attribute's half floats first, and the second of them
+    /// (`Read::P2Half`) rounds its result to one. Each lane's inputs are
+    /// read before any lane is written.
     fn interpolated(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let read = Interpolated::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
+        let half = read.half();
         let mut slot = |param| {
-            self.layout
-                .slot(Slot::Attribute(read.attr, read.chan, param))
+            self.layout.slot(match half {
+                Some(word) => Slot::HalfAttribute(read.attr, read.chan, param, word),
+                None => Slot::Attribute(read.attr, read.chan, param),
+            })
         };
         let inputs = match read.read {
             Read::Mov(param) => Err(slot(param)),
-            Read::P1 { i } => Ok((i, slot(Param::P10), Ok(slot(Param::P0)))),
+            Read::P1 { i } | Read::P1Half { i, .. } => {
+                Ok((i, slot(Param::P10), Ok(slot(Param::P0))))
+            }
             Read::P2 { j } => Ok((j, slot(Param::P20), Err(read.dst))),
+            Read::P2Half { j, sum, .. } => Ok((j, slot(Param::P20), Err(sum))),
+        };
+        // What the attribute's slot at `first` gives a lane.
+        let given = |first: usize| match half {
+            Some(_) => format!("widened_half(ld({first}u + lane))"),
+            None => format!("ld({first}u + lane)"),
         };
         let dst = self.layout.vgpr(read.dst);
         let exec = self.exec();
@@ -937,22 +1129,31 @@ impl<'a> Emitter<'a> {
             Ok((weight, difference, addend)) => {
                 let weight = self.layout.vgpr(weight);
                 let addend = match addend {
-                    Ok(p0) => p0,
-                    Err(reg) => self.layout.vgpr(reg),
+                    Ok(p0) => given(p0),
+                    Err(reg) => format!("ld({}u + lane)", self.layout.vgpr(reg)),
                 };
                 let float = interpolation_op();
                 let gather = self.float_gather(
                     inst,
-                    name,
+                    base_name(inst.info.name),
                     &float,
-                    false,
-                    &format!("ld({addend}u + lane)"),
-                    refusals.len(),
+                    float::Output::default(),
+                    &addend,
+                    (refusals.len(), 0),
                 );
-                refusals.extend(float.stops(false));
+                refusals.extend(float.refusals);
                 compute += &format!("uint2 written = {ZERO};\n");
+                let value = match read.placed() {
+                    Some(sub) => sdwa_place(
+                        &format!("half_rounded(value, {TOWARD_ZERO})"),
+                        sub,
+                        &format!("ld({dst}u + lane)"),
+                    ),
+                    None => "value".to_string(),
+                };
                 let lane = format!(
-                    "uint a = ld({weight}u + lane);\nuint b = ld({difference}u + lane);\n{gather}if (why == 0u)\n{{\nlane_result[lane] = value;\nwritten |= lane_mask(lane);\n}}\n"
+                    "uint a = ld({weight}u + lane);\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = {value};\nwritten |= lane_mask(lane);\n}}\n",
+                    given(difference)
                 );
                 (lane, "written")
             }
@@ -972,7 +1173,7 @@ impl<'a> Emitter<'a> {
     fn lane_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let load = LaneLoad::of(inst, name).ok()?;
         if let Some(from) = load.typed {
-            return Some(self.typed_load(&load, from));
+            return Some(self.typed_load(inst, &load, from));
         }
         self.cost.lane_loops += 1;
         let first = load.descriptor;
@@ -994,17 +1195,11 @@ impl<'a> Emitter<'a> {
             "loaded.y == 0u ? {not_given}u : loaded.y == LOADED_SELECTS_ONE ? {selects_one}u : {straddles}u"
         );
         let lane = format!(
-            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 loaded = {read};\nif (loaded.y != 1u && refused == 0u)\n{{\nrefused = {refuse};\n}}\nlane_loaded[i * HELD + lane] = loaded.x;\n}}\n",
-            load.offset, load.dwords
+            "uint2 offset = add_pair(uint2({offset}, 0u), {}u);\n{}",
+            load.offset,
+            dwords_loaded(load.dwords, &read, &refuse)
         );
-        let mut commit = String::new();
-        for i in 0..load.dwords {
-            commit += &format!(
-                "write_loaded({}u, {}u, exec);\n",
-                self.layout.vgpr(load.dst + i),
-                usize::from(i) * self.layout.lanes()
-            );
-        }
+        let commit = self.loaded_written(load.dst, load.dwords);
         let exec = self.exec();
         let compute = format!(
             "uint2 exec = {exec};\n{descriptor}uint why = nonzero(exec) ? {why} : 0u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
@@ -1017,8 +1212,45 @@ impl<'a> Emitter<'a> {
         })
     }
 
-    /// A store or atomic in a wave given writable memory
-    /// (`anaconda_wave::store`): with a lane active, the descriptor's
+    /// A GLOBAL load (`anaconda_wave::memory::GlobalLoad`): each active
+    /// lane's dwords at its 64-bit address, read before any is written. A
+    /// wave with no lane active reads nothing.
+    fn global_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        let load = GlobalLoad::of(inst, name).ok()?;
+        self.cost.lane_loops += 1;
+        let mut address = |i| format!("ld({}u + lane)", self.layout.vgpr(load.address + i));
+        let start = match load.base {
+            Some(first) => format!("add_pair(pair({first}u), {})", address(0)),
+            None => format!("uint2({}, {})", address(0), address(1)),
+        };
+        // The signed offset's two dwords, added as one 64-bit number.
+        let (low, high) = (load.offset as u32, (load.offset >> u32::BITS) as u32);
+        let lane = format!(
+            "uint2 offset = add_pair({start}, {low}u) + uint2(0u, {high}u);\n{}",
+            dwords_loaded(load.dwords, "mem_dword(at)", "1u")
+        );
+        Some(Body {
+            compute: format!("uint2 exec = {};\n{}", self.exec(), each_active_lane(&lane)),
+            commit: self.loaded_written(load.dst, load.dwords),
+            refusals: vec![NOT_GIVEN],
+        })
+    }
+
+    /// Writes the dwords a lane load left in `lane_loaded` to the `dwords`
+    /// VGPRs from `dst`.
+    fn loaded_written(&mut self, dst: u8, dwords: u8) -> String {
+        let written = (0..dwords).map(|i| {
+            format!(
+                "write_loaded({}u, {}u, exec);\n",
+                self.layout.vgpr(dst + i),
+                usize::from(i) * self.layout.lanes()
+            )
+        });
+        written.collect()
+    }
+
+    /// A store or atomic in a wave given writable memory, or a store of
+    /// whole dwords in a vertex's that stores (`anaconda_wave::store`): with a lane active, the descriptor's
     /// refusals, then each active lane's dwords, lowest lane first, placed
     /// as a load places them; the first that no region gives
     /// ([`NOT_GIVEN`]), that straddles ([`STRADDLES`]), or that is out of
@@ -1104,7 +1336,7 @@ impl<'a> Emitter<'a> {
             WriteOp::Store | WriteOp::Typed(_) => {
                 // The data VGPRs' slots, chosen by `i` from constants: a
                 // register's slots are not in order.
-                let slots: Vec<usize> = (0..write.data_dwords)
+                let slots: Vec<usize> = (0..write.values)
                     .map(|i| self.layout.vgpr(place.data + i))
                     .collect();
                 let mut slot = format!("{}u", slots[slots.len() - 1]);
@@ -1113,7 +1345,7 @@ impl<'a> Emitter<'a> {
                 }
                 format!(
                     "{placing}[loop] for (uint i = 0u; i < {}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint data = {slot};\nmemory_store({placed}, ld(data + lane));\n}}\n",
-                    write.data_dwords
+                    write.values
                 )
             }
             WriteOp::Atomic(atomic) => {
@@ -1145,9 +1377,17 @@ impl<'a> Emitter<'a> {
     /// (store.hlsl's `typed_store`, added to the tables once), before any
     /// is written; then the lanes write in ascending order.
     fn typed_store(&mut self, write: &LaneWrite, from: TypedFrom) -> Body {
-        if !self.tables.contains(TYPED_STORE) {
-            self.tables += TYPED_STORE;
+        self.add_once(TYPED_STORE);
+        if write.d16 {
+            self.add_once(D16);
         }
+        let typed_store = if may_meet_packed(from) {
+            self.add_once(PACKED);
+            self.add_once(PACKED_STORE);
+            "packed_typed_store"
+        } else {
+            "typed_store"
+        };
         let place = write.place;
         let first = place.descriptor;
         let TypedPlace {
@@ -1182,7 +1422,12 @@ impl<'a> Emitter<'a> {
             by_count(&pattern)
         );
         let data = (0..4u8)
-            .map(|c| match c < write.data_dwords {
+            .map(|c| match c < write.values {
+                true if write.d16 => {
+                    let pair = self.layout.vgpr(place.data + c / D16_VALUES);
+                    let half = half_of(&format!("ld({pair}u + lane)"), c);
+                    format!("typed_widened({half}, facts)")
+                }
                 true => format!("ld({}u + lane)", self.layout.vgpr(place.data + c)),
                 false => "0u".to_string(),
             })
@@ -1193,7 +1438,7 @@ impl<'a> Emitter<'a> {
             .map_or("0u".to_string(), |sgpr| format!("ld({sgpr}u)"));
         let call = || {
             format!(
-                "typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), places, values, masks)",
+                "{typed_store}({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), places, values, masks)",
                 place.offset
             )
         };
@@ -1205,7 +1450,7 @@ impl<'a> Emitter<'a> {
         let compute = format!(
             "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint count = typed_channels(facts);\nbool in_order = {in_order};\nuint descriptor = {descriptor};\nuint why = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : count > {}u ? {channels_refused}u : in_order ? 0u : {select_refused}u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
             first + 3,
-            write.data_dwords,
+            write.values,
             each_active_lane(&lane)
         );
         Body {
@@ -1221,26 +1466,20 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// Adds `helpers` to the program's tables, unless they hold it.
+    fn add_once(&mut self, helpers: &str) {
+        if !self.tables.contains(helpers) {
+            self.tables += helpers;
+        }
+    }
+
     /// The name of the function that runs `atomic` on the dword a place
     /// names and gives the dword as it was, added to the program's tables
     /// the first time an instruction needs it. It writes through
     /// `RWByteAddressBuffer`'s atomics, whose signed minimum and maximum
     /// are the forms given an `int` (lib.rs, WRITTEN_MEMORY).
     fn atomic_function(&mut self, atomic: Atomic) -> String {
-        let (method, value, signed) = match atomic {
-            Atomic::Swap => ("InterlockedExchange", "value", false),
-            Atomic::CmpSwap => ("InterlockedCompareExchange", "compare, value", false),
-            Atomic::Add => ("InterlockedAdd", "value", false),
-            // Adding the negation is a wrapping subtraction.
-            Atomic::Sub => ("InterlockedAdd", "0u - value", false),
-            Atomic::Smin => ("InterlockedMin", "int(value)", true),
-            Atomic::Umin => ("InterlockedMin", "value", false),
-            Atomic::Smax => ("InterlockedMax", "int(value)", true),
-            Atomic::Umax => ("InterlockedMax", "value", false),
-            Atomic::And => ("InterlockedAnd", "value", false),
-            Atomic::Or => ("InterlockedOr", "value", false),
-            Atomic::Xor => ("InterlockedXor", "value", false),
-        };
+        let (method, value, signed) = interlocked(atomic);
         let name = format!("memory_{}", format!("{atomic:?}").to_lowercase());
         let declaration = format!("uint {name}(uint2 place, uint value, uint compare)");
         if self.tables.contains(&declaration) {
@@ -1323,18 +1562,36 @@ impl<'a> Emitter<'a> {
     /// A typed MUBUF or MTBUF load (`Wave64::typed_read`): with a lane
     /// active, the descriptor's refusals, then the format's and its
     /// selects', then each lane's element (prelude.hlsl's `typed_lane`),
-    /// read before any is written.
-    fn typed_load(&mut self, load: &LaneLoad, from: TypedFrom) -> Body {
+    /// read before any is written. A `d16` form's results are made 16 bits
+    /// by d16.hlsl's `typed_narrowed` and packed; how the console rounds
+    /// them is taken (`anaconda_wave::memory`), so it is counted approximate.
+    // shortcut: counted whatever the format, though one of 8- or 16-bit
+    // integers or half floats rounds nothing; count by the format when a
+    // program's ShaderApproximate count needs to tell them apart.
+    fn typed_load(&mut self, inst: &Instruction, load: &LaneLoad, from: TypedFrom) -> Body {
         self.cost.lane_loops += 1;
+        if load.d16 {
+            self.approximate.push(inst.info.name);
+            self.add_once(D16);
+        }
+        let packed = may_meet_packed(from);
+        if packed {
+            self.add_once(PACKED);
+        }
         let first = load.descriptor;
         let TypedPlace {
             index,
             indexed,
             descriptor,
             mut refusals,
-            facts,
+            mut facts,
             offset,
         } = self.typed_place(first, load.index_vgpr, load.offset_vgpr, from);
+        // An instruction's own format was checked with it (`LaneLoad::of`).
+        if load.d16 && from == TypedFrom::Descriptor {
+            facts = format!("d16_loaded({facts})");
+        }
+        let typed_lane = if packed { "packed_lane" } else { "typed_lane" };
         refusals.extend([FORMAT, SELECT]);
         let (format_refused, select_refused) = (refusals.len() - 1, refusals.len());
         let lane_refusals = TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal);
@@ -1350,18 +1607,17 @@ impl<'a> Emitter<'a> {
             .collect::<Vec<_>>()
             .join(", ");
         let mut lane = format!(
-            "uint4 typed_dwords;\nuint got = typed_lane({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
+            "uint4 typed_dwords;\nuint got = {typed_lane}({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
             load.offset
         );
-        let mut commit = String::new();
-        for j in written {
-            lane += &format!("lane_loaded[{j}u * HELD + lane] = typed_dwords[{j}];\n");
-            commit += &format!(
-                "write_loaded({}u, {}u, exec);\n",
-                self.layout.vgpr(load.dst + j),
-                usize::from(j) * self.layout.lanes()
-            );
+        if load.d16 {
+            lane += &self.narrowed(load);
+        } else {
+            for j in written {
+                lane += &format!("lane_loaded[{j}u * HELD + lane] = typed_dwords[{j}];\n");
+            }
         }
+        let commit = self.loaded_written(load.dst, load.registers());
         let exec = self.exec();
         let compute = format!(
             "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint4 selects = uint4({selects});\nbool fits = {fits};\nbool selects_one = {ones};\nuint descriptor = {descriptor};\nuint why = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : fits ? 0u : {select_refused}u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
@@ -1375,6 +1631,37 @@ impl<'a> Emitter<'a> {
         }
     }
 
+    /// The results `typed_lane` left in `typed_dwords`, made 16 bits and
+    /// packed for the VGPRs of the `d16` load `load`.
+    fn narrowed(&mut self, load: &LaneLoad) -> String {
+        let halves = (0..load.dwords)
+            .map(|j| format!("typed_narrowed(typed_dwords[{j}], facts)"))
+            .collect::<Vec<_>>();
+        let packed = self.packed(load.dst, &halves).into_iter().enumerate();
+        packed
+            .map(|(i, held)| format!("lane_loaded[{i}u * HELD + lane] = {held};\n"))
+            .collect()
+    }
+
+    /// What the VGPRs from `dst` on hold of `halves`, results of 16 bits, two
+    /// to each. A high half no result replaces is kept.
+    fn packed(&mut self, dst: u8, halves: &[String]) -> Vec<String> {
+        let pairs = (dst..=u8::MAX).zip(halves.chunks(usize::from(D16_VALUES)));
+        pairs
+            .map(|(reg, pair)| {
+                let high = match pair {
+                    [_, high] => format!("{high} << {}u", u16::BITS),
+                    _ => format!(
+                        "ld({}u + lane) & {:#x}u",
+                        self.layout.vgpr(reg),
+                        !u32::from(u16::MAX)
+                    ),
+                };
+                format!("{} | ({high})", pair[0])
+            })
+            .collect()
+    }
+
     /// A MIMG instruction (`anaconda_wave::image`), by what the first
     /// lowering found of it ([`Emitter::images`]; with none yet, an empty
     /// body, and [`Emitter::samples`] set). With no lane active nothing is
@@ -1382,18 +1669,25 @@ impl<'a> Emitter<'a> {
     /// words the SGPRs hold; the T# loaded against the words the launch block
     /// names the access's image for
     /// ([`NOT_GIVEN`](anaconda_wave::image::NOT_GIVEN)), which the host
-    /// checked holds the T#'s levels, of its size and format; for a T# of
-    /// several levels, an S# the access does not run through
-    /// (`SAMPLER_FORM`). Then, lane by lane, an `image_sample`'s levels and
-    /// taps where it has several to choose from, by its footprint
-    /// ([`Emitter::gradients`]; `launch::LOD_FROM_QUAD` with none or one not
-    /// finite), and the filtered or gathered texels, a NaN
-    /// coordinate or one too large to snap refused (`float::NAN`), or the
-    /// texel its integer coordinates name, 0 past the image's edge
-    /// (`crate::sample::image_text`). A store writes each active
-    /// lane's texel once nothing refused ([`Emitter::texels_stored`]). The
-    /// host's view gives the channels the T# selects, which the host's check
-    /// makes sure of.
+    /// checked holds the T#'s levels, of its size and format; a T# of a format
+    /// a depth compare, an atomic, or a sample of an image that may be of whole
+    /// numbers does not run through (`TEXTURE_FORM`); for a T# of several
+    /// levels, an S# the access does not run through (`SAMPLER_FORM`). Then,
+    /// lane by lane, an `image_sample`'s levels and taps where it has several
+    /// to choose from, by its footprint ([`Emitter::gradients`];
+    /// `launch::LOD_FROM_QUAD` with none or one not finite) and the bias an
+    /// `image_sample_b` gives, or the levels at the level of detail an
+    /// `image_sample_l` gives, and the filtered or gathered texels, a NaN
+    /// coordinate, bias or level, or a coordinate too large to snap, refused
+    /// (`float::NAN`), or the texel its integer coordinates name, of the level
+    /// an `image_load_mip` gives, 0 past the image's edge or last level
+    /// (`crate::sample::image_text`). A store writes each active lane's texel
+    /// once nothing refused ([`Emitter::texels_stored`]), and an atomic runs on
+    /// it ([`Emitter::texel_atomic`]), one that returns refused with an active
+    /// lane past an edge ([`ATOMIC_RETURN`]). In a pixel's wave of its quad
+    /// either stops first while a lane is active that the host does not cover
+    /// ([`HELPER_STORE`]), and is then the pixel's own lane's. The host's view gives the
+    /// channels the T# selects, which the host's check makes sure of.
     fn image_access(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         let access = ImageAccess::of(inst, name).ok()?;
         let Some(images) = &self.images else {
@@ -1401,7 +1695,7 @@ impl<'a> Emitter<'a> {
             return Some(Body::default());
         };
         let exec = self.exec();
-        let traced = images.accesses.get(&at).copied();
+        let traced = images.accesses.get(&at).cloned();
         let traced = match traced.unwrap_or(Err(DESCRIPTOR_NOT_TRACED)) {
             Ok(traced) => traced,
             Err(refusal) => {
@@ -1415,10 +1709,16 @@ impl<'a> Emitter<'a> {
             }
         };
         let image = image_name(&images.uses, traced.image);
+        let texels = images.uses[traced.image].texels;
         self.cost.lane_loops += 1;
         self.approximate.push(inst.info.name);
         let mut refusals = Vec::new();
         let mut before = String::new();
+        let by_quad = access.op.writes() && self.holds_quads();
+        if by_quad {
+            refusals.push(HELPER_STORE);
+            before = "if ((exec.x & ~covered) != 0u)\n{\nrefused = 1u;\n}\n".to_string();
+        }
         if let Some(sampler) = access.sampler {
             refusals.push(SAMPLER_FORM);
             before = match access.op {
@@ -1427,17 +1727,28 @@ impl<'a> Emitter<'a> {
                 _ => format!(
                     "uint filter = image_filter({sampler}u);\nbool blends = filter != IMAGE_POINT;\nbool run = filter < {};\n",
                     // Which of two filters is the footprint's to say.
-                    match access.op {
-                        ImageOp::Sample => "IMAGE_NOT_RUN",
-                        _ => "IMAGE_MIXED",
+                    match access.op.derives() {
+                        true => "IMAGE_NOT_RUN",
+                        false => "IMAGE_MIXED",
                     }
                 ),
             };
+            let mut of_shape = String::new();
+            if access.shape == Shape::Volume {
+                of_shape += &format!(" || !image_z_run({sampler}u)");
+            }
+            if access.op.derives() && matches!(access.shape, Shape::Line | Shape::Volume) {
+                of_shape += &format!(" || image_aniso_ratio({sampler}u) != 0u");
+            }
+            let looked_at = match access.op {
+                ImageOp::CompareZero => format!("s & {}u", !DEPTH_COMPARE_FUNC.1.mask()),
+                _ => "s".to_string(),
+            };
             before += &format!(
-                "uint s = ld({sampler}u);\nif (!image_sampler_run(s) || !run)\n{{\nrefused = 1u;\n}}\n"
+                "uint s = ld({sampler}u);\nif (!image_sampler_run({looked_at}) || !run{of_shape})\n{{\nrefused = 1u;\n}}\n"
             );
         }
-        if let (ImageOp::Sample, Some(sampler)) = (access.op, access.sampler) {
+        if let (true, Some(sampler)) = (access.op.derives(), access.sampler) {
             refusals.push(LOD_FROM_QUAD);
             before += &format!(
                 "else if (image_filters_differ({sampler}u, filter))\n{{\nrefused = 2u;\n}}\n"
@@ -1451,78 +1762,203 @@ impl<'a> Emitter<'a> {
             access.texture,
             refusals.len()
         );
-        // A load reads the base level of several. A store through them is not
-        // reached: the host gives it no such image
-        // (`anaconda_memory::list::shader_view::stored`).
-        if let Some(sampler) = access.sampler {
-            let not_run = match access.op {
-                ImageOp::Sample => format!(
-                    "image_field({sampler}u, LOD_BIAS_SEC) != 0u || image_field({sampler}u, MIP_FILTER) > MIP_LINEAR"
-                ),
-                _ => {
-                    let moved =
-                        LEVEL_MOVED.map(|(at, bits)| format!("(ld({}u) & {bits}u)", sampler + at));
-                    format!("({}) != 0u", moved.join(" | "))
-                }
-            };
-            before += &format!(
-                "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\nif (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n",
-                t = access.texture
-            );
-        }
-        let place = self.coordinates(&access);
-        let gradients = match access.op {
-            ImageOp::Sample => self.gradients(access.address, traced.coordinates),
+        // The host checked the T#, its type and so these fields too; but not
+        // that its format is one of this access.
+        let t = access.texture;
+        let other_format = match access.op {
+            ImageOp::CompareZero => Some(format!("!image_compares({t}u)")),
+            ImageOp::Atomic(_) => Some(format!(
+                "image_field({t}u, IMAGE_FORMAT) != {FORMAT_32_UINT}u"
+            )),
+            op if op.samples() && texels != Texels::Floats => Some(format!("image_integers({t}u)")),
             _ => None,
         };
-        if let (ImageOp::Sample, None, Some(sampler)) = (access.op, &gradients, access.sampler) {
+        // Nor that it is no cube map's, whose faces no footprint is taken on.
+        let sampled_layers = access.op.samples() && access.shape == Shape::Layers;
+        let of_cube = sampled_layers && access.op.derives();
+        let of_cube = of_cube.then(|| format!("image_cube({t}u)"));
+        for other_format in other_format.into_iter().chain(of_cube) {
+            refusals.push(TEXTURE_FORM);
+            before += &format!(
+                "if (refused == 0u && {other_format})\n{{\nrefused = {}u;\n}}\n",
+                refusals.len()
+            );
+        }
+        let depth = match access.shape {
+            Shape::Line | Shape::Plane => None,
+            Shape::Volume => Some(format!(
+                "max((image_field({t}u, DEPTH) + 1u) >> image_field({t}u, BASE_LEVEL), 1u)"
+            )),
+            Shape::Layers => Some(format!(
+                "image_field({t}u, DEPTH) + 1u - image_field({t}u, BASE_ARRAY)"
+            )),
+        };
+        // The sides its filter takes, and all three for its footprint.
+        let (sides, all_sides) = match depth {
+            Some(depth) if access.sampler.is_some() || access.returns => {
+                before += &format!("uint3 sides = uint3(dims, {depth});\n");
+                ("sides", "sides")
+            }
+            _ => ("dims", "uint3(dims, 1u)"),
+        };
+        // A load of no level reads the base level of several. A store through
+        // them is not reached: the host gives it no such image
+        // (`anaconda_memory::list::shader_view::stored`).
+        if access.sampler.is_some() || access.op == ImageOp::LoadLevel {
+            before += &format!(
+                "uint last = image_field({t}u, LAST_LEVEL) - image_field({t}u, BASE_LEVEL);\n"
+            );
+        }
+        if let Some(sampler) = access.sampler {
+            let not_run = if access.op.takes_levels() {
+                format!(
+                    "image_field({sampler}u, LOD_BIAS_SEC) != 0u || image_field({sampler}u, MIP_FILTER) > MIP_LINEAR"
+                )
+            } else {
+                let moved =
+                    LEVEL_MOVED.map(|(at, bits)| format!("(ld({}u) & {bits}u)", sampler + at));
+                format!("({}) != 0u", moved.join(" | "))
+            };
+            before += &format!(
+                "if (refused == 0u && last != 0u && ({not_run}))\n{{\nrefused = 1u;\n}}\n"
+            );
+        }
+        let mut place = self.coordinates(&access);
+        // A cube map's are found on its faces first, and stay on them.
+        let on_face = (sampled_layers && !access.op.derives()).then(|| {
+            before += &format!("bool cube = image_cube({t}u);\ns = cube ? IMAGE_HELD : s;\n");
+            std::mem::replace(&mut place, "on_face".to_string())
+        });
+        let given = access.given.map(|reg| self.layout.vgpr(reg));
+        let gradients = match access.op.derives() {
+            true => self.gradients(&access, traced.coordinates.as_deref()),
+            false => None,
+        };
+        if let (true, None, Some(sampler)) = (access.op.derives(), &gradients, access.sampler) {
             before += &format!(
                 "if (refused == 0u && image_chooses({sampler}u, last))\n{{\nrefused = {footprint}u;\n}}\n"
             );
         }
-        let lanes = match access.op {
-            ImageOp::Store => String::new(),
-            ImageOp::Load => {
+        let mut lanes = match access.op {
+            ImageOp::Atomic(_) if access.returns => {
+                refusals.push(ATOMIC_RETURN);
+                let edges = match access.shape {
+                    Shape::Line => "dims.x",
+                    _ => sides,
+                };
+                let refusal = refusals.len();
+                format!("if (any({place} >= {edges}))\n{{\nrefused = {refusal}u;\n}}\n")
+            }
+            ImageOp::Store | ImageOp::Atomic(_) => String::new(),
+            ImageOp::Load | ImageOp::LoadLevel => {
                 // The host reads 0 past an edge (the D3D11.3 functional
                 // specification's `ld`, CREDITS.md).
-                let texel = format!("uint4 bits = asuint({image}.Load(int3({place}, 0)));\n");
-                texel + &self.texel_loaded(access.channels())
+                let count = access.address.iter().flatten().count();
+                let (named, at, level) = match given {
+                    // Of a level past the last, past each edge of that one.
+                    Some(level) => (
+                        format!(
+                            "uint level = ld({level}u + lane);\nuint{count} at = {place} | (level <= last ? 0u : {}u);\n",
+                            u32::MAX
+                        ),
+                        "at",
+                        "min(level, last)",
+                    ),
+                    None => (String::new(), place.as_str(), "0"),
+                };
+                let at = format!("int{}({at}, {level})", count + 1);
+                let texel = match texels {
+                    Texels::Either | Texels::Counted => format!(
+                        "uint4 bits;\n[branch] if (image_integers({t}u))\n{{\nbits = {}.Load({at});\n}}\nelse\n{{\nbits = asuint({image}.Load({at}));\n}}\n",
+                        integers_name(&image)
+                    ),
+                    Texels::Floats => format!("uint4 bits = asuint({image}.Load({at}));\n"),
+                };
+                named + &texel + &self.texel_loaded(&access)
             }
             _ => {
                 refusals.push(float::NAN);
                 let nan = refusals.len();
-                // A gather's VGPRs hold its four texels, as `bits` does.
-                let loaded = match access.op {
-                    ImageOp::GatherZero => self.texel_loaded(0..usize::from(GATHER_TEXELS)),
-                    _ => self.texel_loaded(access.channels()),
-                };
+                let loaded = self.texel_loaded(&access);
+                let filtered =
+                    format!("image_filtered({image}, {place}, {sides}, s, blends, reads, bits)");
                 if let (Some(gradients), Some(sampler)) = (gradients, access.sampler) {
-                    format!(
-                        "{gradients}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, dims, last, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!image_filtered({image}, {place}, dims, s, blends, reads, bits))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
-                    )
-                } else {
-                    let bits = match access.op {
-                        ImageOp::GatherZero => {
-                            let channel = access.channels().next().unwrap_or_default();
-                            format!("image_gathered({image}, corners, {channel}u)")
-                        }
-                        _ => format!("image_blended({image}, 0u, corners, w, blends)"),
+                    // A bias is looked at only where there is a level or a tap
+                    // to choose, and refused after the footprint.
+                    let (biased, bias, run) = match given {
+                        Some(bias) => (
+                            format!("int bias;\nbool biased = image_given_level(ld({bias}u + lane), {MOST_BIAS:?}f, bias) || !image_chooses({sampler}u, last);\n"),
+                            "bias",
+                            format!("({filtered} && biased)"),
+                        ),
+                        None => (String::new(), "0", filtered),
                     };
                     format!(
-                        "uint4 corners;\nfloat2 w;\nif (!image_corners({place}, dims, s, blends, corners, w))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\nuint4 bits = {bits};\n{loaded}}}\n"
+                        "{gradients}{biased}ImageReads reads;\nuint4 bits;\nif (!image_reads({sampler}u, along_x, along_y, {all_sides}, last, {bias}, reads))\n{{\nrefused = {footprint}u;\n}}\nelse if (!{run})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                    )
+                } else if let (ImageOp::SampleLevel, Some(level), Some(sampler)) =
+                    (access.op, given, access.sampler)
+                {
+                    // Of one level none is looked at.
+                    format!(
+                        "int lod;\nbool level_given = image_given_level(ld({level}u + lane), {MOST_LEVEL:?}f, lod) || last == 0u;\nImageReads reads = IMAGE_ONE;\nif (last != 0u)\n{{\nimage_levels({sampler}u, lod, last, reads);\n}}\nuint4 bits;\nif (!({filtered} && level_given))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                    )
+                } else if let (ImageOp::CompareZero | ImageOp::GatherZero, Some(sampler)) =
+                    (access.op, access.sampler)
+                {
+                    let (named, plane, slice, inside) = match access.shape {
+                        Shape::Layers => (
+                            format!("uint3 at = {place};\nuint slice;\nbool layered = image_layer(at.z, sides.z, slice);\n"),
+                            "at.xy",
+                            "slice, ",
+                            " && layered",
+                        ),
+                        _ => (String::new(), place.as_str(), "", ""),
+                    };
+                    let over = match access.offset {
+                        Some(reg) => self.offsets(reg),
+                        None => NO_OFFSET.to_string(),
+                    };
+                    let bits = match given {
+                        Some(reference) => format!(
+                            "uint3 compare = uint3(image_field({sampler}u, DEPTH_COMPARE_FUNC), image_field({t}u, IMAGE_FORMAT), ld({reference}u + lane));\nuint4 bits = image_compared({image}, 0u, {slice}corners, w, blends, compare);\n"
+                        ),
+                        None => {
+                            let channel = access.channels().next().unwrap_or_default();
+                            format!(
+                                "uint4 bits = image_gathered({image}, {slice}corners, {channel}u);\n"
+                            )
+                        }
+                    };
+                    format!(
+                        "{named}uint4 corners;\nfloat2 w;\nif (!(image_corners({plane}, dims, s, blends, {over}, corners, w){inside}))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{bits}{loaded}}}\n"
+                    )
+                } else if access.shape != Shape::Plane {
+                    format!(
+                        "ImageReads reads = IMAGE_ONE;\nuint4 bits;\nif (!{filtered})\n{{\nrefused = {nan}u;\n}}\nelse\n{{\n{loaded}}}\n"
+                    )
+                } else {
+                    format!(
+                        "uint4 corners;\nfloat2 w;\nif (!image_corners({place}, dims, s, blends, {NO_OFFSET}, corners, w))\n{{\nrefused = {nan}u;\n}}\nelse\n{{\nuint4 bits = image_blended({image}, 0u, corners, w, blends);\n{loaded}}}\n"
                     )
                 }
             }
         };
-        if access.op != ImageOp::Store {
+        if let Some(named) = on_face {
+            refusals.push(CUBE_COORDINATE);
+            lanes = format!(
+                "uint3 on_face = {named};\nif (!image_on_face(cube, sides.z, on_face))\n{{\nrefused = {}u;\n}}\nelse\n{{\n{lanes}}}\n",
+                refusals.len()
+            );
+        }
+        if !lanes.is_empty() {
             before += &each_unrefused_lane(&lanes);
         }
-        let results = match access.op {
-            ImageOp::Store => 0,
-            ImageOp::GatherZero => usize::from(GATHER_TEXELS),
-            _ => access.channels().count(),
+        let written = match access.op.writes() {
+            true => 0,
+            false => registers(results(&access).len() as u8, access.narrow).into(),
         };
-        let mut commit: String = (0..results)
+        let mut commit: String = (0..written)
             .map(|i| {
                 format!(
                     "write_loaded({}u, {}u, exec);\n",
@@ -1531,8 +1967,17 @@ impl<'a> Emitter<'a> {
                 )
             })
             .collect();
-        if access.op == ImageOp::Store {
-            commit = self.texels_stored(&access, &image, &place);
+        match access.op {
+            ImageOp::Store => {
+                commit = self.texels_stored(&access, &image, &place);
+            }
+            ImageOp::Atomic(atomic) => {
+                commit = self.texel_atomic(&access, atomic, &integers_name(&image), &place);
+            }
+            _ => {}
+        }
+        if by_quad {
+            commit.insert_str(0, "exec.x &= own_lanes;\n");
         }
         Some(Body {
             compute: format!("uint2 exec = {exec};\nif (nonzero(exec))\n{{\n{before}}}\n"),
@@ -1591,23 +2036,92 @@ impl<'a> Emitter<'a> {
         }
     }
 
-    /// The footprint of lane `lane`'s image sample at the coordinates in
-    /// VGPRs `address`, `along_x` and `along_y`, as the interpreter's
-    /// `Wave64::footprint` takes it: from its quad's lanes where the wave
-    /// holds them, else from the attribute channels `traced` the coordinates
-    /// are interpolated from and the barycentrics' derivatives the wave was
-    /// launched with (`anaconda_wave::image::derivative`). `None` with
-    /// neither.
-    fn gradients(&mut self, address: [u8; 2], traced: Option<[(u8, u8); 2]>) -> Option<String> {
+    /// The size of an image (`Wave64::image_size`), `size`: with no lane active
+    /// nothing is read. Otherwise a T# of another type than a 2D image's, or
+    /// whose levels are out of order, stops the wave (`TEXTURE_FORM`); else
+    /// each active lane gets its level's sides, 0 past the last one, and the
+    /// number of levels; a null view's ([`Shape::null`]), told by every dword,
+    /// has none. No image is bound or read.
+    fn image_size(&mut self, size: &ImageSize) -> Body {
+        let exec = self.exec();
+        let field = |(word, bits): anaconda_wave::image::Field| {
+            let mask = bits.mask() >> bits.shift;
+            format!(
+                "((ld({}u) >> {}u) & {mask}u)",
+                size.texture + word,
+                bits.shift
+            )
+        };
+        let [first, last, kind, height] = [BASE_LEVEL, LAST_LEVEL, TYPE, HEIGHT].map(field);
+        let shift = WIDTH_LO.1.width;
+        let width = format!("{} | {} << {shift}u", field(WIDTH_LO), field(WIDTH_HI));
+        let level = self.layout.vgpr(size.level);
+        let null = (size.texture..).zip(Shape::Plane.null());
+        let null: Vec<String> = null
+            .map(|(sgpr, word)| format!("ld({sgpr}u) == {word}u"))
+            .collect();
+        let null = null.join(" && ");
+        let channels = (0..CHANNELS).filter(|c| size.dmask >> c & 1 == 1);
+        let lane = format!(
+            "uint level = ld({level}u + lane);
+bool held = level < count;
+uint2 sides = (uint2({width}, {height}) + 1u) >> (first + (held ? level : 0u));
+uint4 bits = uint4(held ? max(sides, 1u) : uint2(0u, 0u), 0u, count);
+{}",
+            self.loaded(channels.map(channel))
+        );
+        self.cost.lane_loops += 1;
+        Body {
+            compute: format!(
+                "uint2 exec = {exec};
+if (nonzero(exec))
+{{
+uint first = {first};
+bool null_view = {null};
+uint count = null_view ? 0u : {last} + 1u - first;
+if ({kind} != {IMG_2D}u || {last} < first)
+{{
+refused = 1u;
+}}
+{}}}
+",
+                each_unrefused_lane(&lane)
+            ),
+            commit: self.loaded_written(size.vdata, size.dmask.count_ones() as u8),
+            refusals: vec![TEXTURE_FORM],
+        }
+    }
+
+    /// The footprint of lane `lane`'s image sample `access`, `along_x` and
+    /// `along_y`, as the interpreter's `Wave64::footprint` takes it: from its
+    /// quad's lanes where the wave holds them, else from the attribute channels
+    /// `traced` the coordinates are interpolated from and the barycentrics'
+    /// derivatives the wave was launched with
+    /// (`anaconda_wave::image::derivative`). `None` with neither.
+    fn gradients(&mut self, access: &ImageAccess, traced: Option<&[(u8, u8)]>) -> Option<String> {
+        let axes = access.shape.axes();
+        // An axis the footprint is not of does not change.
+        let three = |bits: &mut dyn FnMut(usize) -> String| -> String {
+            let of = |axis| {
+                if axis < axes {
+                    bits(axis)
+                } else {
+                    "0u".to_string()
+                }
+            };
+            let held: Vec<String> = (0..MOST_COORDINATES).map(of).collect();
+            format!("asfloat(uint3({}))", held.join(", "))
+        };
         if self.holds_quads() {
-            let [u, v] = address.map(|reg| self.layout.vgpr(reg));
             // The quad's lanes are its top left, top right, bottom left and
             // bottom right pixels.
+            let [left, right, below] = ["left", "left + 1u", "left + 2u"]
+                .map(|lane| three(&mut |axis| self.coordinate(access, axis, lane)));
             return Some(format!(
                 "uint left = lane - lane % QUAD_LANES;
-float2 at_left = asfloat(uint2(ld({u}u + left), ld({v}u + left)));
-precise float2 along_x = asfloat(uint2(ld({u}u + left + 1u), ld({v}u + left + 1u))) - at_left;
-precise float2 along_y = asfloat(uint2(ld({u}u + left + 2u), ld({v}u + left + 2u))) - at_left;
+float3 at_left = {left};
+precise float3 along_x = {right} - at_left;
+precise float3 along_y = {below} - at_left;
 "
             ));
         }
@@ -1616,20 +2130,18 @@ precise float2 along_y = asfloat(uint2(ld({u}u + left + 2u), ld({v}u + left + 2u
         let d: Vec<String> = (0..DERIVATIVES as u8)
             .map(|k| format!("ld({}u + lane)", slot(Slot::Derivative(k))))
             .collect();
-        let [(ua, uc), (va, vc)] = channels;
-        let [u10, v10, u20, v20] = [
-            (ua, uc, Param::P10),
-            (va, vc, Param::P10),
-            (ua, uc, Param::P20),
-            (va, vc, Param::P20),
-        ]
-        .map(|(attr, chan, param)| slot(Slot::Attribute(attr, chan, param)));
+        let [p10, p20] = [Param::P10, Param::P20].map(|param| {
+            three(&mut |axis| {
+                let (attr, chan) = channels[axis];
+                format!("ld({}u + lane)", slot(Slot::Attribute(attr, chan, param)))
+            })
+        });
         Some(format!(
             "float4 d = asfloat(uint4({}));
-float2 p10 = asfloat(uint2(ld({u10}u + lane), ld({v10}u + lane)));
-float2 p20 = asfloat(uint2(ld({u20}u + lane), ld({v20}u + lane)));
-precise float2 along_x = p10 * d.x + p20 * d.y;
-precise float2 along_y = p10 * d.z + p20 * d.w;
+float3 p10 = {p10};
+float3 p20 = {p20};
+precise float3 along_x = p10 * d.x + p20 * d.y;
+precise float3 along_y = p10 * d.z + p20 * d.w;
 ",
             d.join(", ")
         ))
@@ -1674,20 +2186,180 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         Some(self.layout.vgpr(vgpr(op).ok()?))
     }
 
-    /// A VOP1, VOP2, VOPC or VOP3 instruction.
+    /// A VOP1, VOP2, VOPC, VOP3 or VOP3P instruction.
     fn vector(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
         match name {
             "v_nop" => Some(Body::default()),
             "v_readlane_b32" => self.read_lane(inst),
             "v_readfirstlane_b32" => self.read_first_lane(inst),
             "v_writelane_b32" => self.write_lane(inst),
+            INDEXED_SOURCE => self.move_indexed(inst, true),
+            INDEXED_DESTINATION => self.move_indexed(inst, false),
             "v_permlane16_b32" => self.permute_rows(inst, false),
             "v_permlanex16_b32" => self.permute_rows(inst, true),
+            SWAP => self.swap(inst),
+            _ if mix::result(name).is_some() => self.mix(at, inst, name),
+            _ if double::op(name).is_some() => self.double(inst, name),
+            _ if WIDE_SHIFTS.iter().any(|(n, _)| *n == name) => self.shift_wide(inst, name),
             _ => {
                 let (op, writes_exec) = lanewise(name)?;
-                self.lanewise(at, inst, name, op, writes_exec)
+                match op {
+                    Lanewise::Half(_) => self.mix(at, inst, name),
+                    Lanewise::WideCompare(_) => {
+                        self.compare_wide(inst, compared(name)?, writes_exec)
+                    }
+                    _ => self.lanewise(at, inst, name, op, writes_exec),
+                }
             }
         }
+    }
+
+    /// An exchange of two VGPRs in each active lane.
+    fn swap(&mut self, inst: &Instruction) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (dst, [src]) = one_destination(inst).ok()?;
+        let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
+        Some(Body {
+            compute: format!("uint2 exec = {};\n", self.exec()),
+            commit: each_active_lane(&format!(
+                "uint held = ld({dst}u + lane);\nst({dst}u + lane, ld({src}u + lane));\nst({src}u + lane, held);\n"
+            )),
+            refusals: Vec::new(),
+        })
+    }
+
+    /// Arithmetic of doubles (`anaconda_wave::double`, double.hlsl): every
+    /// active lane computes before any writes the dwords of its result.
+    // shortcut: one call an instruction, and a compiler inlines each: 43 sums,
+    // what a shader of the title holds on average, took DXC 0.75 s and 85 KB.
+    // Give them a unit as single floats have when a pipeline of them is slow.
+    fn double(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        self.approximate.push(inst.info.name);
+        self.add_once(DOUBLE);
+        let mut compute = format!("uint2 exec = {};\n", self.exec());
+        let mut given = String::new();
+        for (source, every) in split(inst).1.iter().zip(["every_a", "every_b"]) {
+            let pair = self.lane_pair(inst, source, every, &mut compute)?;
+            let (abs, neg) = (source.input.abs, source.input.neg);
+            given += &match abs || neg {
+                true => format!("double_modified({pair}, {abs}, {neg}), "),
+                false => format!("{pair}, "),
+            };
+        }
+        let written = double::written(inst).ok()?;
+        let dwords = ["result.x", "result.y"].map(String::from);
+        let loaded = self.loaded(dwords.into_iter().take(written.len()));
+        compute += &each_unrefused_lane(&format!(
+            "uint why;\nuint2 result = {name}({given}{TOWARD_ZERO}, why);\nrefused = why;\n{loaded}"
+        ));
+        Some(Body {
+            compute,
+            commit: self.loaded_written(*written.first()?, written.len() as u8),
+            refusals: double::REFUSALS.to_vec(),
+        })
+    }
+
+    /// A move in each active lane, M0 added to the VGPR number of its
+    /// source, or else of its destination. The first lowering's places are
+    /// not in order yet; its text is not kept ([`crate::reached`]).
+    fn move_indexed(&mut self, inst: &Instruction, source: bool) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        self.indexes = true;
+        let (dst, [src]) = one_destination(inst).ok()?;
+        let named = vgpr(if source { src } else { dst }).ok()?;
+        let mut compute = format!("uint2 exec = {};\n", self.exec());
+        let value = self.lane_source(inst, src, "every_value", &mut compute)?;
+        let dst = self.vgpr(dst)?;
+        // An index past every VGPR reaches none.
+        let Some(most) = self.vgprs.checked_sub(1 + usize::from(named)) else {
+            return Some(Body {
+                compute: compute + "refused = nonzero(exec) ? 1u : 0u;\n",
+                commit: String::new(),
+                refusals: vec![PAST_THE_VGPRS],
+            });
+        };
+        compute += &format!("if (nonzero(exec) && ld({M0}u) > {most}u)\n{{\nrefused = 1u;\n}}\n");
+        let index = format!("min(ld({M0}u), {most}u) * HELD");
+        let commit = each_active_lane(&match source {
+            true => format!(
+                "st({dst}u + lane, ld({index} + {}u + lane));\n",
+                self.layout.vgpr(named)
+            ),
+            false => format!("st({dst}u + {index} + lane, {value});\n"),
+        });
+        Some(Body {
+            compute,
+            commit,
+            refusals: vec![PAST_THE_VGPRS],
+        })
+    }
+
+    /// What a lane reads of a source of two dwords: the lane's own two, or
+    /// the scalar one `before` the lanes names `every`.
+    fn lane_pair(
+        &mut self,
+        inst: &Instruction,
+        op: &Operand,
+        every: &str,
+        before: &mut String,
+    ) -> Option<String> {
+        Some(match LanePair::of(inst, op).ok()? {
+            LanePair::Vgprs(regs) => {
+                let [low, high] = regs.map(|reg| self.layout.vgpr(reg));
+                format!("uint2(ld({low}u + lane), ld({high}u + lane))")
+            }
+            LanePair::Scalar(source) => {
+                *before += &format!("uint2 {every} = {};\n", value(source, true));
+                every.to_string()
+            }
+        })
+    }
+
+    /// A compare of two sources of 64 bits, `name` without its `v_cmp_` or
+    /// `v_cmpx_`.
+    fn compare_wide(&mut self, inst: &Instruction, name: &str, writes_exec: bool) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (destinations, sources) = split(inst);
+        let [a, b] = sources else {
+            return None;
+        };
+        let mut compute = format!("uint2 exec = {};\nuint2 mask = {ZERO};\n", self.exec());
+        let a = self.lane_pair(inst, a, "every_a", &mut compute)?;
+        let b = self.lane_pair(inst, b, "every_b", &mut compute)?;
+        compute += &each_active_lane(&format!(
+            "if (cmp_{name}({a}, {b}))\n{{\nmask |= lane_mask(lane);\n}}\n"
+        ));
+        let mut commit = match destinations.first() {
+            Some(dst) => write(inst, dst, "mask")?,
+            None => String::new(),
+        };
+        if writes_exec {
+            commit += "store_pair(EXEC, mask);\n";
+        }
+        Some(Body {
+            compute,
+            commit,
+            refusals: Vec::new(),
+        })
+    }
+
+    /// A shift of a 64-bit value: each active lane's two dwords, both read
+    /// before either is written, as they may be the same registers.
+    fn shift_wide(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
+        self.cost.lane_loops += 1;
+        let (dst, [count, shifted]) = one_destination(inst).ok()?;
+        let [low, high] = vgpr_pair(dst).ok()?.map(|reg| self.layout.vgpr(reg));
+        let mut compute = format!("uint2 exec = {};\n", self.exec());
+        let count = self.lane_source(inst, count, "every_count", &mut compute)?;
+        let pair = self.lane_pair(inst, shifted, "every_value", &mut compute)?;
+        Some(Body {
+            compute,
+            commit: each_active_lane(&format!(
+                "uint2 shifted = {name}({count}, {pair});\nst({low}u + lane, shifted.x);\nst({high}u + lane, shifted.y);\n"
+            )),
+            refusals: Vec::new(),
+        })
     }
 
     /// A lane-wise instruction: every active lane computes, then the mask
@@ -1702,6 +2374,9 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         writes_exec: bool,
     ) -> Option<Body> {
         self.cost.lane_loops += 1;
+        if rests_on_half_mode(name) {
+            self.approximate.push(inst.info.name);
+        }
         let (destinations, sources) = split(inst);
         let is_vgpr = |o: &&Operand| matches!(o.value, Value::Vgpr { .. });
         let vector_dst = destinations.iter().find(is_vgpr);
@@ -1730,12 +2405,18 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         let writes_mask = mask_dst.is_some() || writes_exec;
         let fetch = self.source0(at, inst, sources.first()?, &mut compute)?;
         // SDWA's fields (`anaconda_wave::sdwa`), on lane-wise integer
-        // opcodes and the conversions of an integer to a float only: the
-        // interpreter refuses it elsewhere.
+        // opcodes and compares and the conversions of an integer to a float,
+        // of a float to an integer and between float sizes only: the
+        // interpreter refuses it elsewhere. A half float result has them without SDWA, and so do
+        // the sources of `v_pack_b32_f16`, by op_sel, and a 16-bit shift, a
+        // packed one those of two words each.
         let sub_dword = SubDword::of(inst, op).ok()?;
         let selects = sub_dword.map_or(String::new(), |sub| {
             let [(a, a_sext), (b, b_sext)] = sub.sources;
-            sdwa_read("a", a, a_sext) + &sdwa_read("b", b, b_sext)
+            match sub.high {
+                Some(high) => words_read("a", [a, high[0]]) + &words_read("b", [b, high[1]]),
+                None => sdwa_read("a", a, a_sext) + &sdwa_read("b", b, b_sext),
+            }
         });
         let placed = |value: String| match (sub_dword, vector_dst) {
             (Some(sub), Some(first)) => sdwa_place(&value, sub, &format!("ld({first}u + lane)")),
@@ -1747,6 +2428,15 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         let carried = "if (carry)\n{\nmask |= lane_mask(lane);\n}\n";
         let apply = match op {
             Lanewise::Value(_) => result(&placed(format!("{name}(a, b)"))),
+            Lanewise::Words(_) => format!(
+                "uint value = {name}(a, b);\n{}",
+                result(&placed("value".to_string()))
+            ),
+            Lanewise::ToHalf => format!(
+                "uint value = {name}(a, {TOWARD_ZERO});\n{}",
+                result(&placed("value".to_string()))
+            ),
+            Lanewise::OfHalf => result(&placed(format!("{name}(a)"))),
             Lanewise::Three(_) => result(&format!("{name}(a, b, {c})")),
             Lanewise::Numbered(_) => result(&format!("{name}(lane, a, b)")),
             Lanewise::Checked(..) => format!(
@@ -1754,9 +2444,7 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
                 result(&format!("{name}(a, b)"))
             ),
             Lanewise::Compare(_) => {
-                let condition = name
-                    .strip_prefix("v_cmpx_")
-                    .or_else(|| name.strip_prefix("v_cmp_"))?;
+                let condition = compared(name)?;
                 format!("if (cmp_{condition}(a, b))\n{{\nmask |= lane_mask(lane);\n}}\n")
             }
             Lanewise::CarryOut(_) => {
@@ -1771,15 +2459,30 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
             ),
             Lanewise::Select => result("lane_bit(mask_in, lane) ? b : a"),
             Lanewise::Float(float) => {
-                let gather = self.float_gather(inst, name, &float, clamps(inst), &c, 0);
+                let output = float::Output::of(inst);
+                let before = fetch.refusal.iter().count();
+                let called = base_name(inst.info.name);
+                let gather = self.float_gather(inst, called, &float, output, &c, (before, 0));
                 format!(
                     "{gather}if (why == 0u)\n{{\n{}}}\n",
                     result(&placed("value".to_string()))
                 )
             }
-            Lanewise::FloatCompare(relations) => format!(
-                "uint why;\nif (float_compare({relations}u, a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
-                float_refusal(float::compare_refusals(relations), 0)
+            Lanewise::FloatCompare(relations) | Lanewise::HalfCompare(relations) => {
+                let compared = match op {
+                    Lanewise::HalfCompare(_) => "widened_half(a), widened_half(b)",
+                    _ => "a, b",
+                };
+                format!(
+                    "uint why;\nif (float_compare({relations}u, {compared}, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
+                    float_refusal(float::compare_refusals(relations), 0)
+                )
+            }
+            // Lowered by `Emitter::mix` and `Emitter::compare_wide`.
+            Lanewise::Half(_) | Lanewise::WideCompare(_) => return None,
+            Lanewise::Class => format!(
+                "uint why;\nif (float_class(a, b, why))\n{{\nmask |= lane_mask(lane);\n}}\n{}",
+                float_refusal(&[float::DENORMAL], 0)
             ),
         };
         let run = format!("uint b = {b};\n{selects}{apply}");
@@ -1805,70 +2508,128 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
         }
         // A lane DPP16 disables has no mask bit to give; DPP8 disables none.
         let disabled = (fetch.guarded && writes_mask).then_some(MASK_BIT_OF_DISABLED_LANE);
-        // The interpreter refuses DPP on a checked opcode, so its refusal
-        // is the only one here.
+        // Only float arithmetic's may come beside DPP's own: the
+        // interpreter refuses DPP on the others that refuse a value.
         let unestablished = match op {
             Lanewise::Checked(_, refusal) => vec![refusal],
-            Lanewise::Float(float) => float.stops(clamps(inst)),
-            Lanewise::FloatCompare(relations) => float::compare_refusals(relations).to_vec(),
+            Lanewise::Float(float) => float.stops(float::Output::of(inst)),
+            Lanewise::FloatCompare(relations) | Lanewise::HalfCompare(relations) => {
+                float::compare_refusals(relations).to_vec()
+            }
+            Lanewise::Class => vec![float::DENORMAL],
             _ => Vec::new(),
         };
         Some(Body {
             compute,
             commit,
-            refusals: match fetch.refusal.or(disabled) {
-                Some(refusal) => vec![refusal],
-                None => unestablished,
-            },
+            refusals: fetch
+                .refusal
+                .or(disabled)
+                .into_iter()
+                .chain(unestablished)
+                .collect(),
         })
     }
 
-    /// `v_fma_mix_f32` (`anaconda_wave::mix`): each source read whole, its
-    /// part widened, then its abs and neg, and the float unit's fused
-    /// multiply-add of the three, clamped where the instruction says.
-    fn mix(&mut self, inst: &Instruction) -> Option<Body> {
+    /// Half-float arithmetic, or of half floats and single ones together
+    /// (`anaconda_wave::mix`): each source read whole; then, for each value
+    /// it gives, the parts of them it reads widened, their abs and neg, and
+    /// the float unit's operation on those, clamped where the instruction
+    /// says and rounded into a word for a half-float result. DPP moves the
+    /// first source.
+    fn mix(&mut self, at: usize, inst: &Instruction, name: &str) -> Option<Body> {
+        let plan = mix::Plan::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
-        let parts = mix::parts(inst).ok()?;
-        let (destinations, sources) = split(inst);
+        let (destinations, _) = split(inst);
         let first = self.vgpr(destinations.first()?)?;
         let exec = self.exec();
         let mut compute = format!("uint2 exec = {exec};\nuint2 written = {ZERO};\n");
-        let mut values = Vec::new();
+        let mut sources = Vec::new();
         let everies = ["every_a", "every_b", "every_c"];
-        for ((source, part), every) in sources.iter().zip(parts).zip(everies) {
-            let whole = Operand {
-                input: InputMods::default(),
-                ..source.clone()
-            };
-            let bits = self.lane_source(inst, &whole, every, &mut compute)?;
-            let single = match part {
-                Part::Single => bits,
-                Part::LowHalf => format!("float_of_half({bits} & 0xffffu)"),
-                Part::HighHalf => format!("float_of_half({bits} >> 16u)"),
-            };
-            let (abs, neg) = (source.input.abs, source.input.neg);
-            values.push(format!("float_modified({single}, {abs}, {neg})"));
+        let moved = match inst.modifiers {
+            Modifiers::Dpp16(_) | Modifiers::Dpp8(_) => {
+                Some(self.source0(at, inst, plan.sources.first()?, &mut compute)?)
+            }
+            _ => None,
+        };
+        for (place, (source, every)) in plan.sources.iter().zip(everies).enumerate() {
+            sources.push(match (&moved, place) {
+                (Some(_), 0) => "moved".to_string(),
+                _ => self.lane_source(inst, source, every, &mut compute)?,
+            });
         }
-        let clamp = matches!(inst.modifiers, Modifiers::Vop3p { clamp: true, .. });
-        let fused = float::FUSED;
-        let gather = self.float_gather(inst, mix::NAME, &fused, clamp, &values[2], 0);
-        let lane = format!(
-            "uint a = {};\nuint b = {};\n{gather}if (why == 0u)\n{{\nlane_result[lane] = value;\nwritten |= lane_mask(lane);\n}}\n",
-            values[0], values[1]
-        );
+        let stopped = moved.as_ref().and_then(|moved| moved.refusal);
+        if plan.op.basis == Basis::Exact {
+            // Its half denormals rest on the mode all the same.
+            self.approximate.push(inst.info.name);
+        }
+        let output = float::Output::of(inst);
+        let old = format!("ld({first}u + lane)");
+        let before = stopped.iter().count();
+        let mut lane = String::new();
+        for (word, value) in plan.values.iter().enumerate() {
+            let read = value.reads.iter().zip(&sources);
+            let mut read: Vec<String> = read
+                .map(|((part, input), bits)| {
+                    let single = match part {
+                        Part::Single => bits.to_string(),
+                        Part::LowHalf => format!("widened_half({bits})"),
+                        Part::HighHalf => format!("widened_half({bits} >> 16u)"),
+                    };
+                    format!("float_modified({single}, {}, {})", input.abs, input.neg)
+                })
+                .collect();
+            read.resize(everies.len(), "0u".to_string());
+            let gather = self.float_gather(
+                inst,
+                plan.called,
+                &plan.op,
+                output,
+                &read[2],
+                (before, word),
+            );
+            let placed = |old: &str| {
+                value.written.map_or("value".to_string(), |written| {
+                    let rounded = format!("half_rounded(value, {TOWARD_ZERO})");
+                    sdwa_place(&rounded, written, old)
+                })
+            };
+            let run = format!("uint a = {};\nuint b = {};\n{gather}", read[0], read[1]);
+            lane += &match plan.values.len() {
+                1 => format!(
+                    "{run}if (why == 0u)\n{{\nlane_result[lane] = {};\nwritten |= lane_mask(lane);\n}}\n",
+                    placed(&old)
+                ),
+                _ => format!(
+                    "{{\n{run}if (why == 0u)\n{{\nwords = {};\n}}\n}}\n",
+                    placed("words")
+                ),
+            };
+        }
+        if plan.values.len() > 1 {
+            lane = format!("uint words = {old};\n{lane}lane_result[lane] = words;\nwritten |= lane_mask(lane);\n");
+        }
+        if let Some(moved) = moved {
+            let have = if moved.guarded { "have" } else { "true" };
+            lane = format!(
+                "{}uint moved = a;\nif ({have})\n{{\n{lane}}}\n",
+                moved.lines
+            );
+        }
         compute += &each_active_lane(&lane);
         Some(Body {
             compute,
             commit: format!("write_lanes({first}u, written);\n"),
-            refusals: fused.stops(clamp),
+            refusals: stopped.into_iter().chain(plan.op.stops(output)).collect(),
         })
     }
 
     /// The lane text that asks the float unit for float opcode `name`
     /// (run as the function `FLOAT_ALIASES` names for it) of `a` and `b`,
     /// declared before it, and `c`, and on the case's second run gives
-    /// `value` and `why`, clamped where `clamp` says, with its refusals
-    /// numbered after the body's first `before`. One call of each float
+    /// `value` and `why`, as `output` leaves it, with its refusals
+    /// numbered after the body's first `before`; they are the lane's value
+    /// number `word`. One call of each float
     /// function in the program, in the float unit: FXC inlines every
     /// call, and run 128's 17 inlined fused multiply-adds took 10 s to
     /// compile. A result that is not established is recorded
@@ -1876,24 +2637,31 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
     fn float_gather(
         &mut self,
         inst: &Instruction,
-        name: &str,
+        name: &'static str,
         float: &float::Op,
-        clamp: bool,
+        output: float::Output,
         c: &str,
-        before: usize,
+        (before, word): (usize, usize),
     ) -> String {
-        if float.basis != Basis::Exact {
+        if word == 0 && (float.basis != Basis::Exact || output.omod != 0) {
             self.approximate.push(inst.info.name);
         }
-        let clamped = if clamp {
-            "if (why == 0u)\n{\nvalue = float_clamp(value, why);\n}\n"
-        } else {
-            ""
-        };
+        let mut after = String::new();
+        for (runs, call) in [
+            (
+                output.omod != 0,
+                format!("float_output(value, {}u, why)", output.omod),
+            ),
+            (output.clamp, "float_clamp(value, why)".to_string()),
+        ] {
+            if runs {
+                after += &format!("if (why == 0u)\n{{\nvalue = {call};\n}}\n");
+            }
+        }
         let called = crate::FLOAT_ALIASES
             .iter()
             .find(|(alias, _)| *alias == name)
-            .map_or(base_name(inst.info.name), |(_, called)| *called);
+            .map_or(name, |(_, called)| *called);
         let number = match self.float_ops.iter().position(|op| *op == called) {
             Some(place) => place + 1,
             None => {
@@ -1901,15 +2669,25 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
                 self.float_ops.len()
             }
         };
-        self.float_pass = Some(number);
+        self.float_pass = Some((number, word + 1));
+        self.float_words = self.float_words.max(word + 1);
+        // A lane's place among the values of each kind ([`crate::float_unit`]).
+        let place = |values: usize| match values {
+            0 => "lane".to_string(),
+            1 => "HELD + lane".to_string(),
+            _ => format!("{values}u * HELD + lane"),
+        };
+        let out = place(word);
+        let [a, b, source_c] = [0, 1, 2].map(|source| place(FLOAT_SOURCES * word + source));
         format!(
-            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[lane];\nwhy = float_why[lane];\n}}\nelse\n{{\nfloat_in[lane] = a;\nfloat_in[HELD + lane] = b;\nfloat_in[2u * HELD + lane] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{clamped}{}",
-            float_refusal(&float.stops(clamp), before)
+            "uint c = {c};\nuint why = 0u;\nuint value = 0u;\nif (float_given)\n{{\nvalue = float_out[{out}];\nwhy = float_why[{out}];\n}}\nelse\n{{\nfloat_in[{a}] = a;\nfloat_in[{b}] = b;\nfloat_in[{source_c}] = c;\nfloat_lanes |= lane_mask(lane);\n}}\n{after}{}",
+            float_refusal(&float.stops(output), before)
         )
     }
 
     /// What `op` gives a lane, as an expression in the lane loop, with
-    /// the operand's abs and neg (a float opcode's). A scalar is read
+    /// the operand's abs and neg (a float opcode's), which act on the sign
+    /// of a half float for a half-float operand. A scalar is read
     /// once, before the loop, into `every`.
     fn lane_source(
         &mut self,
@@ -1925,10 +2703,11 @@ precise float2 along_y = p10 * d.z + p20 * d.w;
                 every.to_string()
             }
         };
-        Some(if op.input.abs || op.input.neg {
-            format!("float_modified({bits}, {}, {})", op.input.abs, op.input.neg)
-        } else {
-            bits
+        let (abs, neg) = (op.input.abs, op.input.neg);
+        Some(match op.consts.literal {
+            _ if !abs && !neg => bits,
+            LiteralClass::F16 => format!("(float_modified({bits} << 16u, {abs}, {neg}) >> 16u)"),
+            _ => format!("float_modified({bits}, {abs}, {neg})"),
         })
     }
 
@@ -1988,7 +2767,7 @@ have = {bound_ctrl};
                 let inactive = if dpp.fi {
                     ""
                 } else {
-                    "if (!lane_bit(exec, source))\n{\nrefused = 1u;\n}\n"
+                    "if (refused == 0u && !lane_bit(exec, source))\n{\nrefused = 1u;\n}\n"
                 };
                 Some(Fetch {
                     lines: format!(
@@ -2028,7 +2807,7 @@ have = {bound_ctrl};
     }
 
     /// `v_readlane_b32`: one lane's VGPR value, whatever EXEC holds. The
-    /// lane select is taken modulo 64.
+    /// lane select is taken modulo the wave's lanes.
     fn read_lane(&mut self, inst: &Instruction) -> Option<Body> {
         self.cost.cross_lane += 1;
         let (dst, [src, select]) = one_destination(inst).ok()?;
@@ -2074,13 +2853,17 @@ have = {bound_ctrl};
     /// lane reads the lane its select names, in its own row or the half's
     /// other row. op_sel bit 0 (`fi`) reads inactive lanes; otherwise an
     /// inactive source reads 0 with op_sel bit 1 (`bound_ctrl`) and leaves
-    /// the destination as it was without.
+    /// the destination as it was without. That bit 3 does nothing is assumed
+    /// ([`PERMLANE_WITH_FI`]), so counted approximate.
     fn permute_rows(&mut self, inst: &Instruction, across: bool) -> Option<Body> {
         self.cost.lane_loops += 1;
         self.cost.cross_lane += 1;
         let Modifiers::Vop3 { op_sel, .. } = inst.modifiers else {
             return None;
         };
+        if op_sel & PERMLANE_WITH_FI != 0 {
+            self.approximate.push(inst.info.name);
+        }
         let (dst, [src, low, high]) = one_destination(inst).ok()?;
         let (dst, src) = (self.vgpr(dst)?, self.vgpr(src)?);
         let (low, high) = (read(inst, low)?, read(inst, high)?);
@@ -2156,15 +2939,17 @@ uint source = ((lane - position) ^ {other_row}) + select;
         format!("go = {next}u;\nstop = AT_BARRIER;\n")
     }
 
-    /// One of the seven LDS instructions (`anaconda_wave::lds`) on the
-    /// group's `lds`: every active lane's places checked, lowest lane
-    /// first, by `lds_place`, which numbers the refusals as
-    /// [`PLACE_REFUSALS`]; then each lane, in ascending order, reads all
-    /// it reads before any VGPR is written, or writes, or ors. A write's
-    /// lane order is the interpreter's choice, so it is counted
-    /// approximate, as a store is.
-    // shortcut: counted for every write, not only where two lanes meet at
-    // a dword, as `lane_write` counts it.
+    /// An LDS instruction (`anaconda_wave::lds`) on the group's `lds`:
+    /// every active lane's places checked, lowest lane first, by
+    /// `lds_place`, which numbers the refusals as
+    /// [`Access::place_refusals`]; then
+    /// each lane, in ascending order, reads all it reads before any VGPR
+    /// is written, or writes, or runs its atomic, whose returns are
+    /// written once every lane has run. The lane order is the
+    /// interpreter's choice, so an instruction it can decide a result of
+    /// ([`Access::ordered`]) is counted approximate, as a store is.
+    // shortcut: counted for every such instruction, not only where two
+    // lanes meet at a dword, as `lane_write` counts it.
     fn lds_access(&mut self, inst: &Instruction, access: &Access) -> Body {
         self.cost.lane_loops += 1;
         if !self.lds {
@@ -2172,33 +2957,40 @@ uint source = ((lane - position) ^ {other_row}) + select;
             let dwords = self.lds_dwords.expect("a group's waves");
             self.tables += &lds_functions(dwords);
         }
+        if access.ordered() {
+            self.approximate.push(inst.info.name);
+        }
         let reads = access.op != lds::Op::Write;
-        // A write reads no dword, so it never meets UNWRITTEN, the last.
-        let refusals: Vec<Refusal> = PLACE_REFUSALS
-            .into_iter()
-            .filter(|refusal| reads || *refusal != lds::UNWRITTEN)
-            .collect();
+        let refusals = access.place_refusals();
+        let bytes = access.word.map_or(DWORD_BYTES, |_| WORD_BYTES);
         let address = self.layout.vgpr(access.address);
         let offsets = &access.offsets[..access.dwords];
         let address = format!("uint address = ld({address}u + lane);\n");
         let mut check = address.clone();
         for (i, offset) in offsets.iter().enumerate() {
             check += &format!(
-                "uint why{i} = lds_place(address, {offset}u, {reads});\nif (why{i} != 0u && refused == 0u)\n{{\nrefused = why{i};\n}}\n"
+                "uint why{i} = lds_place(address, {offset}u, {bytes}u, {reads});\nif (why{i} != 0u && refused == 0u)\n{{\nrefused = why{i};\n}}\n"
             );
         }
         let exec = self.exec();
         let compute = format!("uint2 exec = {exec};\n{}", each_active_lane(&check));
         let index = |offset: &u32| format!("(address + {offset}u) / DWORD_BYTES");
+        let byte = format!("address + {}u", offsets[0]);
         let mut lane = address;
         let mut commit = String::new();
         match access.op {
             lds::Op::Read => {
+                let first = self.layout.vgpr(access.registers[0]);
                 for (i, offset) in offsets.iter().enumerate() {
-                    lane += &format!(
-                        "lane_loaded[{i}u * HELD + lane] = lds[{}];\n",
-                        index(offset)
-                    );
+                    let read = match access.word {
+                        None => format!("lds[{}]", index(offset)),
+                        Some(Word::Low) => self.lds_word("lds_word", &byte),
+                        Some(Word::High) => format!(
+                            "{} << 16u | (ld({first}u + lane) & 0xffffu)",
+                            self.lds_word("lds_word", &byte)
+                        ),
+                    };
+                    lane += &format!("lane_loaded[{i}u * HELD + lane] = {read};\n");
                 }
                 commit += &each_active_lane(&lane);
                 for i in 0..access.dwords {
@@ -2207,17 +2999,36 @@ uint source = ((lane - position) ^ {other_row}) + select;
                 }
             }
             lds::Op::Write => {
-                self.approximate.push(inst.info.name);
                 for (offset, reg) in offsets.iter().zip(access.registers) {
-                    let data = self.layout.vgpr(reg);
-                    lane += &format!("lds_store({}, ld({data}u + lane));\n", index(offset));
+                    let data = format!("ld({}u + lane)", self.layout.vgpr(reg));
+                    lane += &match access.word {
+                        None => format!("lds_store({}, {data});\n", index(offset)),
+                        Some(word) => {
+                            let data = match word {
+                                Word::Low => format!("{data} & 0xffffu"),
+                                Word::High => format!("{data} >> 16u"),
+                            };
+                            let store = self.lds_word("lds_store_word", &format!("{byte}, {data}"));
+                            format!("{store};\n")
+                        }
+                    };
                 }
                 commit += &each_active_lane(&lane);
             }
-            lds::Op::Or => {
-                let data = self.layout.vgpr(access.registers[0]);
-                lane += &format!("lds_or({}, ld({data}u + lane));\n", index(&offsets[0]));
+            lds::Op::Atomic(atomic) => {
+                let function = self.lds_atomic_function(atomic);
+                let [value, compare] = access.registers.map(|reg| self.layout.vgpr(reg));
+                // Kept even where no VGPR takes it: FXC does not finish a
+                // program that calls one function with its result and without.
+                lane += &format!(
+                    "lane_result[lane] = {function}({}, ld({value}u + lane), ld({compare}u + lane));\n",
+                    index(&offsets[0])
+                );
                 commit += &each_active_lane(&lane);
+                if let Some(returned) = access.returned {
+                    let dst = self.layout.vgpr(returned);
+                    commit += &format!("write_lanes({dst}u, exec);\n");
+                }
             }
         }
         Body {
@@ -2225,6 +3036,56 @@ uint source = ((lane - position) ^ {other_row}) + select;
             commit,
             refusals,
         }
+    }
+
+    /// A call, with `given`, of `name`: `lds_word`, which gives the word at
+    /// a byte of the group's `lds`, or `lds_store_word`, which writes one
+    /// and marks it written. It is added to the program's tables the first
+    /// time an instruction needs it.
+    fn lds_word(&mut self, name: &str, given: &str) -> String {
+        let (declaration, body) = match name {
+            "lds_word" => (
+                "uint lds_word(uint byte)",
+                "return lds[byte / DWORD_BYTES] >> (byte % DWORD_BYTES * 8u) & 0xffffu;\n",
+            ),
+            _ => (
+                "void lds_store_word(uint byte, uint word)",
+                "uint index = byte / DWORD_BYTES;\nuint shift = byte % DWORD_BYTES * 8u;\nlds[index] = (lds[index] & ~(0xffffu << shift)) | word << shift;\nlds_written[index / LDS_MARKED] |= lds_words(byte, 2u);\n",
+            ),
+        };
+        if !self.tables.contains(declaration) {
+            self.tables += &format!("\n{declaration}\n{{\n{body}}}\n");
+        }
+        format!("{name}({given})")
+    }
+
+    /// The name of the function that runs `atomic` on dword `index` of the
+    /// group's `lds` and gives the dword as it was, added to the program's
+    /// tables the first time an instruction needs it. Plain code, not the
+    /// interlocked calls of [`Emitter::atomic_function`]: one host thread
+    /// runs the whole group, so nothing else writes its `lds`.
+    fn lds_atomic_function(&mut self, atomic: Atomic) -> String {
+        let result = match atomic {
+            Atomic::Swap => "value",
+            Atomic::CmpSwap => "old == compare ? value : old",
+            Atomic::Add => "old + value",
+            Atomic::Sub => "old - value",
+            Atomic::Smin => "asuint(min(asint(old), asint(value)))",
+            Atomic::Umin => "min(old, value)",
+            Atomic::Smax => "asuint(max(asint(old), asint(value)))",
+            Atomic::Umax => "max(old, value)",
+            Atomic::And => "old & value",
+            Atomic::Or => "old | value",
+            Atomic::Xor => "old ^ value",
+        };
+        let name = format!("lds_{}", format!("{atomic:?}").to_lowercase());
+        let declaration = format!("uint {name}(uint index, uint value, uint compare)");
+        if !self.tables.contains(&declaration) {
+            self.tables += &format!(
+                "\n{declaration}\n{{\nuint old = lds[index];\nlds[index] = {result};\nreturn old;\n}}\n"
+            );
+        }
+        name
     }
 
     /// `ds_swizzle_b32`: each active lane reads the lane of its half the
@@ -2256,13 +3117,13 @@ lane_result[lane] = lane_bit(exec, named) ? ld({data}u + named) : 0u;
 written |= lane_mask(lane);
 }}
 ",
-            named_lane(address, offset)
+            named_lane(inst, address, offset)
         );
         Some(gathered(
             self.exec(),
             dst,
             &each_active_lane(&lane),
-            Some(PERMUTE_ACROSS_HALVES),
+            Some(permute_refusal(inst.wave)),
         ))
     }
 
@@ -2274,7 +3135,7 @@ written |= lane_mask(lane);
         let (dst, address, data) = (self.vgpr(dst)?, self.vgpr(address)?, self.vgpr(data)?);
         let send = format!(
             "{}else\n{{\nlane_received[named] = ld({data}u + lane);\n}}\n",
-            named_lane(address, offset)
+            named_lane(inst, address, offset)
         );
         let receive = "lane_result[lane] = lane_received[lane];\nwritten |= lane_mask(lane);\n";
         let lanes = format!(
@@ -2286,7 +3147,7 @@ written |= lane_mask(lane);
             self.exec(),
             dst,
             &lanes,
-            Some(PERMUTE_ACROSS_HALVES),
+            Some(permute_refusal(inst.wave)),
         ))
     }
 }
@@ -2294,13 +3155,12 @@ written |= lane_mask(lane);
 /// The group's LDS of `dwords` dwords (§12.4 step 35) and its helpers,
 /// added to the program's tables with its first LDS instruction:
 /// `groupshared`, so the one host thread of a guest group shares it with
-/// nothing else; a bit a dword for whether a wave of the group wrote it,
-/// zeroed by the compute group entry; `lds_place`, which gives the number
-/// of the first of [`PLACE_REFUSALS`] a lane's byte address and offset
-/// meet, from 1, or 0 (the sum's carry is past the size, as the
-/// interpreter's wide sum is); `lds_store`, which writes a dword and
-/// marks it written; and `lds_or`. Each has a single exit, its bit
-/// helpers are the lane masks' (`lane_bit`, `lane_mask`).
+/// nothing else; a bit a 16-bit word for whether a wave of the group wrote
+/// it, zeroed by the compute group entry; `lds_place`, which gives the
+/// number of the first of [`Access::place_refusals`] a lane's byte address
+/// and offset meet, from 1, or 0 (the sum's carry is past the size, as the
+/// interpreter's wide sum is); and `lds_store`, which writes a dword and
+/// marks it written. Each has a single exit.
 fn lds_functions(dwords: u32) -> String {
     let number = |refusal| 1 + PLACE_REFUSALS.iter().position(|r| *r == refusal).unwrap();
     let (unaligned, past, unwritten) = (
@@ -2308,25 +3168,35 @@ fn lds_functions(dwords: u32) -> String {
         number(lds::PAST_SIZE),
         number(lds::UNWRITTEN),
     );
-    let written_dwords = dwords.div_ceil(DWORD_BITS);
+    let marked = DWORD_BITS / BOTH_WORDS.count_ones();
+    let written_dwords = dwords.div_ceil(marked);
     format!(
         "
-// The group's LDS (§12.4 step 35), and which of its dwords a wave of the
-// group wrote, a bit each.
+// The group's LDS (§12.4 step 35), and which words of its dwords a wave of
+// the group wrote, a bit each: those of {marked} dwords in one.
 static const uint LDS_DWORDS = {dwords}u;
+static const uint LDS_MARKED = {marked}u;
 static const uint LDS_WRITTEN_DWORDS = {written_dwords}u;
 groupshared uint lds[LDS_DWORDS];
 static uint lds_written[LDS_WRITTEN_DWORDS];
 
-// The first refusal byte `address + offset` meets, from 1, or 0: not a
-// multiple of 4, at or past the LDS size (a carry too), or, for a read,
-// a dword no wave wrote.
-uint lds_place(uint address, uint offset, bool reads)
+// The bits of the words of `bytes` bytes at `byte`, in the dword of
+// lds_written that holds them.
+uint lds_words(uint byte, uint bytes)
+{{
+return (bytes == DWORD_BYTES ? {BOTH_WORDS}u : 1u) << (byte / {WORD_BYTES}u % {DWORD_BITS}u);
+}}
+
+// The first refusal the `bytes` bytes at `address + offset` meet, from 1, or
+// 0: not at a multiple of their number, at or past the LDS size (a carry
+// too), or, for a read, a word no wave wrote.
+uint lds_place(uint address, uint offset, uint bytes, bool reads)
 {{
 uint byte = address + offset;
 uint index = byte / DWORD_BYTES;
 uint why = 0u;
-if (byte % DWORD_BYTES != 0u)
+uint words = lds_words(byte, bytes);
+if (byte % bytes != 0u)
 {{
 why = {unaligned}u;
 }}
@@ -2334,7 +3204,7 @@ else if (byte < offset || index >= LDS_DWORDS)
 {{
 why = {past}u;
 }}
-else if (reads && !lane_bit(uint2(lds_written[min(index, LDS_DWORDS - 1u) / {DWORD_BITS}u], 0u), index % {DWORD_BITS}u))
+else if (reads && (lds_written[min(index, LDS_DWORDS - 1u) / LDS_MARKED] & words) != words)
 {{
 why = {unwritten}u;
 }}
@@ -2344,12 +3214,7 @@ return why;
 void lds_store(uint index, uint value)
 {{
 lds[index] = value;
-lds_written[index / {DWORD_BITS}u] |= lane_mask(index % {DWORD_BITS}u).x;
-}}
-
-void lds_or(uint index, uint value)
-{{
-lds[index] = lds[index] | value;
+lds_written[index / LDS_MARKED] |= lds_words(index * DWORD_BYTES, DWORD_BYTES);
 }}
 "
     )
@@ -2382,8 +3247,9 @@ const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 /// it). `commit`, run only when nothing refused, reads again and writes
 /// each used component to its VGPR: a float as it is, a normalised byte
 /// through `UNORM8`, the bit patterns of [`unorm8_table`], so no float
-/// arithmetic runs in HLSL, and an unsigned byte masked out as it is. The
-/// VGPRs it names are placed in `layout`.
+/// arithmetic runs in HLSL, an unsigned byte masked out as it is, and a
+/// half float through `widened_half`. The VGPRs it names are placed in
+/// `layout`.
 fn fetch_function(
     layout: &mut Layout,
     fetch: &fetch::Fetch,
@@ -2393,7 +3259,8 @@ fn fetch_function(
     let index = layout.vgpr(VERTEX_INDEX);
     // Every dword a vertex is read for, by its offset, for the check; and
     // every component written, as (dword offset, VGPR, shift, kind) with
-    // kind 0 a float, 1 a normalised byte, 2 an unsigned byte.
+    // kind 0 a float, 1 a normalised byte, 2 an unsigned byte, 3 a half
+    // float.
     let (mut offsets, mut writes) = (Vec::new(), Vec::new());
     for input in &fetch.inputs {
         for c in input.used_components() {
@@ -2402,6 +3269,10 @@ fn fetch_function(
                 Format::Float32 { .. } => (input.offset + u32::from(c) * fetch::FLOAT_BYTES, 0, 0),
                 Format::Unorm8x4 => (input.offset, u32::from(c) * u8::BITS, 1),
                 Format::Uint8x4 => (input.offset, u32::from(c) * u8::BITS, 2),
+                Format::Float16x4 => {
+                    let dword = u32::from(c / 2) * fetch::FLOAT_BYTES;
+                    (input.offset + dword, u32::from(c % 2) * u16::BITS, 3)
+                }
             };
             if !offsets.contains(&at) {
                 offsets.push(at);
@@ -2495,12 +3366,19 @@ refused = {not_launched};
 {}",
         each_active_lane(&check)
     );
-    let value = match (unorm, writes.iter().any(|w| w.3 == 2)) {
-        (true, true) => "FETCH_KIND[k] == 0u ? word : FETCH_KIND[k] == 1u ? UNORM8[byte] : byte",
-        (true, false) => "FETCH_KIND[k] == 0u ? word : UNORM8[byte]",
-        (false, true) => "FETCH_KIND[k] == 0u ? word : byte",
-        (false, false) => "word",
-    };
+    // A kind past 0 is named only when an input is of it, the last unasked.
+    let mut value = "word".to_string();
+    let mut asked = "FETCH_KIND[k] == 0u ? word : ".to_string();
+    for (kind, read) in [
+        (1, "UNORM8[byte]"),
+        (2, "byte"),
+        (3, "widened_half(word >> FETCH_SHIFT[k])"),
+    ] {
+        if writes.iter().any(|w| w.3 == kind) {
+            value = format!("{asked}{read}");
+            asked += &format!("FETCH_KIND[k] == {kind}u ? {read} : ");
+        }
+    }
     let commit = if components == 0 {
         String::new()
     } else {
@@ -2513,6 +3391,12 @@ refused = {not_launched};
         each_active_lane(&lane)
     };
     (tables, compute, commit)
+}
+
+/// What the compare `name` asks: its condition and type.
+fn compared(name: &str) -> Option<&str> {
+    name.strip_prefix("v_cmpx_")
+        .or_else(|| name.strip_prefix("v_cmp_"))
 }
 
 /// The statement that makes lane variable `name` the field SDWA selects of
@@ -2530,6 +3414,13 @@ fn sdwa_read(name: &str, field: sdwa::Field, sext: bool) -> String {
         let bits = field.mask() >> field.shift;
         format!("{name} = ({name} >> {}u) & {bits:#x}u;\n", field.shift)
     }
+}
+
+/// The line that puts two words of source `name`'s dword in place of it, the
+/// first low.
+fn words_read(name: &str, words: [sdwa::Field; 2]) -> String {
+    let [low, high] = words.map(|word| half_of(name, (word.shift / u16::BITS) as u8));
+    format!("{name} = {low} | {high} << {}u;\n", u16::BITS)
 }
 
 /// `value` written to SDWA destination field of `sub`, `old` the
@@ -2603,53 +3494,177 @@ fn each_unrefused_lane(lane: &str) -> String {
     format!("{{\n[loop] for (uint lane = 0u; lane < HELD; lane++)\n{{\nif (refused == 0u && lane_bit(exec, lane))\n{{\n{lane}}}\n}}\n}}\n")
 }
 
-/// The names of a texel's channels.
-const CHANNEL_NAMES: [&str; CHANNELS] = ["x", "y", "z", "w"];
+/// The interlocked call that runs `atomic`, what it is given from a lane's
+/// `value` and `compare`, and whether its number as it was is an `int`.
+fn interlocked(atomic: Atomic) -> (&'static str, &'static str, bool) {
+    match atomic {
+        Atomic::Swap => ("InterlockedExchange", "value", false),
+        Atomic::CmpSwap => ("InterlockedCompareExchange", "compare, value", false),
+        Atomic::Add => ("InterlockedAdd", "value", false),
+        // Adding the negation is a wrapping subtraction.
+        Atomic::Sub => ("InterlockedAdd", "0u - value", false),
+        Atomic::Smin => ("InterlockedMin", "int(value)", true),
+        Atomic::Umin => ("InterlockedMin", "value", false),
+        Atomic::Smax => ("InterlockedMax", "int(value)", true),
+        Atomic::Umax => ("InterlockedMax", "value", false),
+        Atomic::And => ("InterlockedAnd", "value", false),
+        Atomic::Or => ("InterlockedOr", "value", false),
+        Atomic::Xor => ("InterlockedXor", "value", false),
+    }
+}
+
+/// Dword `at` of the four an image's helper gives.
+fn channel(at: usize) -> String {
+    format!("bits.{}", ["x", "y", "z", "w"][at])
+}
+
+/// A sample's offsets, in texels: none.
+const NO_OFFSET: &str = "int2(0, 0)";
+
+/// Which of the four dwords its helper gives each result of image access
+/// `access` is, in order: a gather's are its texels.
+fn results(access: &ImageAccess) -> Vec<usize> {
+    match access.op {
+        ImageOp::GatherZero => (0..usize::from(GATHER_TEXELS)).collect(),
+        _ => access.channels().collect(),
+    }
+}
 
 impl Emitter<'_> {
-    /// The bits of lane `lane`'s two address VGPRs of `access`.
-    fn coordinates(&mut self, access: &ImageAccess) -> String {
-        let [u, v] = access.address.map(|reg| self.layout.vgpr(reg));
-        format!("uint2(ld({u}u + lane), ld({v}u + lane))")
+    /// The bits of coordinate `i` of `access` in the lane named `lane`, as
+    /// the interpreter's `Wave64::place` has them.
+    fn coordinate(&mut self, access: &ImageAccess, i: usize, lane: &str) -> String {
+        let reg = access.address[i].expect("a coordinate its shape has");
+        let held = format!("ld({}u + {lane})", self.layout.vgpr(reg));
+        match (access.halves, access.op.samples()) {
+            (false, _) => held,
+            (true, false) => half_of(&held, i as u8),
+            (true, true) => format!("widened_half({})", half_of(&held, i as u8)),
+        }
     }
 
-    /// The `channels` of `bits`, into `lane_loaded`: the i-th written at
-    /// `i * HELD`.
-    fn texel_loaded(&self, channels: impl Iterator<Item = usize>) -> String {
+    /// The bits of lane `lane`'s coordinates of `access`.
+    fn coordinates(&mut self, access: &ImageAccess) -> String {
+        let count = access.address.iter().flatten().count();
+        let held: Vec<String> = (0..count)
+            .map(|i| self.coordinate(access, i, "lane"))
+            .collect();
+        match held.as_slice() {
+            // A 1D image is filtered as one row.
+            [x] if access.op.samples() => format!("uint2({x}, 0u)"),
+            [x] => x.clone(),
+            _ => format!("uint{}({})", held.len(), held.join(", ")),
+        }
+    }
+
+    /// Puts `held` into `lane_loaded`, the i-th at `i * HELD`.
+    fn loaded(&self, held: impl IntoIterator<Item = String>) -> String {
         let lanes = self.layout.lanes();
-        channels
-            .enumerate()
-            .map(|(i, c)| {
-                let (at, name) = (i * lanes, CHANNEL_NAMES[c]);
-                format!("lane_loaded[{at}u + lane] = bits.{name};\n")
-            })
+        let held = held.into_iter().enumerate();
+        held.map(|(i, held)| format!("lane_loaded[{}u + lane] = {held};\n", i * lanes))
             .collect()
+    }
+
+    /// The results of `access` that `bits` holds, into `lane_loaded`, one to a
+    /// VGPR or, where it is narrow, packed.
+    fn texel_loaded(&mut self, access: &ImageAccess) -> String {
+        let results = results(access);
+        if !access.narrow {
+            return self.loaded(results.into_iter().map(channel));
+        }
+        self.add_once(&narrowed_text());
+        let halves = results
+            .into_iter()
+            .map(|c| format!("image_narrowed({}u, {})", access.texture, channel(c)))
+            .collect::<Vec<_>>();
+        let held = self.packed(access.vdata, &halves);
+        self.loaded(held)
+    }
+
+    /// The texels across and down VGPR `reg` moves a lane's texels by
+    /// (`anaconda_wave::image::offsets`).
+    fn offsets(&mut self, reg: u8) -> String {
+        let (bits, next) = OFFSET;
+        let above = u32::BITS - bits.width;
+        let held = format!("ld({}u + lane)", self.layout.vgpr(reg));
+        format!(
+            "int2(int({held} << {above}u) >> {above}u, int({held} << {}u) >> {above}u)",
+            above - next
+        )
     }
 
     /// The writes of image store `access` to `image`, each active lane's
     /// texel at its `place`, lowest lane first; the host drops one past an
     /// edge. Each channel is made what the T#'s format holds of it here
-    /// (`image_stored`), which the host's own conversion then leaves as it
-    /// is.
+    /// (`image_stored`, `image_integers_stored`), which the host's own
+    /// conversion then leaves as it is.
     fn texels_stored(&mut self, access: &ImageAccess, image: &str, place: &str) -> String {
         let mut data = ["0u"; CHANNELS].map(str::to_string);
         for (i, channel) in access.channels().enumerate() {
             let reg = self.layout.vgpr(access.vdata + i as u8);
             data[channel] = format!("ld({reg}u + lane)");
         }
-        let word = access.texture + IMAGE_FORMAT.0;
+        let t = access.texture;
+        let word = t + IMAGE_FORMAT.0;
         each_active_lane(&format!(
-            "{image}[{place}] = image_stored(ld({word}u), uint4({}));\n",
-            data.join(", ")
+            "uint4 data = uint4({});\n[branch] if (image_integers({t}u))\n{{\n{}[{place}] = image_integers_stored({t}u, data.x);\n}}\nelse\n{{\n{image}[{place}] = image_stored(ld({word}u), data);\n}}\n",
+            data.join(", "),
+            integers_name(image)
         ))
+    }
+
+    /// Image atomic `atomic` by `access` on `image`: each active lane's on the
+    /// texel at its `place`, lowest lane first, the host dropping one past an
+    /// edge; then each lane gets the texel as it found it, if it returns.
+    fn texel_atomic(
+        &mut self,
+        access: &ImageAccess,
+        atomic: Atomic,
+        image: &str,
+        place: &str,
+    ) -> String {
+        let [value, compare] = [Some(0), atomic.compare_dword()].map(|dword| match dword {
+            Some(i) => format!("ld({}u + lane)", self.layout.vgpr(access.vdata + i)),
+            None => "0u".to_string(),
+        });
+        // No image atomic run is a signed one (`anaconda_wave::image`).
+        let (method, given, _) = interlocked(atomic);
+        let mut commit = each_active_lane(&format!(
+            "uint value = {value};\nuint compare = {compare};\nuint old = 0u;\n{method}({image}[{place}], {given}, old);\nlane_result[lane] = old;\n"
+        ));
+        if access.returns {
+            commit += &format!("write_lanes({}u, exec);\n", self.layout.vgpr(access.vdata));
+        }
+        commit
     }
 }
 
-/// Declares `named`, the lane a `ds_permute_b32`/`ds_bpermute_b32` address
-/// names, and refuses one in the other half; the caller adds the `else`.
-fn named_lane(address: usize, offset: u16) -> String {
+/// A lane load's `dwords` dwords into `lane_loaded`, each `read` of `at`,
+/// its bytes past `offset`, whose y is 1 when it is given; the first that
+/// is not stops the wave by refusal number `refuse`.
+fn dwords_loaded(dwords: u8, read: &str, refuse: &str) -> String {
     format!(
-        "uint named = (ld({address}u + lane) + {offset}u) / PERMUTE_LANE_BYTES % LANES;
+        "[loop] for (uint i = 0u; i < {dwords}u; i++)\n{{\nuint2 at = add_pair(offset, i * DWORD_BYTES);\nuint2 loaded = {read};\nif (loaded.y != 1u && refused == 0u)\n{{\nrefused = {refuse};\n}}\nlane_loaded[i * HELD + lane] = loaded.x;\n}}\n"
+    )
+}
+
+/// Half `i` of the packed halves `register` starts, low half first.
+fn half_of(register: &str, i: u8) -> String {
+    let shift = u32::from(i % D16_VALUES) * u16::BITS;
+    format!("(({register} >> {shift}u) & {:#x}u)", u16::MAX)
+}
+
+/// Declares `named`, the lane, modulo 64, the address of `inst`, a
+/// `ds_permute_b32` or `ds_bpermute_b32`, names, and refuses one outside
+/// the 32 lanes it reaches; the caller adds the `else`.
+fn named_lane(inst: &Instruction, address: usize, offset: u16) -> String {
+    // LANES is 64 in a wave of 64 lanes alone.
+    let most = match inst.wave {
+        Wave::Wave32 => "(2u * HALF_LANES)",
+        Wave::Wave64 => "LANES",
+    };
+    format!(
+        "uint named = (ld({address}u + lane) + {offset}u) / PERMUTE_LANE_BYTES % {most};
 if (named / HALF_LANES != lane / HALF_LANES)
 {{
 refused = 1u;
@@ -2735,8 +3750,11 @@ fn refusal_number(refusals: &[Refusal], refusal: Refusal) -> usize {
 
 /// A SOP1, SOP2, SOPC or SOPK instruction.
 fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
-    if let Some((_, _, saved)) = EXEC_OPS.iter().find(|(n, _, _)| *n == name) {
-        return exec_op(inst, name, *saved);
+    if let Some((operation, _, saved)) = scalar::exec_op(inst) {
+        return exec_op(inst, operation, *saved);
+    }
+    if let Some((relation, _)) = compare_constant(name) {
+        return compare_with(inst, relation);
     }
     match name {
         MOVE_CONSTANT => return move_constant(inst),
@@ -2749,9 +3767,18 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
         CONDITIONAL_MOVE | CONDITIONAL_MOVE_64 => return conditional_move(inst),
         CLEAR_BIT | CLEAR_BIT_64 => return set_bit(inst, "old & ~bit"),
         SET_BIT | SET_BIT_64 => return set_bit(inst, "old | bit"),
-        // What the interpreter runs of it changes nothing it keeps
-        // (`scalar::set_mode`); the rest it refuses whatever a wave holds.
-        SET_REGISTER => return Some(Body::default()),
+        // What the interpreter runs of it changes the half-float rounding or
+        // nothing it keeps (`set_mode`); the rest it refuses whatever a wave
+        // holds.
+        SET_REGISTER => {
+            let set = set_mode(inst).ok()?;
+            return Some(Body {
+                commit: set.map_or(String::new(), |toward_zero| {
+                    format!("st(HALF_TOWARD_ZERO, {}u);\n", u32::from(toward_zero))
+                }),
+                ..Body::default()
+            });
+        }
         _ => {}
     }
     PURE.iter().find(|(n, _)| *n == name)?;
@@ -2767,18 +3794,21 @@ fn scalar(inst: &Instruction, name: &str) -> Option<Body> {
     })
 }
 
-/// An EXEC operation: the destination gets the old or the new EXEC, then
-/// EXEC and SCC are set.
+/// The EXEC operation `name` of `scalar::EXEC_OPS`: the destination gets
+/// the old or the new EXEC, then EXEC and SCC are set.
 fn exec_op(inst: &Instruction, name: &str, saved: Saved) -> Option<Body> {
     let kept = match saved {
         Saved::Before => "before",
         Saved::After => "after",
     };
+    let after = format!("{name}({}, before)", source(inst, Field::Ssrc0)?);
+    let after = match inst.wave {
+        // The operations that invert set bits past the wave's mask.
+        Wave::Wave32 => format!("uint2({after}.x, 0u)"),
+        Wave::Wave64 => after,
+    };
     Some(Body {
-        compute: format!(
-            "uint2 before = pair(EXEC);\nuint2 after = {name}({}, before);\n",
-            source(inst, Field::Ssrc0)?
-        ),
+        compute: format!("uint2 before = pair(EXEC);\nuint2 after = {after};\n"),
         commit: format!(
             "{}store_pair(EXEC, after);\nst(SCC, nonzero(after) ? 1u : 0u);\n",
             write(inst, destination(inst).ok()?, kept)?
@@ -2796,6 +3826,21 @@ fn move_constant(inst: &Instruction) -> Option<Body> {
             value(Source::Constant(constant), false)
         ),
         commit: write(inst, destination(inst).ok()?, "value")?,
+        refusals: Vec::new(),
+    })
+}
+
+/// A compare of the destination field's register with the instruction's
+/// constant, by the function of the compare of two registers, `relation`.
+fn compare_with(inst: &Instruction, relation: &str) -> Option<Body> {
+    let constant = Source::Constant(compared_constant(inst).ok()?.into());
+    Some(Body {
+        compute: format!(
+            "bool scc = false;\n{relation}({}, {}, scc);\n",
+            read(inst, destination(inst).ok()?)?,
+            value(constant, false)
+        ),
+        commit: "st(SCC, scc ? 1u : 0u);\n".to_string(),
         refusals: Vec::new(),
     })
 }
@@ -2906,6 +3951,15 @@ fn read(inst: &Instruction, op: &Operand) -> Option<String> {
     Some(value(source, wide))
 }
 
+/// The VCC of a wave of size `wave` as a `uint2` expression: in one of 32
+/// lanes its low half alone.
+fn vcc_mask(wave: Wave) -> &'static str {
+    match wave {
+        Wave::Wave32 => "single(VCC)",
+        Wave::Wave64 => "pair(VCC)",
+    }
+}
+
 /// The value of `source` as a `uint2` expression: its low dword, or two
 /// dwords when `wide`.
 fn value(source: Source, wide: bool) -> String {
@@ -2918,7 +3972,7 @@ fn value(source: Source, wide: bool) -> String {
         Source::Register(Register::ExecHi) => format!("single({}u)", EXEC + 1),
         Source::Register(Register::M0) => format!("single({M0}u)"),
         Source::Register(Register::Null) => ZERO.to_string(),
-        Source::Vccz => "is_zero(pair(VCC))".to_string(),
+        Source::Vccz(wave) => format!("is_zero({})", vcc_mask(wave)),
         Source::Execz => "is_zero(pair(EXEC))".to_string(),
         Source::Scc => format!("single({SCC}u)"),
         Source::Constant(value) => {
@@ -2929,8 +3983,8 @@ fn value(source: Source, wide: bool) -> String {
 }
 
 /// The statements that write `uint2` variable `value` to scalar destination
-/// `op` of `inst`: its low dword, or both for a 64-bit or lane-mask
-/// operand. `null` drops it.
+/// `op` of `inst`: its low dword, or both for a wide operand
+/// (`Register::written`). `null` drops it.
 fn write(inst: &Instruction, op: &Operand, value: &str) -> Option<String> {
     let (register, wide) = Register::written(inst, op).ok()?;
     let low = |first: usize| {

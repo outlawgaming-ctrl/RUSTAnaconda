@@ -120,6 +120,27 @@ uint float_kept(uint bits, out uint why)
     return bits;
 }
 
+// A float result as output modifier `omod` leaves it (float::Output): one
+// or two steps of the exponent up (1 and 2), or one down (3). No NaN and no
+// denormal reaches it.
+uint float_output(uint bits, uint omod, out uint why)
+{
+    why = 0u;
+    uint magnitude = float_magnitude(bits);
+    if (magnitude == 0u) { return 0u; }
+    bool halved = omod == 3u;
+    if (magnitude == FLOAT_INFINITY)
+    {
+        why = halved ? FLOAT_HALVED_INFINITY : 0u;
+        return bits;
+    }
+    uint scaled = halved
+        ? magnitude - FLOAT_MIN_NORMAL
+        : magnitude + omod * FLOAT_MIN_NORMAL;
+    if (halved && scaled <= FLOAT_MIN_NORMAL) { why = FLOAT_DENORMAL; }
+    return (bits & FLOAT_SIGN) | min(scaled, FLOAT_INFINITY);
+}
+
 // A float result clamped to 0..1; no NaN reaches it.
 uint float_clamp(uint bits, out uint why)
 {
@@ -202,7 +223,9 @@ static const uint FLOAT_ROUND_TIE = 1u << (FLOAT_ROUND_BITS - 1u);
 // at least 26 bits are above it. A result at or below the smallest normal
 // is refused: that covers every value too small for a normal float,
 // whichever way the hardware would round it.
-uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
+// To odd, it is instead the float below, its last bit set when anything is
+// lost: what a second rounding to fewer bits then takes for the value.
+uint float_round_pack_as(uint sign, int exponent, uint significand, bool to_odd, out uint why)
 {
     uint zeros = leading_zeros(significand);
     significand <<= zeros;
@@ -212,7 +235,8 @@ uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
     uint kept = significand >> FLOAT_ROUND_BITS;
     uint rest = significand & (2u * FLOAT_ROUND_TIE - 1u);
     bool odd = (kept & 1u) != 0u;
-    if (rest > FLOAT_ROUND_TIE || (rest == FLOAT_ROUND_TIE && odd)) { kept += 1u; }
+    if (to_odd) { kept |= rest != 0u ? 1u : 0u; }
+    else if (rest > FLOAT_ROUND_TIE || (rest == FLOAT_ROUND_TIE && odd)) { kept += 1u; }
     if (kept == 2u * FLOAT_MIN_NORMAL)
     {
         kept = FLOAT_MIN_NORMAL;
@@ -225,11 +249,17 @@ uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
     return infinite ? sign | FLOAT_INFINITY : denormal ? 0u : packed;
 }
 
+uint float_round_pack(uint sign, int exponent, uint significand, out uint why)
+{
+    return float_round_pack_as(sign, exponent, significand, false, why);
+}
+
 // Bits a significand is moved up by before a sum, to keep what an
 // alignment shifts out.
 static const uint FLOAT_GUARD_BITS = 7u;
 
-uint float_add(uint a, uint b, out uint why)
+// a + b, rounded to nearest or to odd (float_round_pack_as).
+uint float_sum(uint a, uint b, bool to_odd, out uint why)
 {
     why = float_admit(a, b, 0u);
     uint result = 0u;
@@ -273,11 +303,12 @@ uint float_add(uint a, uint b, out uint why)
         // An exact zero difference is +0.
         if (sum != 0u)
         {
-            result = float_round_pack(a & FLOAT_SIGN, exponent, sum, why);
+            result = float_round_pack_as(a & FLOAT_SIGN, exponent, sum, to_odd, why);
         }
     }
     return result;
 }
+uint float_add(uint a, uint b, out uint why) { return float_sum(a, b, false, why); }
 
 // Bits of a 48-bit product below its top 32.
 static const uint PRODUCT_LOW_BITS = 16u;
@@ -319,8 +350,8 @@ uint float_mul(uint a, uint b, out uint why)
 static const uint FMA_PRODUCT_SHIFT = 15u;
 static const uint FMA_ADDEND_SHIFT = 39u;
 
-// a * b + c, rounded once.
-uint float_fma(uint a, uint b, uint c, out uint why)
+// a * b + c, rounded once, to nearest or to odd (float_round_pack_as).
+uint float_fused(uint a, uint b, uint c, bool to_odd, out uint why)
 {
     why = float_admit(a, b, c);
     uint product_sign = (a ^ b) & FLOAT_SIGN;
@@ -389,11 +420,12 @@ uint float_fma(uint a, uint b, uint c, out uint why)
             uint zeros = sum.y == 0u ? 32u : leading_zeros(sum.y);
             uint2 top = shift_left_64(sum, zeros);
             uint sticky = sum.y == 0u ? 0u : (top.x != 0u ? 1u : 0u);
-            result = float_round_pack(sign, exponent + 32 - int(zeros), top.y | sticky, why);
+            result = float_round_pack_as(sign, exponent + 32 - int(zeros), top.y | sticky, to_odd, why);
         }
     }
     return result;
 }
+uint float_fma(uint a, uint b, uint c, out uint why) { return float_fused(a, b, c, false, why); }
 
 // Whether a and b are zeros of different sign.
 bool float_mixed_zeros(uint a, uint b)
@@ -585,33 +617,86 @@ uint float_sqrt(uint a, out uint why)
                             (root << 1u) | (remainder != 0u ? 1u : 0u), why);
 }
 
-// Half float `bits` (its low word) as a single float, as
-// anaconda_wave::float::of_half: exact for a zero, a normal and an
-// infinity; a half denormal gives the smallest single denormal of its sign
-// and a half NaN a quiet NaN, so either is refused as a single one.
-static const uint FLOAT_HALF_SIGN = 0x8000u;
-static const uint FLOAT_HALF_FRACTION_BITS = 10u;
-static const uint FLOAT_HALF_FRACTION = 0x3ffu;
-static const uint FLOAT_HALF_EXPONENT_MAX = 0x1fu;
-static const uint FLOAT_HALF_REBIAS = 112u;
-static const uint FLOAT_QUIET_NAN = 0x7fc00000u;
+// --- Half floats, in integers ------------------------------------------------
 
-uint float_of_half(uint bits)
+// A half float's fields.
+static const uint HALF_SIGN = 0x8000u;
+static const uint HALF_FRACTION_BITS = 10u;
+static const uint HALF_FRACTION = (1u << HALF_FRACTION_BITS) - 1u;
+static const uint HALF_EXPONENT = 0x1fu;
+static const uint HALF_INFINITY = HALF_EXPONENT << HALF_FRACTION_BITS;
+// A NaN's quiet bit, the top of its fraction.
+static const uint HALF_QUIET = 1u << (HALF_FRACTION_BITS - 1u);
+// A single float's exponent field less a half float's, for one value.
+static const uint HALF_TO_FLOAT_BIAS = 112u;
+// The fraction bits a half float drops of a single float's.
+static const uint HALF_DROPPED_BITS = FLOAT_FRACTION_BITS - HALF_FRACTION_BITS;
+// What normalised shifts a subnormal half's fraction below.
+static const uint HALF_NORMAL_LIMIT = 1u << (HALF_FRACTION_BITS + 1u);
+
+// `c` shifted left until it is at least `limit / 2` (a power of 2, `c` not
+// 0 and below it), and the shift, by constant shifts only.
+uint2 normalised(uint c, uint limit)
 {
-    uint sign = (bits & FLOAT_HALF_SIGN) << 16u;
-    uint exponent = (bits >> FLOAT_HALF_FRACTION_BITS) & FLOAT_HALF_EXPONENT_MAX;
-    uint fraction = bits & FLOAT_HALF_FRACTION;
-    uint magnitude = ((exponent + FLOAT_HALF_REBIAS) << FLOAT_FRACTION_BITS)
-        | (fraction << (FLOAT_FRACTION_BITS - FLOAT_HALF_FRACTION_BITS));
-    if (exponent == 0u)
-    {
-        magnitude = fraction != 0u ? 1u : 0u;
-    }
-    if (exponent == FLOAT_HALF_EXPONENT_MAX)
-    {
-        magnitude = fraction != 0u ? FLOAT_QUIET_NAN : FLOAT_INFINITY;
-    }
-    return sign | magnitude;
+    uint shift = 0u;
+    bool by8 = c < (limit >> 8u);
+    c = by8 ? c << 8u : c;
+    shift += by8 ? 8u : 0u;
+    bool by4 = c < (limit >> 4u);
+    c = by4 ? c << 4u : c;
+    shift += by4 ? 4u : 0u;
+    bool by2 = c < (limit >> 2u);
+    c = by2 ? c << 2u : c;
+    shift += by2 ? 2u : 0u;
+    bool by1 = c < (limit >> 1u);
+    c = by1 ? c << 1u : c;
+    shift += by1 ? 1u : 0u;
+    return uint2(c, shift);
+}
+
+// The single float of half float `raw`, exact: a subnormal one is
+// normalised, and a NaN is quiet with its sign and payload
+// (anaconda_wave::vector::widened). typed_channel refuses a NaN.
+uint widened_half(uint raw)
+{
+    uint exponent = (raw >> HALF_FRACTION_BITS) & HALF_EXPONENT;
+    uint fraction = raw & HALF_FRACTION;
+    uint sign = (raw & HALF_SIGN) << 16u;
+    uint2 n = normalised(fraction, HALF_NORMAL_LIMIT);
+    bool subnormal = exponent == 0u;
+    // A subnormal is a normal of exponent field 1 less the shift.
+    uint field = subnormal ? 1u - n.y : exponent;
+    uint kept = subnormal ? n.x & HALF_FRACTION : fraction;
+    uint finite = ((field + HALF_TO_FLOAT_BIAS) << FLOAT_FRACTION_BITS) | (kept << HALF_DROPPED_BITS);
+    uint special = FLOAT_INFINITY
+        | (fraction == 0u ? 0u : (fraction | HALF_QUIET) << HALF_DROPPED_BITS);
+    return sign | (exponent == HALF_EXPONENT ? special
+        : subnormal && fraction == 0u ? 0u : finite);
+}
+
+// The half float of single float `bits`, rounded toward zero or to nearest
+// even (anaconda_wave::vector::half_rounded, where its cases are said).
+uint half_rounded(uint bits, bool toward_zero)
+{
+    uint exponent = float_exponent(bits);
+    uint fraction = bits & FLOAT_FRACTION;
+    // The exponent field of the smallest normal half.
+    uint normal = HALF_TO_FLOAT_BIAS + 1u;
+    uint under = exponent < normal ? normal - exponent : 0u;
+    // Two bits past the significand leave less than half a unit.
+    uint shift = min(HALF_DROPPED_BITS + under, FLOAT_FRACTION_BITS + 2u);
+    uint significand = FLOAT_MIN_NORMAL | fraction;
+    uint kept = significand >> shift;
+    uint tie = 1u << (shift - 1u);
+    uint rest = significand & (2u * tie - 1u);
+    bool up = !toward_zero && (rest > tie || (rest == tie && (kept & 1u) != 0u));
+    uint field = (exponent > normal ? exponent - normal : 0u) << HALF_FRACTION_BITS;
+    uint magnitude = exponent == FLOAT_EXPONENT_MAX
+            ? HALF_INFINITY | (fraction == 0u ? 0u : HALF_QUIET | (fraction >> HALF_DROPPED_BITS))
+        : exponent >= HALF_TO_FLOAT_BIAS + HALF_EXPONENT ? HALF_INFINITY - (toward_zero ? 1u : 0u)
+        : exponent == 0u ? 0u
+        : field + kept + (up ? 1u : 0u);
+    return ((bits >> 16u) & HALF_SIGN) | magnitude;
 }
 
 // --- The power of two and the base-two logarithm ---------------------------
@@ -906,6 +991,29 @@ bool float_compare(uint relations, uint a, uint b, out uint why)
     return (relations & relation) != 0u;
 }
 
+static const uint FLOAT_QUIET = 0x00400000u;
+
+// Whether `a` is of one of `classes`: signaling and quiet NaNs, then a
+// negative infinity, normal, denormal and zero, and last the same four,
+// positive, in reverse order (anaconda_wave::float, of_class).
+bool float_class(uint a, uint classes, out uint why)
+{
+    why = 0u;
+    uint magnitude = float_magnitude(a);
+    bool negative = (a & FLOAT_SIGN) != 0u;
+    uint zero = (classes >> (negative ? 5u : 6u)) & 1u;
+    uint own = is_nan(a) ? ((a & FLOAT_QUIET) == 0u ? 0u : 1u)
+        : magnitude == FLOAT_INFINITY ? (negative ? 2u : 9u)
+        : magnitude >= FLOAT_MIN_NORMAL ? (negative ? 3u : 8u)
+        : negative ? 5u : 6u;
+    if (is_denormal(a) && ((classes >> (negative ? 4u : 7u)) & 1u) != zero)
+    {
+        why = FLOAT_DENORMAL;
+        return false;
+    }
+    return ((classes >> own) & 1u) != 0u;
+}
+
 // --- The single-float opcodes, one lane: D from up to three values ----------
 
 uint v_add_f32(uint a, uint b, uint c, out uint why) { return float_add(a, b, why); }
@@ -920,6 +1028,12 @@ uint v_mul_legacy_f32(uint a, uint b, uint c, out uint why)
     return float_mul(a, b, why);
 }
 uint v_fma_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
+// So is a zero times anything here, before the sum (legacy_fused).
+uint v_fma_legacy_f32(uint a, uint b, uint c, out uint why)
+{
+    bool zero = float_is_zero(a) || float_is_zero(b);
+    return float_fma(zero ? 0u : a, zero ? 0u : b, c, why);
+}
 uint v_fmac_f32(uint a, uint b, uint c, out uint why) { return float_fma(a, b, c, why); }
 
 uint v_min_f32(uint a, uint b, uint c, out uint why)
@@ -982,6 +1096,73 @@ uint v_cvt_f32_ubyte2(uint a, uint b, uint c, out uint why) { return float_of_by
 uint v_cvt_f32_ubyte3(uint a, uint b, uint c, out uint why) { return float_of_byte(a, 3u, why); }
 uint v_cvt_i32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, true, why); }
 uint v_cvt_u32_f32(uint a, uint b, uint c, out uint why) { return float_to_integer(a, false, why); }
+
+// Byte b[1:0] of `c` replaced by `a`, toward zero and held to 0 to 255
+// (anaconda_wave::float, packed_byte).
+uint v_cvt_pk_u8_f32(uint a, uint b, uint c, out uint why)
+{
+    why = is_nan(a) ? FLOAT_NAN : 0u;
+    uint exponent = a >> FLOAT_FRACTION_BITS;
+    // Of 2^0 to under 2^8: a negative one's exponent is over every other.
+    uint whole = exponent < FLOAT_BIAS || (a & FLOAT_SIGN) != 0u ? 0u
+        : exponent >= FLOAT_BIAS + BYTE_BITS ? BYTE
+        : float_significand(a) >> (FLOAT_WHOLE - exponent);
+    uint shift = (b & 3u) * BYTE_BITS;
+    return (c & ~(BYTE << shift)) | (whole << shift);
+}
+
+// The axis a cube map's face is across, of a direction a, b, c without a
+// NaN or a denormal: the one furthest from 0, the last of those equal
+// (anaconda_wave::float, major_axis).
+uint cube_axis(uint a, uint b, uint c)
+{
+    uint x = float_magnitude(a);
+    uint y = float_magnitude(b);
+    uint z = float_magnitude(c);
+    return z >= x && z >= y ? 2u : y >= x ? 1u : 0u;
+}
+
+bool float_is_below_zero(uint a) { return (a & FLOAT_SIGN) != 0u && !float_is_zero(a); }
+
+uint v_cubeid_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    uint axis = cube_axis(a, b, c);
+    uint across = axis == 2u ? c : axis == 1u ? b : a;
+    uint ignored;
+    return float_of_integer(0u, 2u * axis + (float_is_below_zero(across) ? 1u : 0u), ignored);
+}
+
+uint v_cubesc_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    uint axis = cube_axis(a, b, c);
+    if (axis == 2u) { return float_is_below_zero(c) ? a ^ FLOAT_SIGN : a; }
+    if (axis == 1u) { return a; }
+    return float_is_below_zero(a) ? c : c ^ FLOAT_SIGN;
+}
+
+uint v_cubetc_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    if (cube_axis(a, b, c) != 1u) { return b ^ FLOAT_SIGN; }
+    return float_is_below_zero(b) ? c ^ FLOAT_SIGN : c;
+}
+
+uint v_cubema_f32(uint a, uint b, uint c, out uint why)
+{
+    why = float_admit(a, b, c);
+    uint axis = cube_axis(a, b, c);
+    // Twice: the next exponent, an infinity's the same, a zero's none.
+    uint across = axis == 2u ? c : axis == 1u ? b : a;
+    uint magnitude = float_magnitude(across);
+    if (magnitude != 0u && magnitude < FLOAT_INFINITY)
+    {
+        magnitude = min(magnitude + FLOAT_MIN_NORMAL, FLOAT_INFINITY);
+    }
+    return (across & FLOAT_SIGN) | magnitude;
+}
+
 uint v_rcp_f32(uint a, uint b, uint c, out uint why) { return float_rcp(a, why); }
 uint v_rcp_iflag_f32(uint a, uint b, uint c, out uint why) { return float_rcp(a, why); }
 uint v_sqrt_f32(uint a, uint b, uint c, out uint why) { return float_sqrt(a, why); }
@@ -999,3 +1180,20 @@ uint v_log_f32(uint a, uint b, uint c, out uint why) { return float_log(a, why);
 uint v_sin_f32(uint a, uint b, uint c, out uint why) { return float_turned(a, 0u, why); }
 // The cosine is the sine a quarter further, of either sign.
 uint v_cos_f32(uint a, uint b, uint c, out uint why) { return float_turned(float_magnitude(a), 1u, why); }
+
+// --- The half-float opcodes no single-float one gives, of widened values ----
+//
+// anaconda_wave::half::OPS. half_rounded then rounds what each gives: a sum
+// comes to it rounded to odd, so that it is rounded once.
+
+uint v_add_f16(uint a, uint b, uint c, out uint why) { return float_sum(a, b, true, why); }
+uint v_sub_f16(uint a, uint b, uint c, out uint why) { return float_sum(a, b ^ FLOAT_SIGN, true, why); }
+uint v_fma_f16(uint a, uint b, uint c, out uint why) { return float_fused(a, b, c, true, why); }
+// 64.0: two to its power is past every half float, and to its opposite's.
+static const uint HALF_MOST_POWER = 0x42800000u;
+uint v_exp_f16(uint a, uint b, uint c, out uint why)
+{
+    uint magnitude = float_magnitude(a);
+    bool past = magnitude > HALF_MOST_POWER && magnitude < FLOAT_INFINITY;
+    return float_exp(past ? (a & FLOAT_SIGN) | HALF_MOST_POWER : a, why);
+}

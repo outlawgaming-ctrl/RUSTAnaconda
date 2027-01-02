@@ -92,6 +92,36 @@ pub fn mesh_group_past_sharing() -> Vec<u32> {
     program
 }
 
+/// The SGPR [`mesh_group_of_table`] takes its table's low half from; the
+/// next must be launched with 0.
+pub const MESH_TABLE_SGPR: u8 = 8;
+
+/// [`MESH_GROUP`] with the memory's address loaded from the buffer
+/// descriptor in slot 0 of a table: the same triangles, from a buffer a
+/// draw names by a table alone (docs/shader-draw-form.md §12.4 step 86).
+pub fn mesh_group_of_table() -> Vec<u32> {
+    let mut program = vec![
+        0xf404_0004, // s_load_dwordx2 s[0:1], s[8:9], 0x0
+        0xfa00_0000,
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+    ];
+    program.extend(MESH_GROUP);
+    program
+}
+
+/// `memory` cut into `count` adjacent memories, as adjacent commits hold a
+/// title's buffer.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn pieces(memory: &Memory, count: usize) -> Vec<Memory> {
+    let dwords = memory.dwords.len().div_ceil(count);
+    let cut = memory.dwords.chunks(dwords).enumerate();
+    cut.map(|(n, piece)| Memory {
+        base: memory.base + (n * dwords) as u64 * DWORD_BYTES,
+        dwords: piece.to_vec(),
+    })
+    .collect()
+}
+
 /// The first group of the pass: odd, so its records are the second 128
 /// ([`MESH_GROUP`] reads record `v5 & 0xff`).
 pub const FIRST_GROUP: u32 = 5;
