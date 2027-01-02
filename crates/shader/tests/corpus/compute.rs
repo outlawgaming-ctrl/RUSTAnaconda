@@ -278,9 +278,17 @@ fn vop2(op: u32, dst: u32, src0: u32, src1: u32) -> u32 {
 /// numbers, so those and the next dword come from the argument table. The
 /// floats stay small sums of the constants from 0: exact, never denormal.
 pub fn many_instances(count: u32, last: Option<u32>) -> Vec<u32> {
+    let mut program = additions(count, FIRST_FLOAT);
+    program.extend(last);
+    program.push(ENDPGM);
+    program
+}
+
+/// The additions of [`many_instances`], of the 32 VGPRs from `first`.
+pub fn additions(count: u32, first: u32) -> Vec<u32> {
     let mut program = Vec::new();
     for i in 0..count {
-        let (dst, src) = (FIRST_FLOAT + i % CYCLED, FIRST_FLOAT + (i + 5) % CYCLED);
+        let (dst, src) = (first + i % CYCLED, first + (i + 5) % CYCLED);
         let constant = FLOAT_CONSTANTS[i as usize % FLOAT_CONSTANTS.len()];
         program.push(vop2(V_ADD_F32, dst, constant, src));
         let int = |reg| reg + CYCLED;
@@ -290,8 +298,6 @@ pub fn many_instances(count: u32, last: Option<u32>) -> Vec<u32> {
             program.push(sum);
         }
     }
-    program.extend(last);
-    program.push(ENDPGM);
     program
 }
 

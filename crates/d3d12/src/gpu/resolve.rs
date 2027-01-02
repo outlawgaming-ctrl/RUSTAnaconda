@@ -2332,6 +2332,7 @@ impl Resolve for DrawResolver {
             passes,
             slots_passed_over: passed_over.len() as u64,
             heap_records,
+            assumes: facts.assumes,
         })
     }
 

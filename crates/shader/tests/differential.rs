@@ -53,7 +53,8 @@ fn the_corpus_is_the_interpreters_tests_and_every_program_lowers() {
         }
         // Only the program's own instructions: the helpers before them
         // define every name.
-        let (before, instructions) = lowered.hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
+        let hlsl = lowered.hlsl();
+        let (before, instructions) = hlsl.split_once(INSTRUCTIONS).unwrap_or_default();
         named += instructions;
         if helpers.is_empty() {
             helpers = before.to_string();
@@ -123,7 +124,7 @@ fn every_fetch_lowers_in_place_of_the_call_and_the_corpus_reaches_each_outcome()
             let lane_stops = [FETCH_RANGE, NOT_GIVEN, LANE_NOT_LAUNCHED];
             for (lowered, stops) in [(whole, &lane_stops[..2]), (lane, &lane_stops[..])] {
                 assert_eq!(at_call(&lowered), stops, "{program:#x?}");
-                assert!(lowered.hlsl.contains("// at 1:"), "{program:#x?}");
+                assert!(lowered.hlsl().contains("// at 1:"), "{program:#x?}");
             }
         }
     }
@@ -182,7 +183,7 @@ fn the_many_case_programs_end_or_stop_at_their_refusal_with_tables_by_the_additi
     }
     let entries = |count| {
         let lowered = lower_compute_shared(&many_instances(count, Some(REFUSED_SINE)), LIMIT);
-        shape_table_entries(&lowered.hlsl)
+        shape_table_entries(&lowered.hlsl())
     };
     let grown: Vec<usize> = (1..=COUNT).map(entries).collect();
     assert!(grown.windows(2).all(|w| w[0] < w[1]), "{grown:?}");
@@ -883,7 +884,7 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
         let program = alone_program(words);
         for form in [lower, lower_lane] {
             let lowered = form(&program, corpus::STEP_LIMIT);
-            assert!(lowered.hlsl.contains(call), "{words:#x?}: {call}");
+            assert!(lowered.hlsl().contains(call), "{words:#x?}: {call}");
             assert_eq!(lowered.approximations(), [""; 0], "{words:#x?}");
         }
         // A wave launched whole has nothing to stop for.
@@ -903,7 +904,9 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
     assert!(worlds.iter().any(wide) && !worlds.iter().all(wide));
     for form in [lower, lower_lane] {
         let lowered = form(&program, corpus::STEP_LIMIT);
-        assert!(lowered.hlsl.contains(" s_bfe_u32(single(0u), field, scc)"));
+        assert!(lowered
+            .hlsl()
+            .contains(" s_bfe_u32(single(0u), field, scc)"));
         let refusals = lowered.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => Some(*refusal),
             _ => None,
@@ -925,7 +928,9 @@ fn the_small_exact_operations_are_exact_and_only_a_wide_field_stops() {
     alone_program(&EXTRACT_PAST_BIT_31);
     for form in [lower, lower_lane] {
         let lowered = form(&program, corpus::STEP_LIMIT);
-        assert!(lowered.hlsl.contains(" s_bfe_i32(single(0u), field, scc)"));
+        assert!(lowered
+            .hlsl()
+            .contains(" s_bfe_i32(single(0u), field, scc)"));
         let refusals = lowered.stops().iter().map(|stop| match stop {
             Stop::Program(Error::Refused { refusal, .. }) => Some(*refusal),
             _ => None,
@@ -1297,7 +1302,9 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
     use anaconda_rdna::decode;
     use anaconda_shader::assembly;
     use anaconda_wave::mesh::{assemble, Meshlet, COUNTS};
-    use corpus::mesh::{interpreted, memory, request, MESH_GROUP};
+    use corpus::mesh::{
+        interpreted, memory, mesh_group_past_sharing, request, MESH_GROUP, SHARING_STEP_LIMIT,
+    };
 
     // A Windows checkout may end its lines with CR LF.
     let source = include_str!("corpus/mesh.rs").replace('\r', "");
@@ -1310,16 +1317,25 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
         at += dwords;
     }
 
-    let lowered = lower(MESH_GROUP, corpus::STEP_LIMIT);
-    for stop in lowered.stops() {
-        let lowered = !matches!(stop, Stop::NotLowered { .. });
-        assert!(lowered, "every instruction is lowered: {stop}");
+    // As it is, and past the bound from which its cases share functions.
+    let sharing = mesh_group_past_sharing();
+    for (program, step_limit, shared) in [
+        (MESH_GROUP, corpus::STEP_LIMIT, false),
+        (&sharing, SHARING_STEP_LIMIT, true),
+    ] {
+        let lowered = lower(program, step_limit);
+        for stop in lowered.stops() {
+            let lowered = !matches!(stop, Stop::NotLowered { .. });
+            assert!(lowered, "every instruction is lowered: {stop}");
+        }
+        let waves = lowered.mesh_waves().unwrap();
+        assert_eq!(waves.contains("shape_args["), shared);
+        assert!(anaconda_shader::fxc_takes(&waves), "compiled by FXC");
+        assert!(assembly(&lowered).is_ok());
     }
-    assert!(lowered.mesh_waves().is_ok());
-    assert!(assembly(&lowered).is_ok());
 
-    let groups = |memory| -> Vec<Result<Meshlet, Refusal>> {
-        let waves = interpreted(&memory, corpus::STEP_LIMIT);
+    let groups_of = |program, memory, step_limit| -> Vec<Result<Meshlet, Refusal>> {
+        let waves = interpreted(program, &memory, step_limit);
         for (_, _, ended) in &waves {
             assert!(ended.is_ok(), "{ended:?}");
         }
@@ -1328,7 +1344,17 @@ fn the_mesh_program_is_lowered_and_hands_on_its_two_triangles() {
             .map(|group| assemble(&[group[0].clone(), group[1].clone()]))
             .collect()
     };
+    let groups = |memory| groups_of(MESH_GROUP, memory, corpus::STEP_LIMIT);
     let meshlets = groups(memory(None));
+    let mut shared = groups_of(&sharing, memory(None), SHARING_STEP_LIMIT);
+    for meshlet in shared.iter_mut().flatten() {
+        for vertex in meshlet.vertices.iter_mut().flatten() {
+            let params = &mut vertex.parameters;
+            assert_eq!(params.remove(&1), params.get(&0).copied());
+            assert_eq!(params.remove(&2), Some(vertex.position));
+        }
+    }
+    assert_eq!(shared, meshlets, "nothing else of a meshlet changes");
     let drawn = |meshlet: &Meshlet| -> Vec<(usize, [u32; 3])> {
         let triangles = meshlet.triangles.iter().enumerate();
         triangles.filter_map(|(p, t)| Some((p, (*t)?))).collect()

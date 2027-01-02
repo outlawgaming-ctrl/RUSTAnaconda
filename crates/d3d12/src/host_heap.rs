@@ -30,10 +30,6 @@ pub const PIPELINES_KEPT_DEFAULT: u64 = 8192;
 pub const COMPILED_CODE_SWITCH: &str = "ANACONDA_COMPILED_CODE_MIB";
 /// Its default, also read for 0.
 pub const COMPILED_CODE_MIB_DEFAULT: u64 = 128;
-/// The switch bounding the MiB of compute entry text compiling.
-pub const COMPILE_TEXT_SWITCH: &str = "ANACONDA_COMPILE_TEXT_MIB";
-/// Its default, also read for 0.
-pub const COMPILE_TEXT_MIB_DEFAULT: u64 = 256;
 
 /// The host pipeline states kept, by number, with the execute each was last
 /// asked for in: past the cap the least recently asked-for are let go,

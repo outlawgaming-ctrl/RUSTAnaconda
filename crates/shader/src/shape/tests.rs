@@ -3,7 +3,7 @@ use crate::emit::{reach, Emitter};
 use crate::{
     fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, shape_table_entries,
     tables_in_buffers, COMPUTE_SHARE_LEAST_BYTES, FXC_SHAPE_ENTRIES, LANES, ROW_LANES,
-    STATIC_SHAPE_BYTES,
+    SHARE_LEAST_BYTES, STATIC_ARRAY_BYTES, STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::image::FAR_DEPTH;
 use std::collections::BTreeMap;
@@ -276,13 +276,13 @@ fn a_program_of_many_float_instructions_is_a_few_shapes_and_small() {
     /// of it. One function per instruction was over 1.5 MB.
     const BUDGET: usize = 400_000;
     let lowered = lower_compute_shared(&many_instances(COUNT), 1);
-    assert!(lowered.hlsl.len() < BUDGET, "{}", lowered.hlsl.len());
+    assert!(lowered.hlsl().len() < BUDGET, "{}", lowered.hlsl().len());
     // The stop numbers too: the extra integer additions break their tie
     // to the dword.
     assert!(lowered.program.contains("stop = shape_args["));
     let functions = lowered.program.matches("\nuint2 shape_").count();
     assert!(functions <= 4, "{functions}");
-    let entries = shape_table_entries(&lowered.hlsl);
+    let entries = shape_table_entries(&lowered.hlsl());
     assert!(entries > 2 * COUNT as usize, "{entries}");
     assert!(entries <= FXC_SHAPE_ENTRIES);
 }
@@ -290,7 +290,7 @@ fn a_program_of_many_float_instructions_is_a_few_shapes_and_small() {
 #[test]
 fn the_entry_says_its_table_entries_on_its_first_line() {
     let lowered = lower_compute_shared(&many_instances(3), 1);
-    let entries = shape_table_entries(&lowered.hlsl);
+    let entries = shape_table_entries(&lowered.hlsl());
     assert_eq!(
         entries,
         shaped_of(&cases(compute_emitter(&many_instances(3)))).entries
@@ -301,15 +301,16 @@ fn the_entry_says_its_table_entries_on_its_first_line() {
     );
     // Two instructions an addition: the rows alone are past FXC's tables.
     let past = lower_compute_shared(&many_instances(FXC_SHAPE_ENTRIES as u32 / 2), 1);
-    assert!(shape_table_entries(&past.hlsl) > FXC_SHAPE_ENTRIES);
-    // v_mov_b32_dpp v1, v0 row_shr:1 fi:1: its lane table counts too.
-    let dpp = [0x7e02_02fa, 0xff05_1100, ENDPGM];
+    assert!(shape_table_entries(&past.hlsl()) > FXC_SHAPE_ENTRIES);
+    // An instruction's lane table counts too.
+    let [mov, row_shr] = MOV_ROW_SHR;
+    let dpp = [mov, row_shr, ENDPGM];
     let shaped = shaped_of(&cases(compute_emitter(&dpp))).entries;
     let lowered = lower_compute_shared(&dpp, 1);
     assert!(lowered
         .program
         .contains(&format!("static const uint lanes_at_0[{ROW_LANES}]")));
-    assert_eq!(shape_table_entries(&lowered.hlsl), shaped + ROW_LANES);
+    assert_eq!(shape_table_entries(&lowered.hlsl()), shaped + ROW_LANES);
     assert_eq!(shape_table_entries("float4 main() : SV_Target"), 0);
     assert_eq!(shape_table_entries(""), 0);
 }
@@ -328,25 +329,113 @@ fn a_small_program_keeps_a_function_per_instruction_and_its_literals() {
     assert!(shared.program.contains("shape_args"));
 }
 
-#[test]
-fn a_compute_program_shares_functions_from_its_own_bound_and_no_other_form_does() {
+/// Whether the cases of a lowered program's `text` share functions.
+fn shares(text: &str) -> bool {
+    text.contains("shape_args[")
+}
+
+/// The first count whose [`many_instances`] holds
+/// [`COMPUTE_SHARE_LEAST_BYTES`] of cases: about 1.5 KB each.
+fn past_sharing() -> u32 {
     let case_bytes = |count| -> usize {
         cases(compute_emitter(&many_instances(count)))
             .iter()
             .map(|(_, text)| text.len())
             .sum()
     };
-    // The first count whose cases hold the bound: a few kilobytes each.
-    let past = (1..)
+    (1..)
         .find(|count| case_bytes(*count) >= COMPUTE_SHARE_LEAST_BYTES)
-        .unwrap();
-    let shares = |lowered: crate::Lowered| lowered.program.contains("shape_args[");
-    assert!(shares(lower_compute(&many_instances(past), 1)));
-    assert!(!shares(lower_compute(&many_instances(past - 1), 1)));
-    // A draw entry's registers are FXC's indexed temporaries, and a mesh
-    // pass's waves have no table buffers.
-    assert!(!shares(lower(&many_instances(past), 1)));
-    assert!(!shares(lower_lane(&many_instances(past), 1)));
+        .unwrap()
+}
+
+#[test]
+fn whole_waves_share_functions_from_their_own_bound_and_a_lane_does_not() {
+    let past = past_sharing();
+    // A compute program's waves and a mesh pass's: the same cases here.
+    for lowering in [lower_compute, lower] {
+        assert!(shares(&lowering(&many_instances(past), 1).program));
+        assert!(!shares(&lowering(&many_instances(past - 1), 1).program));
+    }
+    // A draw entry's registers are FXC's indexed temporaries.
+    assert!(!shares(&lower_lane(&many_instances(past), 1).program));
+}
+
+/// The bytes of the constant arrays `hlsl` declares, by their element
+/// types, `uint` and its vectors.
+fn constant_bytes(hlsl: &str) -> usize {
+    hlsl.lines()
+        .filter_map(|line| line.strip_prefix("static const "))
+        .filter_map(|line| {
+            let (declared, _) = line.split_once("] =")?;
+            let (named, count) = declared.split_once('[')?;
+            let (element, _) = named.split_once(' ')?;
+            let wide = match element.strip_prefix("uint").expect(element) {
+                "" => 1,
+                lanes => lanes.parse::<usize>().unwrap(),
+            };
+            Some(wide * ARG_BYTES * count.parse::<usize>().unwrap())
+        })
+        .sum()
+}
+
+/// The bytes of those of `entry` that [`STATIC_ARRAY_BYTES`] bounds: the
+/// shape tables and the instructions' own.
+fn bounded_bytes(entry: &str) -> usize {
+    let (_, rows) = entry.split_once("static const uint SHAPE_ROWS = ").unwrap();
+    ARG_BYTES * (shape_table_entries(entry) + number(rows).0 as usize)
+}
+
+/// v_mov_b32_dpp v1, v0 row_shr:1 fi:1, which has a table of its own.
+const MOV_ROW_SHR: [u32; 2] = [0x7e02_02fa, 0xff05_1100];
+
+/// An instruction with a table of its own, [`many_instances`] of `count`,
+/// then a branch over `gap` dwords no wave reaches, each a row of the
+/// shape tables.
+fn with_gap(count: u32, gap: u32) -> Vec<u32> {
+    const S_BRANCH: u32 = 0xbf82_0000;
+    let mut program = MOV_ROW_SHR.to_vec();
+    let last = Some(S_BRANCH | gap);
+    program.extend(crate::corpus::compute::many_instances(count, last));
+    program.extend(vec![ENDPGM; gap as usize]);
+    program
+}
+
+#[test]
+fn whole_waves_with_no_table_buffers_share_only_while_their_arrays_fit() {
+    let past = past_sharing();
+    let waves = |gap| lower(&with_gap(past, gap), 1).mesh_waves().unwrap();
+    assert!(shares(&waves(0)));
+    // The gap that fills the bound, a row each, leaves less than a row.
+    let fill = ((STATIC_ARRAY_BYTES - bounded_bytes(&waves(0))) / ROW_BYTES) as u32;
+    let full = waves(fill);
+    assert!(shares(&full));
+    assert!((0..ROW_BYTES).contains(&(STATIC_ARRAY_BYTES - bounded_bytes(&full))));
+    assert!(constant_bytes(&full) <= DRIVER_ARRAY_BYTES);
+    let own = waves(fill + 1);
+    assert!(!shares(&own));
+    assert!(constant_bytes(&own) <= DRIVER_ARRAY_BYTES, "its rows alone");
+    // A compute program's go to buffers instead.
+    let compute = lower_compute(&with_gap(past, fill + 1), 1);
+    assert!(!compute.shape_image().0.is_empty());
+    assert!(shares(&compute.program));
+    // From SHARE_LEAST_BYTES on, every entry shares as before.
+    let large = (SHARE_LEAST_BYTES / COMPUTE_SHARE_LEAST_BYTES) as u32 * past;
+    assert!(shares(&lower(&with_gap(large, fill), 1).program));
+}
+
+/// The bytes of constant arrays a driver takes in a compute pipeline
+/// (§12.4 step 36).
+const DRIVER_ARRAY_BYTES: usize = 1 << 16;
+
+#[test]
+fn the_arrays_the_bound_does_not_count_fit_beside_it() {
+    for program in crate::corpus::programs() {
+        let Ok(entry) = lower(&program, 1).mesh_waves() else {
+            continue;
+        };
+        let rest = constant_bytes(&entry) - bounded_bytes(&entry);
+        assert!(STATIC_ARRAY_BYTES + rest <= DRIVER_ARRAY_BYTES, "{rest}");
+    }
 }
 
 /// [`shaped`] of `cases`, shared, its tables in buffers past `most` bytes.
@@ -453,7 +542,7 @@ fn only_a_compute_entry_reads_large_tables_from_buffers() {
     for other in [lower(&program, 1), lower_lane(&program, 1)] {
         assert!(other.shape_image().0.is_empty());
         assert!(other.program.contains("static const uint2 shape_rows["));
-        assert!(!other.hlsl.contains("StructuredBuffer<uint2> shape_rows"));
+        assert!(!other.hlsl().contains("StructuredBuffer<uint2> shape_rows"));
     }
 }
 
@@ -476,7 +565,7 @@ fn only_an_entry_with_its_tables_in_buffers_needs_dxc() {
     // Past FXC's tables but static: FXC is still given it without DXC.
     // The first count past FXC's tables, found by halving.
     let entries =
-        |count| shape_table_entries(&lower_compute_shared(&many_instances(count), 1).hlsl);
+        |count| shape_table_entries(&lower_compute_shared(&many_instances(count), 1).hlsl());
     let (mut taken, mut past) = (1, FXC_SHAPE_ENTRIES as u32 / 2);
     while past - taken > 1 {
         let middle = (taken + past) / 2;
@@ -492,6 +581,6 @@ fn only_an_entry_with_its_tables_in_buffers_needs_dxc() {
     assert!(!tables_in_buffers(&past));
     let program = past_static_tables();
     for other in [lower(&program, 1), lower_lane(&program, 1)] {
-        assert!(!tables_in_buffers(&other.hlsl));
+        assert!(!tables_in_buffers(&other.hlsl()));
     }
 }

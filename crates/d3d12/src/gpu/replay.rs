@@ -70,10 +70,10 @@ use anaconda_memory::list::indirect::{
 use anaconda_memory::list::replay::{
     indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, sample_masks_said,
     ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
-    Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MeshDraw,
-    MeshIndirectRefused, MeshRead, Stale, Tally, Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES,
-    MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX,
-    VIEWPORT_BOUNDS_MIN,
+    Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MadeDispatch,
+    MeshDraw, MeshIndirectRefused, MeshRead, Stale, Tally, Unresolved, COMPUTE_STALE_BY,
+    MARKED_DISPATCHES, MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED,
+    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
     differing_texels, probe_points, texels_line, StopsRead, HANG_PIECES_LOGGED, PROBE_POINTS,
@@ -624,6 +624,8 @@ pub struct ComputeArguments {
     /// What the dispatch's heap records were given
     /// (docs/shader-draw-form.md §12.4 step 52).
     pub heap_records: HeapRecordCounts,
+    /// What the program's entry assumes, for the made dispatch.
+    pub assumes: MadeDispatch,
 }
 
 /// What a made dispatch's view heap records at its root constants' indexes
@@ -2030,10 +2032,10 @@ impl Host for Recorder<'_> {
         Ok(())
     }
 
-    fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<(), Unresolved> {
-        let stops = self.dispatch_on_host(dispatch)?;
+    fn dispatch(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<MadeDispatch, Unresolved> {
+        let (stops, made) = self.dispatch_on_host(dispatch)?;
         self.unwaited.push(stops);
-        Ok(())
+        Ok(made)
     }
 
     /// Reads the counts in place, after a flush when `after_work` and a
@@ -2358,7 +2360,10 @@ impl Recorder<'_> {
     ///
     /// The `waves` buffer is not cleared: each wave's thread fills its
     /// whole state from the launch block before it runs.
-    fn dispatch_on_host(&mut self, dispatch: &ComputeDispatch<'_>) -> Result<u64, Unresolved> {
+    fn dispatch_on_host(
+        &mut self,
+        dispatch: &ComputeDispatch<'_>,
+    ) -> Result<(u64, MadeDispatch), Unresolved> {
         let arguments = self.resolve.compute(dispatch)?;
         self.split_before_writing(&arguments.region)?;
         for (more, _) in &arguments.more {
@@ -2376,6 +2381,7 @@ impl Recorder<'_> {
             passes,
             slots_passed_over,
             heap_records,
+            assumes,
         } = arguments;
         // The resolver gives at most the entry's regions; any past them
         // would go unbound.
@@ -2449,7 +2455,7 @@ impl Recorder<'_> {
         // Counted only once the dispatch is made.
         self.slots_passed_over += slots_passed_over;
         self.heap_records.add(heap_records);
-        Ok(stops)
+        Ok((stops, assumes))
     }
 
     /// The host views of `draw`'s render targets and depth target, or

@@ -61,6 +61,37 @@ pub const MESH_GROUP: &[u32] = &[
     0xbf81_0000, // s_endpgm
 ];
 
+/// Additions enough for [`mesh_group_past_sharing`]'s cases to hold
+/// `anaconda_shader::COMPUTE_SHARE_LEAST_BYTES`, its tables under
+/// `FXC_SHAPE_ENTRIES`: about 1.5 KB and eleven entries each.
+const SHARING_ADDITIONS: u32 = 200;
+/// The first of the 32 VGPRs they change: none [`MESH_GROUP`] reads.
+const ADDITIONS_FIRST: u32 = 40;
+
+/// Steps enough for [`mesh_group_past_sharing`].
+pub const SHARING_STEP_LIMIT: u32 = 1000;
+
+/// Exports alike but for their numbers: param0's again, then pos0's.
+const ALIKE_EXPORTS: [u32; 4] = [
+    0xf800_021f, // exp param1 v10, v11, v12, v13
+    0x0d0c_0b0a,
+    0xf800_022f, // exp param2 v6, v7, v8, v9
+    0x0908_0706,
+];
+
+/// [`MESH_GROUP`] after additions to registers it does not read and with
+/// [`ALIKE_EXPORTS`] at its end: the same triangles, from an entry whose
+/// cases, exports among them, share functions
+/// (docs/shader-draw-form.md §12.4 step 77).
+pub fn mesh_group_past_sharing() -> Vec<u32> {
+    let mut program = super::compute::additions(SHARING_ADDITIONS, ADDITIONS_FIRST);
+    let (end, group) = MESH_GROUP.split_last().unwrap();
+    program.extend(group);
+    program.extend(ALIKE_EXPORTS);
+    program.push(*end);
+    program
+}
+
 /// The first group of the pass: odd, so its records are the second 128
 /// ([`MESH_GROUP`] reads record `v5 & 0xff`).
 pub const FIRST_GROUP: u32 = 5;
@@ -156,17 +187,21 @@ pub fn head(memory: &Memory) -> Wave64 {
     head
 }
 
-/// The pass's waves on the interpreter, in thread order (wave `x % 2` of
-/// group `FIRST_GROUP + x / 2`): each as `mesh::launch` launches it, and
-/// as it ran, with how its run ended.
-pub fn interpreted(memory: &Memory, step_limit: u32) -> Vec<(Wave64, Wave64, Result<u64, Error>)> {
+/// The pass's waves of `program` on the interpreter, in thread order (wave
+/// `x % 2` of group `FIRST_GROUP + x / 2`): each as `mesh::launch`
+/// launches it, and as it ran, with how its run ended.
+pub fn interpreted(
+    program: &[u32],
+    memory: &Memory,
+    step_limit: u32,
+) -> Vec<(Wave64, Wave64, Result<u64, Error>)> {
     let head = head(memory);
     (0..GROUPS)
         .flat_map(|k| (0..GROUP_WAVES).map(move |w| (FIRST_GROUP + k, w)))
         .map(|(group, wave)| {
             let launched = launch(&head, group, wave);
             let mut ran = launched.clone();
-            let ended = ran.run(MESH_GROUP, u64::from(step_limit));
+            let ended = ran.run(program, u64::from(step_limit));
             (launched, ran, ended)
         })
         .collect()

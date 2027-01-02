@@ -46,8 +46,9 @@ const CASE_LABEL: &str = "case ";
 const NEGATIVE: u32 = 1 << 31;
 /// The bytes of a `shape_rows` element, a `uint2`.
 const ROW_BYTES: usize = std::mem::size_of::<[u32; 2]>();
-/// The bytes of a `shape_args` element, a `uint`.
-const ARG_BYTES: usize = std::mem::size_of::<u32>();
+/// The bytes of a `shape_args` element, a `uint`, as the elements of the
+/// instructions' own tables are.
+pub(crate) const ARG_BYTES: usize = std::mem::size_of::<u32>();
 
 /// A program's shapes as HLSL, for [`crate::assembled`].
 pub(crate) struct Shaped {
@@ -61,6 +62,8 @@ pub(crate) struct Shaped {
     /// constant buffer must hold (`crate::FXC_SHAPE_ENTRIES`), in either
     /// form.
     pub(crate) entries: usize,
+    /// The tables' bytes ([`table_bytes`]), in either form.
+    pub(crate) bytes: usize,
     /// When the tables are read from buffers, their values: each row's
     /// shape and first argument in turn, then the arguments, which start
     /// at dword `2 * rows`. Empty when the text holds them.
@@ -153,8 +156,9 @@ pub(crate) fn shaped<'a>(
             "case {number}u:\nnext = shape_{number}(pc, row.y);\nbreak;"
         );
     }
+    let bytes = table_bytes(rows.len(), args.len());
     // The one place the form is decided.
-    let buffered = static_most.is_some_and(|most| table_bytes(rows.len(), args.len()) > most);
+    let buffered = static_most.is_some_and(|most| bytes > most);
     let image = match buffered {
         true => rows.iter().flatten().chain(&args).copied().collect(),
         false => Vec::new(),
@@ -164,6 +168,7 @@ pub(crate) fn shaped<'a>(
         functions,
         dispatch,
         entries: rows.len() + args.len(),
+        bytes,
         image,
         rows: if buffered { rows.len() } else { 0 },
     }

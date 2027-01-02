@@ -574,8 +574,8 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// title's GPU work. Read after the mesh counts, which decide which mesh
 /// dispatches are logged.
 ///
-/// The tables of every dispatch, direct or indirect, of a program whose
-/// entry was made are read too, once each with the logged ones: the host
+/// The tables of every dispatch, direct or indirect, of a program that has
+/// an entry are read too, once each with the logged ones: the host
 /// binds the buffers its program's slots name from them (compute replay
 /// plan D). So are those of every other dispatch not after a mark: what a
 /// refused one may write is named by its tables' writable views, each
@@ -1031,9 +1031,6 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
-                depth_assumed: false,
-                past_bound_zero: false,
-                lds_assumed: false,
             }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -1054,10 +1051,10 @@ mod tests {
                 zero.repeat(6)
             )
         );
-        // Past the program's cap a dispatch of a program whose entry was
-        // made is still read, for the buffers its slots name; one whose
-        // entry was not made is too, for what it may write; one after a
-        // mark is not.
+        // Past the program's cap a dispatch of a program that has an entry
+        // is still read, for the buffers its slots name; one of a program
+        // that has none is too, for what it may write; one after a mark is
+        // not.
         for _ in 1..anaconda_memory::list::replay::DISPATCHES_LOGGED_EACH {
             hand_over(&Fake::default(), &[list(&commands)], &HatchTally::new());
         }
@@ -1083,9 +1080,6 @@ mod tests {
             form: ComputeForm::Undescribed,
             writes: anaconda_memory::list::ProgramWrites::Unknown,
             view_heap: false,
-            depth_assumed: false,
-            past_bound_zero: false,
-            lds_assumed: false,
         });
         let gpu = Fake::default();
         hand_over(&gpu, &[list(&unmade)], &HatchTally::new());
@@ -1114,9 +1108,6 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
-                depth_assumed: false,
-                past_bound_zero: false,
-                lds_assumed: false,
             }),
             Command::ComputeRootTable { index: 2, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },
@@ -1156,9 +1147,6 @@ mod tests {
                 form: ComputeForm::Waves,
                 writes: anaconda_memory::list::ProgramWrites::Unknown,
                 view_heap: false,
-                depth_assumed: false,
-                past_bound_zero: false,
-                lds_assumed: false,
             }),
             Command::ComputeRootTable { index: 1, handle },
             Command::Dispatch { x: 1, y: 1, z: 1 },

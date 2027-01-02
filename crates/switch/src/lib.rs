@@ -230,7 +230,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_SHADER_SURVEY",
         kind: Kind::Debug,
         default: Default::Flag(false),
-        doc: "1: each shader's line at pipeline creation also says how much of it is lowered and what stops a wave (docs/shader-draw-form.md §12.4 step 72), and the first time its code is seen one more line says what it holds behind those stops, in counts (§10). Two more passes over each distinct shader inside the title's create calls; slows the loading.",
+        doc: "1: each shader's line at pipeline creation also says how much of it is lowered and what stops a wave (docs/shader-draw-form.md §12.4 step 72), and the first time its code is seen one more line says what it holds behind those stops, in counts (§10). Each pipeline's draw entries are then lowered as it is made, not at its first draw, so that what stops them is logged for every pipeline (step 75); each compute program's entry is lowered there too, and again by the worker that compiles it (step 76). All of it runs inside the title's create calls; slows the loading.",
     },
     Switch {
         name: "ANACONDA_DRAW_REPLAY",
@@ -338,7 +338,7 @@ pub const REGISTRY: &[Switch] = &[
         name: "ANACONDA_RAM_MIB",
         kind: Kind::Hatch { delete_in_step: 9 },
         default: Default::Count(0),
-        doc: "The most MiB of system RAM the host process may hold resident (its private working set, plus its shared working set held to its shared commit, so the page pool's aliased views count each page once; ResidentSplit::resident), in a title run (docs/shader-draw-form.md §12.4 step 67.8; docs/design.md §2.1, §2.5), so a run never takes the machine's memory. Checked every 250 ms on a thread of its own, off the title's threads. Over it, the kept draw text and untaken compute entries are dropped, to be made again if asked for, counted Hatch::RamCapShed, and one [measure] line says so; a run still over it at the next check is ended with its full report, counted Hatch::RamCapStopped, its outcome naming the cap, resident memory and commit and the biggest holders. Commit is not capped: the title commits its memory at start, long before it is used. After a shed the cap re-arms only once resident memory is an eighth under it, so memory hovering at the cap stops the run rather than shedding without end. A check the system gives no split for is skipped, counted Hatch::RamCapUnread. What is committed between two checks can pass the cap. Needs a system that reports the resident and commit split (Windows 10 22H2 with the September 2023 update or later); elsewhere a set cap refuses the run. 0, the default, sets no cap. Deleted in design step 9, when residency gives system RAM a budget. A shed can change what is drawn: a dropped text whose rebuild fails is counted lost.",
+        doc: "The most MiB of system RAM the host process may hold resident (its private working set, plus its shared working set held to its shared commit, so the page pool's aliased views count each page once; ResidentSplit::resident), in a title run (docs/shader-draw-form.md §12.4 step 67.8; docs/design.md §2.1, §2.5), so a run never takes the machine's memory. Checked every 250 ms on a thread of its own, off the title's threads. Over it, the kept draw text is dropped, to be made again if asked for, counted Hatch::RamCapShed, and one [measure] line says so; a run still over it at the next check is ended with its full report, counted Hatch::RamCapStopped, its outcome naming the cap, resident memory and commit and the biggest holders. Commit is not capped: the title commits its memory at start, long before it is used. After a shed the cap re-arms only once resident memory is an eighth under it, so memory hovering at the cap stops the run rather than shedding without end. A check the system gives no split for is skipped, counted Hatch::RamCapUnread. What is committed between two checks can pass the cap. Needs a system that reports the resident and commit split (Windows 10 22H2 with the September 2023 update or later); elsewhere a set cap refuses the run. 0, the default, sets no cap. Deleted in design step 9, when residency gives system RAM a budget. A shed can change what is drawn: a dropped text whose rebuild fails is counted lost.",
     },
     Switch {
         name: "ANACONDA_UPLOAD_HOMES",
@@ -383,12 +383,6 @@ pub const REGISTRY: &[Switch] = &[
         doc: "The steps a GPU entry's wave or lane runs before it stops at the step limit (docs/shader-draw-form.md §12.4 step 61). 1 (the default): each kind's built-in limit, proposed and not measured. 0: no limit, as before step 61, to compare against. Any other number: that many steps for every kind, to find an honest program's largest count without a rebuild. A piece with a lane stopped there launches no more of its lanes; each stage of a piece with such lanes counts Hatch::GpuStepLimitHit. Every pipeline is compiled again when the value changes, as the limit is in the entry's text.",
     },
     Switch {
-        name: "ANACONDA_COMPUTE_ENTRIES_MIB",
-        kind: Kind::Performance,
-        default: Default::Count(96),
-        doc: "The most MiB of made compute entries the host has not taken that are kept (docs/shader-draw-form.md §12.4 step 66); past it the oldest are dropped and lowered again if a dispatch needs them, counted Hatch::ComputeEntryRebuilt. The newest entry is always kept, so one larger than the bound is too. 0 means the default. Both settings draw the same frames.",
-    },
-    Switch {
         name: "ANACONDA_DRAW_TEXT_MIB",
         kind: Kind::Performance,
         default: Default::Count(192),
@@ -405,12 +399,6 @@ pub const REGISTRY: &[Switch] = &[
         kind: Kind::Performance,
         default: Default::Count(128),
         doc: "The most MiB of compiled draw entry code kept in memory (docs/shader-draw-form.md §12.4 step 67.13); past it the least recently used goes to a spill file of the run in the system's temporary folder, nameless once open so no run ending leaves it, and is read back when a pipeline is made from it, counted Hatch::CompiledCodeReread and on the counters line. Once the file is refused all code stays in memory for the run, counted Hatch::CompiledCodeSpillFailed. 0 means the default. Both settings draw the same frames.",
-    },
-    Switch {
-        name: "ANACONDA_COMPILE_TEXT_MIB",
-        kind: Kind::Performance,
-        default: Default::Count(256),
-        doc: "The most MiB of compute entry text compiling on the workers (docs/shader-draw-form.md §12.4 step 67.13): over it a new compute program's entry is not taken and its dispatch is refused as compiling, as one compiling is, until texts are let go, counted Hatch::ComputeCompileDeferred and on the counters line (compute compiles deferred). A program marked urgent for a mesh draw is always taken. 0 means the default. Both settings draw the same frames once compiled; the order programs compile in can differ.",
     },
     Switch {
         name: "ANACONDA_MESH_FAULT_GUARD",
