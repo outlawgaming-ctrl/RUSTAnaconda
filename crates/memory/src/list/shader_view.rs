@@ -167,6 +167,14 @@ impl Format {
     }
 }
 
+/// The T# format of a view in DXGI format `view`, if one is served, for the
+/// buffer views' test of their own table.
+#[cfg(test)]
+pub(super) fn image_format(view: u32) -> Option<u32> {
+    let format = FORMATS.iter().find(|format| format.view == view)?;
+    Some(format.image)
+}
+
 /// Field offsets in the shader resource view description. The fields from
 /// 0x18 on are those of a 2D texture view, which does not use the union's
 /// last two dwords; the other dimensions' follow.

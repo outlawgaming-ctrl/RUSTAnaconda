@@ -5,7 +5,7 @@
 //! host made (slots 20 and 21).
 //!
 //! Run 78 read the two call sites that make one buffer view each a frame.
-//! Of buffer views only their two forms are served
+//! Of slot 70's buffer views only their two forms are served
 //! (`anaconda_memory::list::view`), with the descriptor writable; any other
 //! call but a texture's (below), and every call while lists are not
 //! recorded, goes to `unserved` as before, its line naming the check that
@@ -55,7 +55,10 @@
 //! there, not a record: the shader reads those words as they are. The run's
 //! GPU is told of the view's resource (`GpuMemory::texture_viewed`) and
 //! makes its host texture when a shader names it by that T#; the view still
-//! counts and logs as the others.
+//! counts and logs as the others. A buffer's view through slot 18 (half of
+//! the calls logged in run 334) gets slot 70's record, tagged read-only, in
+//! the forms `BufferView::shader_resource` takes (§12.4 step 118), and the
+//! GPU is told of none. A view of no resource is refused.
 //!
 //! Slot 19 takes the PC's `(resource, counter, description, handle)` (251
 //! logged calls of run 225 name a resource and a heap index in that
@@ -66,8 +69,9 @@
 //! the buffer from it (compute replay plan D). A texture's is one mip of
 //! a form slot 18 takes, and gets the same T# (§12.4 step 83), the
 //! GPU told of its resource too. Both count and log as the others. An
-//! unserved call's line holds the description's dwords, so a run names a
-//! form not taken.
+//! unserved call's line holds the description's dwords and ends with its
+//! form ([`RefusedForm`]), and the first call of each form is logged
+//! however many came before it, so a run names each form not taken.
 
 use super::{
     callers, is_kind, trace, unserved, Object, Resource, COPY_DESCRIPTORS_SIMPLE,
@@ -83,11 +87,12 @@ use anaconda_memory::list::shader_view::{self, TextureView, Viewed};
 use anaconda_memory::list::table::WriteTargets;
 use anaconda_memory::list::target::{self, TargetKind, TargetView};
 use anaconda_memory::list::view::{
-    BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES, VIEW_DESC_BYTES,
+    BufferView, Form, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES, UNORDERED_DESC_BYTES, VIEW_DESC_BYTES,
 };
 use anaconda_native::{with_run, RunContext};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The most bytes whose pages a buffer view's creation checks readable:
 /// it caps that check. A larger view is served unchecked, counted
@@ -249,8 +254,8 @@ pub(super) extern "win64" fn create_unordered_access_view(
     )
 }
 
-/// A made slot 19 or 70 view: of a buffer, whose record a dispatch binds,
-/// or of a texture, whose T# a shader loads.
+/// A made slot 18, 19 or 70 view: of a buffer, whose record a dispatch
+/// binds, or of a texture, whose T# a shader loads.
 enum Made {
     Buffer(BufferView),
     Texture(TextureView),
@@ -260,30 +265,32 @@ enum Made {
 fn at_address_line(view: &Made, handle: usize) -> String {
     match view {
         Made::Buffer(_) => "buffer view".into(),
-        Made::Texture(view) => shader_view_line(view, handle),
+        Made::Texture(_) => shader_view_line(view, handle),
     }
 }
 
 /// A made unordered-access view as logged.
 fn unordered_line(view: &Made, handle: usize) -> String {
-    let view = match view {
-        Made::Buffer(view) => view,
-        Made::Texture(view) => {
-            return format!("unordered access view {}", view.line(handle as u64));
-        }
-    };
-    format!(
-        "unordered access view {handle:#x} -> buffer {:#x}, {:#x} bytes, stride {}, format {}",
-        view.address,
-        view.bytes(),
-        view.stride,
-        view.format_code
-    )
+    format!("unordered access view {}", made_line(view, handle))
 }
 
 /// A made shader resource view as logged.
-fn shader_view_line(view: &TextureView, handle: usize) -> String {
-    format!("shader resource view {}", view.line(handle as u64))
+fn shader_view_line(view: &Made, handle: usize) -> String {
+    format!("shader resource view {}", made_line(view, handle))
+}
+
+/// What a made view at `handle` is of, as logged.
+fn made_line(view: &Made, handle: usize) -> String {
+    match view {
+        Made::Buffer(view) => format!(
+            "{handle:#x} -> buffer {:#x}, {:#x} bytes, stride {}, format {}",
+            view.address,
+            view.bytes(),
+            view.stride,
+            view.format_code
+        ),
+        Made::Texture(view) => view.line(handle as u64),
+    }
 }
 
 /// Answers a slot 20 or 21 call of `kind`.
@@ -540,22 +547,47 @@ fn target_made(kind: TargetKind, this: *const Object, words: Words) -> Option<Ta
     filled(descriptor, &made.descriptor()).then_some(made)
 }
 
-/// The shader resource view the call makes in `run`, its T# written into
-/// the title's descriptor and the GPU told of it, or `None` when an
-/// argument fails a check. Nothing is written unless every check passed.
-fn shader_view_made(run: &RunContext, this: *const Object, words: Words) -> Option<TextureView> {
+/// The shader resource view the call makes in `run`, a buffer's or else a
+/// texture's ([`filled_over`]), or `None` when an argument fails a check.
+/// Nothing is written unless every check passed.
+fn shader_view_made(run: &RunContext, this: *const Object, words: Words) -> Option<Made> {
     let [resource, view, descriptor] = [0, 1, 2].map(|i| words[i] as u64);
     if !is_kind(this.cast(), DEVICE_KIND) {
         return None;
     }
-    // Only a resource over title memory has a title address for the T#.
+    // Only a resource over title memory has a title address for a record or
+    // a T#.
     let made_over = host_resource(resource).filter(|r| r.title)?;
     let view = title_bytes(view, shader_view::VIEW_DESC_BYTES as u64)?;
-    let made = TextureView::checked(resource, made_over.address, &view, &made_over.desc)?;
-    if !filled(descriptor, &made.descriptor()) {
+    let (address, desc) = (made_over.address, &made_over.desc);
+    let buffer = BufferView::shader_resource(address, made_over.width(), &view);
+    let made = match buffer {
+        Some(made) => Made::Buffer(made),
+        None => Made::Texture(TextureView::checked(resource, address, &view, desc)?),
+    };
+    filled_over(run, &made_over, resource, made, descriptor)
+}
+
+/// Writes the record or T# of `made`, a view of the object `resource`
+/// (`made_over`), into the title's descriptor at `descriptor`, and tells
+/// the GPU of `run` of a texture's. `None` when it cannot be written.
+fn filled_over(
+    run: &RunContext,
+    made_over: &Resource,
+    resource: u64,
+    made: Made,
+    descriptor: u64,
+) -> Option<Made> {
+    let bytes = match &made {
+        Made::Buffer(view) => view.descriptor(),
+        Made::Texture(view) => view.descriptor(),
+    };
+    if !filled(descriptor, &bytes) {
         return None;
     }
-    texture_viewed(run, resource, made_over.address, made_over.desc);
+    if let Made::Texture(_) = made {
+        texture_viewed(run, resource, made_over.address, made_over.desc);
+    }
     Some(made)
 }
 
@@ -572,10 +604,8 @@ fn texture_viewed(run: &RunContext, resource: u64, address: u64, desc: [u8; RESO
     }
 }
 
-/// The unordered-access view the call makes in `run`, its record written
-/// into the title's descriptor and the GPU told of a texture's, or `None`
-/// when an argument fails a check. Nothing is written unless every check
-/// passed.
+/// The unordered-access view the call makes in `run`, as
+/// [`shader_view_made`].
 fn unordered_made(run: &RunContext, this: *const Object, words: Words) -> Option<Made> {
     let [resource, counter, view, descriptor] = [0, 1, 2, 3].map(|i| words[i] as u64);
     if !is_kind(this.cast(), DEVICE_KIND) || counter != 0 {
@@ -585,22 +615,13 @@ fn unordered_made(run: &RunContext, this: *const Object, words: Words) -> Option
     // view, and a T# names a texture by its title address.
     let made_over = host_resource(resource).filter(|r| r.title)?;
     let view = title_bytes(view, UNORDERED_DESC_BYTES as u64)?;
-    let buffer = BufferView::unordered(made_over.address, made_over.width(), &view);
-    let (made, bytes) = match buffer {
-        Some(made) => (Made::Buffer(made), made.descriptor()),
-        None => {
-            let (address, desc) = (made_over.address, &made_over.desc);
-            let made = TextureView::unordered(resource, address, &view, desc)?;
-            (Made::Texture(made), made.descriptor())
-        }
+    let (address, desc) = (made_over.address, &made_over.desc);
+    let buffer = BufferView::unordered(address, made_over.width(), &view);
+    let made = match buffer {
+        Some(made) => Made::Buffer(made),
+        None => Made::Texture(TextureView::unordered(resource, address, &view, desc)?),
     };
-    if !filled(descriptor, &bytes) {
-        return None;
-    }
-    if let Made::Texture(_) = made {
-        texture_viewed(run, resource, made_over.address, made_over.desc);
-    }
-    Some(made)
+    filled_over(run, &made_over, resource, made, descriptor)
 }
 
 /// [`unordered_made`], noted in the write targets by its descriptor: a
@@ -705,6 +726,70 @@ fn copy_destinations(heaps: &[HeapSpan], first: u64, count: u64) -> Vec<u64> {
         .collect()
 }
 
+/// The most forms of refused view creations kept, and so logged.
+const REFUSED_FORMS_MOST: usize = 256;
+
+/// The forms of the view creations refused so far. A global, as the title's
+/// calls carry no host state (coding rule 16).
+static REFUSED_FORMS: Mutex<BTreeSet<RefusedForm>> = Mutex::new(BTreeSet::new());
+
+/// The form of a view creation the host refused: what a run must name for
+/// the form to be built.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct RefusedForm {
+    slot: usize,
+    /// Whether it is a null view: of no resource, where the method takes one.
+    null: bool,
+    form: Form,
+}
+
+impl RefusedForm {
+    /// The form of the unserved call of device method `slot` with argument
+    /// `words`, its description read by `read`. `None` for a method that
+    /// takes no shader resource or unordered-access view's description, or
+    /// one not readable.
+    pub(super) fn of(
+        slot: usize,
+        words: &[usize],
+        read: impl Fn(u64, u64) -> Option<Vec<u8>>,
+    ) -> Option<RefusedForm> {
+        let (description, bytes) = match slot {
+            CREATE_SHADER_RESOURCE_VIEW => (1, shader_view::VIEW_DESC_BYTES),
+            CREATE_UNORDERED_ACCESS_VIEW => (2, UNORDERED_DESC_BYTES),
+            CREATE_VIEW_AT_ADDRESS => (1, VIEW_DESC_BYTES),
+            _ => return None,
+        };
+        let description = read(words[description] as u64, bytes as u64)?;
+        let form = match slot {
+            CREATE_UNORDERED_ACCESS_VIEW => Form::unordered(&description),
+            _ => Form::shader_resource(&description),
+        }?;
+        let null = slot != CREATE_VIEW_AT_ADDRESS && words[0] == 0;
+        Some(RefusedForm { slot, null, form })
+    }
+
+    /// Whether it is the first refused of its form in `forms`, which then
+    /// holds it, under [`REFUSED_FORMS_MOST`].
+    fn first_in(self, forms: &mut BTreeSet<RefusedForm>) -> bool {
+        forms.len() < REFUSED_FORMS_MOST && forms.insert(self)
+    }
+
+    /// Whether it is the first refused of its form in the run. A method's
+    /// first calls are all logged, but a form can come later (run 334 had
+    /// used those up before its scene; docs/shader-draw-form.md §12.4 step
+    /// 118).
+    pub(super) fn first(self) -> bool {
+        self.first_in(&mut REFUSED_FORMS.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl std::fmt::Display for RefusedForm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let null = if self.null { ", of no resource" } else { "" };
+        write!(f, "a view of {}{null}", self.form)
+    }
+}
+
 /// Where an unserved view creation's arguments are, by argument word: its
 /// resource object, its counter resource, each descriptor handle with its
 /// role, and each description whose dwords the line holds, with its bytes
@@ -764,15 +849,15 @@ fn view_shape(slot: usize) -> Option<ViewShape> {
 /// resource object with its title address and bytes when `resource` knows
 /// it, and each descriptor handle with its heap and index when `heap`
 /// knows it, the dwords of slot 18's, 19's, 61's and 70's descriptions when
-/// `read` reads them, and the check that `refused` the call when known.
-/// `None` for a method not read as one.
+/// `read` reads them, and what `refused` the call when known: the check, or
+/// the form. `None` for a method not read as one.
 pub(super) fn unserved_view_line(
     slot: usize,
     words: &[usize],
     resource: impl Fn(u64) -> Option<(u64, u64)>,
     heap: impl Fn(u64) -> Option<(u64, u64)>,
     read: impl Fn(u64, u64) -> Option<Vec<u8>>,
-    refused: Option<&dyn std::fmt::Display>,
+    refused: Option<&str>,
 ) -> Option<String> {
     let shape = view_shape(slot)?;
     let object = |role: &str, at: usize| {
@@ -922,7 +1007,7 @@ pub(super) mod tests {
              resource description 0x777, not readable, view description 0x778, not readable"
         );
         let both = |at, len| Some(vec![at as u8; len as usize]);
-        let refused = Refused::Form;
+        let refused = Refused::Form.to_string();
         let named = unserved_view_line(
             CREATE_VIEW_AT_ADDRESS,
             &[0x33, 0x44, 0x1000],
@@ -1489,6 +1574,157 @@ pub(super) mod tests {
         assert!(!slot_unserved(d), "served since");
     }
 
+    #[test]
+    fn a_shader_view_of_a_host_buffer_writes_a_read_only_record() {
+        let gpu = Arc::new(Views::default());
+        let run = RunContext::new(0, Arc::default(), Some(gpu.clone()));
+        let resource = resource_desc(0x8000);
+        let buffer = resource_at(resource, BUFFER_AT);
+        // A typed view of 8-bit elements, a structured and a raw one.
+        for (format, stride, flags) in [(62, 0, 0), (0, 32, 0), (R32_TYPELESS, 0, UNORDERED_RAW)] {
+            let view = shader_resource_desc(format, 2, 0x100, stride, flags);
+            let mut descriptor = free_slot();
+            let d = descriptor.as_mut_ptr() as usize;
+            let before = run.hatches.get(Hatch::GraphicsNotServed);
+            let words = w([buffer, at(&view), d]);
+            assert_eq!(call_shader_view(&run, device(), words), S_OK, "{format}");
+            let want = BufferView::shader_resource(BUFFER_AT, 0x8000, &view).unwrap();
+            assert_eq!(descriptor, want.descriptor());
+            assert_eq!(BufferView::from_descriptor(&descriptor), Some(want));
+            assert!(!slot_unserved(d), "served");
+            assert_eq!(run.hatches.get(Hatch::GraphicsNotServed), before + 1);
+            // Known to write nothing, as no record there is writable.
+            let targets = super::super::write_targets();
+            let read = TableRead::of(0, d as u64, Some(&descriptor), &targets, false);
+            assert_eq!(read.writes_through(SLOT_0), Some(Vec::new()));
+            assert_eq!(read.writable_views().count(), 0);
+        }
+        // A buffer has no texture for the GPU to make.
+        assert_eq!(*gpu.0.lock().unwrap(), []);
+    }
+
+    #[test]
+    fn a_buffer_s_shader_view_that_fails_a_check_leaves_the_descriptor_alone() {
+        let (on, hatches) = run(Some(Replays(true)));
+        let (off, _) = run(Some(Replays(false)));
+        let buffer = resource_at(resource_desc(0x8000), BUFFER_AT);
+        let host_memory = resource_over(resource_desc(0x8000), BUFFER_AT, false);
+        let texture = resource_at(texture_desc(R8G8B8A8_UNORM, 1, 1), BUFFER_AT);
+        let view = shader_resource_desc(62, 0, 0x8000, 0, 0);
+        let past = shader_resource_desc(62, 1, 0x8000, 0, 0);
+        let packed = shader_resource_desc(24, 0, 4, 0, 0);
+        let mut descriptor = free_slot();
+        let (r, v, d) = (buffer, at(&view), descriptor.as_mut_ptr() as usize);
+        let refused: [(&RunContext, [usize; 3]); 8] = [
+            (&off, [r, v, d]),
+            // A null view, one over host memory, and one of a texture.
+            (&on, [0, v, d]),
+            (&on, [host_memory, v, d]),
+            (&on, [texture, v, d]),
+            // No description, one past the buffer, a format not taken, and
+            // no descriptor.
+            (&on, [r, 0, d]),
+            (&on, [r, at(&past), d]),
+            (&on, [r, at(&packed), d]),
+            (&on, [r, v, 0]),
+        ];
+        for (n, (run, words)) in refused.into_iter().enumerate() {
+            let answer = call_shader_view(run, device(), w(words));
+            assert_eq!(answer, E_NOTIMPL, "case {n}");
+        }
+        assert_eq!(descriptor, free_slot());
+        assert_eq!(hatches.get(Hatch::GraphicsNotServed), 0, "no view made");
+        assert!(slot_unserved(d), "noted unserved");
+        assert_eq!(call_shader_view(&on, device(), w([r, v, d])), S_OK);
+        assert_ne!(descriptor, free_slot());
+        assert!(!slot_unserved(d), "served since");
+    }
+
+    #[test]
+    fn a_made_buffer_view_is_logged_by_what_it_reads() {
+        let desc = shader_resource_desc(62, 2, 0x100, 0, 0);
+        let view = BufferView::shader_resource(BUFFER_AT, 0x8000, &desc).unwrap();
+        assert_eq!(
+            shader_view_line(&Made::Buffer(view), 0x1000),
+            "shader resource view 0x1000 -> buffer 0xd60000002, 0x100 bytes, stride 1, format 62"
+        );
+        let desc = unordered_desc(0, 2, 0x100, 32, 0);
+        let view = BufferView::unordered(BUFFER_AT, 0x8000, &desc).unwrap();
+        assert_eq!(
+            unordered_line(&Made::Buffer(view), 0x1000),
+            "unordered access view 0x1000 -> buffer 0xd60000040, 0x2000 bytes, stride 32, \
+             format 0"
+        );
+    }
+
+    #[test]
+    fn a_refused_view_s_form_is_logged_once_however_many_calls_came_before() {
+        const DESCRIBED: usize = 0x777;
+        let buffer = |format| shader_resource_desc(format, 0, 4, 0, 0);
+        let of = |slot, resource, desc: &Vec<u8>| {
+            let description = match slot {
+                CREATE_UNORDERED_ACCESS_VIEW => 2,
+                _ => 1,
+            };
+            let mut words = [0; trace::ARGS];
+            words[0] = resource;
+            words[description] = DESCRIBED;
+            let read = |at, len| {
+                assert_eq!(at, DESCRIBED as u64);
+                desc.get(..len as usize).map(<[u8]>::to_vec)
+            };
+            RefusedForm::of(slot, &words, read)
+        };
+        let (read, written) = (CREATE_SHADER_RESOURCE_VIEW, CREATE_UNORDERED_ACCESS_VIEW);
+        let mut forms = BTreeSet::new();
+        // The first of each form, and none of the same form after it: another
+        // format, no resource, and another method are forms of their own.
+        let packed = of(read, 0x50, &buffer(24)).unwrap();
+        let null = of(read, 0, &buffer(24)).unwrap();
+        let unordered = unordered_desc(24, 0, 4, 0, 0);
+        let unordered = of(written, 0x50, &unordered).unwrap();
+        let at_address = [buffer(24), vec![0; 0x18]].concat();
+        let at_address = of(CREATE_VIEW_AT_ADDRESS, 0x50, &at_address).unwrap();
+        let of_each = [
+            packed,
+            of(read, 0x50, &buffer(26)).unwrap(),
+            null,
+            unordered,
+            at_address,
+        ];
+        for form in of_each {
+            assert!(form.first_in(&mut forms), "{form:?}");
+            assert!(!form.first_in(&mut forms), "{form:?} again");
+        }
+        let elsewhere = shader_resource_desc(24, 3, 9, 0, 0);
+        assert!(!of(read, 0x60, &elsewhere).unwrap().first_in(&mut forms));
+        assert_eq!(
+            packed.to_string(),
+            "a view of dimension 1, format 24, typed"
+        );
+        assert_eq!(
+            null.to_string(),
+            "a view of dimension 1, format 24, typed, of no resource"
+        );
+        // No description to read, and methods that take no such one.
+        assert_eq!(of(read, 0x50, &Vec::new()), None);
+        assert_eq!(of(CREATE_CONSTANT_BUFFER_VIEW, 0x50, &buffer(24)), None);
+        // A new form is logged past a method's first calls, an old one not.
+        let late = trace::Seen {
+            before: 100_000,
+            frame: 4_000,
+            ordered: false,
+        };
+        let logged = |first| trace::unserved_logged(DEVICE_KIND, read, &[0; 8], &late, first);
+        assert!(logged(true) && !logged(false));
+        // No more forms than the most are kept.
+        for stride in 1..=REFUSED_FORMS_MOST as u32 {
+            let desc = shader_resource_desc(0, 0, 4, stride, 0);
+            of(read, 0x50, &desc).unwrap().first_in(&mut forms);
+        }
+        assert_eq!(forms.len(), REFUSED_FORMS_MOST);
+    }
+
     #[cfg(windows)]
     #[test]
     fn a_shader_view_into_an_unmapped_descriptor_is_not_served() {
@@ -1627,7 +1863,9 @@ pub(super) mod tests {
 
     use anaconda_memory::list::shader_view::fixture::unordered_texture_desc;
     use anaconda_memory::list::table::TableRead;
-    use anaconda_memory::list::view::fixture::{unordered_desc, R32_TYPELESS, UNORDERED_RAW};
+    use anaconda_memory::list::view::fixture::{
+        shader_resource_desc, unordered_desc, R32_TYPELESS, UNORDERED_RAW,
+    };
 
     /// A slot 19 call as the vtable entry makes it, in `run`.
     fn call_unordered(run: &RunContext, this: *const Object, words: [usize; 4]) -> u32 {

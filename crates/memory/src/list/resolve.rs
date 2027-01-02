@@ -3868,7 +3868,7 @@ mod tests {
     }
 
     use super::super::table::{WriteTargets, TABLE_READ_BYTES};
-    use super::super::view::fixture::unordered_desc;
+    use super::super::view::fixture::{shader_resource_desc, unordered_desc};
 
     /// Where the made-up table is, and the buffer its records name.
     const TABLE_AT: u64 = 0x2_0000_0100;
@@ -4342,6 +4342,53 @@ mod tests {
             "a buffer in a region given opens none"
         );
         assert_eq!(regions(&[]).unwrap().len(), 1, "the table's alone");
+    }
+
+    #[test]
+    fn a_shader_view_of_a_buffer_gives_its_slot_a_region_and_no_write() {
+        // An 8-bit typed view and a structured one, as their creation by
+        // device method 18 leaves them (§12.4 step 118).
+        let view = |at, format, stride| {
+            let desc = shader_resource_desc(format, 0, 0x10, stride, 0);
+            BufferView::shader_resource(at, 0x1000, &desc).unwrap()
+        };
+        let views = [view(REGIONS[1].0, 62, 0), view(REGIONS[2].0, 0, 16)];
+        let records = views.map(|view| view.descriptor());
+        let slots = [(0, 0), (0, 1)];
+        let wanted = [0, 1].map(|n| SlotBuffer {
+            parameter: 0,
+            slot: n,
+            view: views[usize::from(n)],
+            title_written: false,
+        });
+        let dispatch = read_dispatch(&records);
+        let buffers = dispatch_buffers(&slots, &[], &dispatch).unwrap();
+        assert_eq!(buffers, wanted);
+        assert!(buffers.iter().all(|buffer| !buffer.view.writable));
+        let given = regions(&buffers).unwrap();
+        let given: Vec<_> = given.iter().map(|g| (g.region, g.opened_for)).collect();
+        let [typed, structured] = wanted.map(OpenedFor::Buffer);
+        assert_eq!(
+            given,
+            [
+                (REGIONS[0], OpenedFor::Table),
+                (REGIONS[1], typed),
+                (REGIONS[2], structured)
+            ]
+        );
+        // None is a view the title's GPU may write through.
+        assert_eq!(dispatch.tables_read[0].writable_views().count(), 0);
+        // The slots a wide draw's stages name give the same buffers.
+        let read = |_, _| {
+            let dwords = records.concat();
+            let dwords = dwords
+                .chunks(4)
+                .map(|d| u32::from_le_bytes(d.try_into().unwrap()));
+            Ok::<_, String>(dwords.collect())
+        };
+        let tables = [table_at(0, TABLE_AT)];
+        let drawn = table_buffers(&[slots.to_vec(), Vec::new()], &tables, read).unwrap();
+        assert_eq!(drawn, wanted);
     }
 
     #[test]

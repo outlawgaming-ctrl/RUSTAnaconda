@@ -447,14 +447,12 @@ fn not_served(
             list::mark(this as *const list::List, n);
         }
     }
-    // Counted first: the index buffer's cap counts its non-null views.
-    let evidence = trace::evidence_logged(kind, n, seen.before, &args);
-    // Last, so a call logged for another reason takes no late turn.
-    if seen.logged()
-        || trace::view_creation_logged(kind, n, seen.before)
-        || evidence
-        || trace::late_unserved_logged(kind, n)
-    {
+    // Noted whatever else logs the call, so its form is logged once.
+    let form = (kind == DEVICE_KIND)
+        .then(|| view::RefusedForm::of(n, &args, crate::shaders::title_bytes))
+        .flatten();
+    let first_form = form.is_some_and(view::RefusedForm::first);
+    if trace::unserved_logged(kind, n, &args, &seen, first_form) {
         let frame = seen.frame;
         let words = trace::words(&args);
         let line = trace::call_line(frame, KINDS[kind], n, this, &trace::thread(), &words);
@@ -471,13 +469,15 @@ fn not_served(
                     args,
                 )
             });
+            let said = [refused.map(|r| r.to_string()), form.map(|f| f.to_string())];
+            let said: Vec<String> = said.into_iter().flatten().collect();
             let line = view::unserved_view_line(
                 n,
                 &args,
                 |id| view::host_resource(id).map(|r| (r.address, r.width())),
                 heap_slot,
                 crate::shaders::title_bytes,
-                refused.as_ref().map(|r| r as &dyn std::fmt::Display),
+                (!said.is_empty()).then(|| said.join(", ")).as_deref(),
             );
             if let Some(line) = line {
                 eprintln!("[graphics] frame {frame}: {line}");

@@ -813,7 +813,7 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 142 | a console-only 64-bit mask, `(u64 mask)`, perhaps a sample or coverage mask; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for all ones only, every logged value, which masks nothing as a host pipeline's own sample mask does; any other mask stayed unserved and marked the list (first-draw PR N). Since §12.4 step 57 every value is recorded as `Command::SampleMask`, a state that does no work and marks nothing; replay refuses a draw or mesh dispatch while the mask is not all ones (`Refusal::SampleMask`, `Unresolved::State`, kind "sample mask"), not a clear or a dispatch, and a list starts all ones. The draws' line by state kind names the first four distinct masks that are not all ones the replayed lists set, kept once per replayed mask command |
 | list 146 | `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`, console only (the PC list ends at slot 85); call site read in run 68 and run 78 (registers): `(u32 group count, *const group)`, no other argument; run 86 logged 22 calls from four frames, each with one group, 21 of type 1 (texture) with one or two 64-byte records and one of type 2 (buffer); **record shape at the call site: read in run 88**: two twin flush functions call it, each passing the group count and the group array and nothing else; neither tests the result, and the caller skips a count of 0; the count is 1 in all 22 logged calls; 21 groups are of type 1 (texture) with 1 or 2 records at a stride of 0x40, one is of type 2 (buffer) with 8 records at a stride of 0x28, and none is of type 0 (global: the title writes no such group); every texture record has flags 0 and the all-subresources range; layout 0x1f appears only on the frame target, with sync NONE and access NO_ACCESS on its side, and reads as a present-like layout (an inference); of the 9 resources, 6 are marked as host-made and 3 are unproven; the flush clears the count but not the array, so the host reads only the counted groups; it is served only behind `ANACONDA_DRAW_REPLAY` and not yet merged; served form: 1 group of type 1, 1 to 16 records of 64 bytes (the PC `D3D12_TEXTURE_BARRIER`, its offsets asserted against the SDK at build time), copied at the call, each with flags 0, the full subresource range and a resource object the host made; recorded as `Command::Barrier`, which binds nothing and is not work; replay applies each record in command order, after a mark too, as a legacy barrier on the host resource the resolver names (`Resolve::resource`): a transition for layouts 2, 3, 4 and 6 (render target, unordered access, depth write, shader resource), and 3 to 3 as an unordered access barrier; sync and access are not translated, as a legacy barrier is a full sync; every other layout (`Unresolved::Layout`, layout 0x1f among them), a resource the host names none for (`Unresolved::Resource`), a host failure, or a reset before any execute took the record counts `Hatch::BarrierNotApplied` once per record; a refused record leaves its resource out of step across lists and executes (`Stale`): later records on it are refused until the title's layout returns to the host's, and every draw and clear with a target on an out-of-step resource is refused (`Unresolved::Barrier`), counted `Hatch::DrawDropped` for draws; an unserved 146 call also records `Command::LostBarrier`, which puts every resource out of step for the run; a record on part of its resource's subresources (27 of the 35 records run 96 logged in frame 900, most of them one subresource) is recorded as read and refused in replay as `Unresolved::Range`, which leaves only that resource out of step, as the host keeps one state for each resource (first-draw PR R); a buffer group (type 2) whose 1 to 16 records of 0x28 bytes (the PC `D3D12_BUFFER_BARRIER`) each name a host resource object is recorded as `Command::BufferBarrier` and applied as nothing, as the host keeps no state for title buffers, counted `Hatch::BufferBarrierSkipped` once per record (run 143: one unserved buffer group at frame 300 put every resource out of step and refused 11,235 draws); a record from layout undefined (0xffffffff; run 153 logged it with the discard flag, 1, the only other flag taken) moves the host texture from the state the resolver holds it in (`HostBarrier::Discard`) and brings an out-of-step resource back in step; layouts 5, 7 and 8 map to depth read, copy source and copy dest; since §12.4 step 83 layout 0x13 (the direct queue's generic read) maps to every read state the texture can be in, and a record to undefined asks the host nothing; a texture group holds up to 32 records (run 153 logged 31); a call holds 1 to 4 groups (run 157 logged a buffer group then a texture group in one call), each texture group recorded as its own `Command::Barrier`; global groups and every other form stay unserved and mark the list; layout 0x1f stays refused and counted until a later PR |
 | queue 35 | the console's execute, `(u32 count, *const *list, u64 frame token, u32 flags)`, the flags a dword on the stack; both call sites read (run 63 and run 78) and both logged; served for the form of the site that submits a frame's lists only: its flags, 1 to 256 lists made here, none twice, and a frame token device method 80 handed out; the other site's form (other flags, a list no served method records) stays unserved |
-| device 18 | `CreateShaderResourceView(resource, *const D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle by value)`, the PC slot, no stack argument; run 132 logged 256 calls, all with the same callers (the call site's code is not read), each handle a 32-byte slot of the title's shader-visible heap; the title copies the descriptor into its root tables itself, so a pixel shader loads the slot's eight dwords as its T#; served for one form on a host-made render target (run 132's, widened by §12.4 steps 83 and 102): a 2D texture view (dimension 4), a 1D one (2), a 2D array one (5) or a 3D one (8), each of its own union's fields, mapping 0x1688 (the default), any run of mip levels inside the resource, plane 0 (plane 1 for the stencil of R32G8X24 only) and min LOD clamp 0.0 (the union's dwords past those of its dimension are not read); a `MipLevels` of -1 (all levels) is refused, as no logged call passes it; checks: a resource the host made over title memory by `CreateResourceAtAddress` (a committed resource, in host memory, is refused), its address (`Resource.address`) not 0, a texture of one sample of the view's dimension, the slices of an array view inside it (a 2D view of an array is of its first slice), the view's format one of the 30 in the T# format table (ten of them since §12.4 step 89) with the resource's format its own or its typeless family's (R8G8B8A8_UNORM, also over R8G8B8A8_TYPELESS, as `GFX10_FORMAT_8_8_8_8_UNORM`, Mesa's value), a T# that holds the view unchanged (base 256-aligned below 2^48, width and height at most 16384), and the 32 bytes at the handle readable and writable; the host writes a real gfx10.3 T# (`anaconda_memory::list::shader_view`, encoded by `anaconda_wave::image::Texture::words`): base the resource's address, width and height, the view's levels, the format's channel selects, the view's type, an array's first and last slice or a 3D texture's depth, `RESOURCE_LEVEL` 1 and `SW_MODE` linear, since the texels live in the host's own texture and a resolver finds it by the base address; every other form (buffer views, other dimensions, null resources and other formats among them) stays unserved; each view made counts `Hatch::GraphicsNotServed` until a resolver makes a host view from the T#, and is logged as device 20's |
+| device 18 | `CreateShaderResourceView(resource, *const D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle by value)`, the PC slot, no stack argument; run 132 logged 256 calls, all with the same callers (the call site's code is not read), each handle a 32-byte slot of the title's shader-visible heap; the title copies the descriptor into its root tables itself, so a pixel shader loads the slot's eight dwords as its T#; a texture's view is served for one form on a host-made render target (run 132's, widened by §12.4 steps 83 and 102): a 2D texture view (dimension 4), a 1D one (2), a 2D array one (5) or a 3D one (8), each of its own union's fields, mapping 0x1688 (the default), any run of mip levels inside the resource, plane 0 (plane 1 for the stencil of R32G8X24 only) and min LOD clamp 0.0 (the union's dwords past those of its dimension are not read); a `MipLevels` of -1 (all levels) is refused, as no logged call passes it; checks: a resource the host made over title memory by `CreateResourceAtAddress` (a committed resource, in host memory, is refused), its address (`Resource.address`) not 0, a texture of one sample of the view's dimension, the slices of an array view inside it (a 2D view of an array is of its first slice), the view's format one of the 30 in the T# format table (ten of them since §12.4 step 89) with the resource's format its own or its typeless family's (R8G8B8A8_UNORM, also over R8G8B8A8_TYPELESS, as `GFX10_FORMAT_8_8_8_8_UNORM`, Mesa's value), a T# that holds the view unchanged (base 256-aligned below 2^48, width and height at most 16384), and the 32 bytes at the handle readable and writable; the host writes a real gfx10.3 T# (`anaconda_memory::list::shader_view`, encoded by `anaconda_wave::image::Texture::words`): base the resource's address, width and height, the view's levels, the format's channel selects, the view's type, an array's first and last slice or a 3D texture's depth, `RESOURCE_LEVEL` 1 and `SW_MODE` linear, since the texels live in the host's own texture and a resolver finds it by the base address; a buffer's view (dimension 1) is served since §12.4 step 118, over a resource the host made over title memory too: a structured, a raw or a typed one in one of 39 formats, its elements inside the buffer, mapping 0x1688; the host writes its own 32-byte buffer record, tagged read-only; every other form (other dimensions, null resources and other formats among them) stays unserved; each view made counts `Hatch::GraphicsNotServed` until a resolver makes a host view from the T#, and is logged as device 20's |
 | device 20 | `CreateRenderTargetView(resource, *const D3D12_RENDER_TARGET_VIEW_DESC, CPU handle by value)`, the PC slot, no stack argument; run 86 read its one call site, which builds the PC description on its stack and takes the handle from its own free list; all 256 logged calls come from that site, with a resource and a description never null and handles on a 32-byte grid in one range; served for the one form with four or more logged calls (255 of 256): a 2D texture view (dimension 4) of plane 0, the rest of the description zero; the multisampled form (one call) stays unserved; checks: a resource the host made, a 2D texture of one sample and one slice, the view's format equal to the resource's (a typed view of a typeless resource is refused: the repository has no format family table), the mip below the resource's count (a count of 0 is the full chain), and the 32 bytes at the handle readable and writable; the resource's allow-render-target and allow-depth flags are not checked; the host writes its own tagged 32-byte record (`anaconda_memory::list::target`) into the descriptor; each view made counts `Hatch::GraphicsNotServed` until a resolver makes a host view from it; the first four served calls and each served call of a frame logged in order name their callers |
 | device 21 | `CreateDepthStencilView(resource, *const D3D12_DEPTH_STENCIL_VIEW_DESC, CPU handle by value)`, the PC slot, as device 20; run 86 read its one call site and all 256 logged calls come from it, under the same argument shapes; served for no flags with a 2D texture view (dimension 3, 33 calls) or a 2D texture array view (dimension 4, 222 calls, mip, first slice and slice count in the PC layout), the slices inside the resource's array; flags 1, 2 or 3 (one to three calls each) are served since §12.4 step 83, the multisampled form (one call) stays unserved; the other checks, the record and the count are device 20's, except that a depth view may also be a depth format of its typeless resource's family (R32G8X24_TYPELESS as D32_FLOAT_S8X24_UINT, which run 94 logged on description 3's depth target, and R32, R24G8 and R16 typeless as D32_FLOAT, D24_UNORM_S8_UINT and D16_UNORM; first-draw PR O) |
 | device 70 | a buffer view at an address, and since §12.4 step 89 a 2D texture view at one, `(*const D3D12_RESOURCE_DESC, *const view description, *mut descriptor)`, no stack argument; two call sites read in run 78, a third at load is not; of buffers, served for the two forms those sites build only: a structured view and a raw view of dwords over a plain buffer, the elements filling the buffer, the buffer's bytes readable (at most 64 KiB) and the descriptor writable; the host writes its own 32-byte record into the descriptor, and each view made counts `Hatch::GraphicsNotServed` until a root table is decoded; the first four served calls, and each served call of a frame logged in order, name their callers, so a run shows a call from the unread site that passed the checks |
@@ -2943,7 +2943,8 @@ compute, and drawn from what the waves exported.
    only for a program `ANACONDA_DUMP_COMPUTE` names, and both lines only
    for the first 64 programs, a made one or a dumped one, with a tally
    at 64 and each doubling. Not built: row kind 5 as the view heap's
-   base (D5), slot 18's buffer form, slot 70's other forms, slot 17.
+   base (D5), slot 18's buffer form (since built, step 118), slot 70's
+   other forms, slot 17.
    Proof: compiled and unit tested (launch rows, table slots, the three
    view forms and their refusals, slot 19's handler and line, the slot
    pick and its refusal, the launch line's length, the tally, the
@@ -8401,11 +8402,12 @@ compute, and drawn from what the waves exported.
 
     **Not built, and still refused by name:** 3D, 1D and array views (but see
     step 102), multisampled, cube and null texture views; a buffer's view
-    through method 18 (125 of its 251 calls); block-compressed formats, as no
-    streamed texel reaches a host texture yet (ten since step 89); a state per
-    mip level (a barrier on a part of a resource, `Unresolved::Range`); layout
-    0x1f. A sampled depth texture always counts as a placeholder, as what a
-    draw writes to depth is not kept.
+    through method 18 (125 of its 251 calls; served since step 118);
+    block-compressed formats, as no streamed texel reaches a host texture yet
+    (ten since step 89); a state per mip level (a barrier on a part of a
+    resource, `Unresolved::Range`); layout 0x1f. A sampled depth texture
+    always counts as a placeholder, as what a draw writes to depth is not
+    kept.
 
     Proof: unit tested: each format's number, selects and families against
     numbers written out a second time, the plane, the levels at each end,
@@ -10548,3 +10550,80 @@ compute, and drawn from what the waves exported.
      `ANACONDA_D3D12_DRED=1` and nothing else on the graphics card: in run 338
      the loading lists took a median of 243 ms beside another program. If
      every list stays far under 250 ms, 16 can rise.
+
+118. Built, a view of a buffer that the title makes with device method 18
+     (`CreateShaderResourceView`). Step 83 left it out. 124 of the 251 refused
+     calls of it that run 334 logged were of a buffer, in 18 forms. The
+     descriptor then keeps what the title left in it, the link of its free
+     list, and the title copies that into its tables. 608 of the 971 compute
+     programs that run's scene asked for declare a read of a slot with such a
+     link. A typed load through it stops its lanes. A raw or structured load
+     through it reads 0, and nothing says so.
+
+     **The rule.** A view of dimension 1, over a resource the host made over
+     title memory, makes the 32-byte record method 19 makes of the same
+     elements, tagged read-only (`BufferView::shader_resource`). It is a
+     structured view (no format, a stride, no flag), a raw one (format 39, no
+     stride, flag 1) or a typed one (a format of the table, no stride, no
+     flag), with the default mapping, one element or more and the last one
+     inside the resource. The dwords at 0x0c and 0x24 are padding and are not
+     read: in 47 of the 124 the first holds what the call site's stack held.
+     The resource may not lie at address 0, which now holds for method 19 too.
+
+     The table of typed formats has 39 rows, where it had 12: each format
+     Direct3D takes for a typed buffer whose channels a wave reads in memory
+     order. Method 19 reads the same table, so its 31 refused calls over a
+     buffer that run 334 logged (formats 62, 57 and 50) are served as well.
+
+     A typed read-only record keeps its element's bytes as its stride. That
+     tells it from a raw view at an address (method 70), which keeps the
+     console's own code where the other keeps its format, and may have the
+     same number there.
+
+     **A store through a read-only view is refused.** A wave reads no tag, and
+     a dispatch's regions are all writable, so such a store would land and no
+     later pass would know. A dispatch whose program is known to store through
+     a table slot that holds a read-only record is refused as
+     `ComputeDescriptor` (`stores_read_only`). Run 334 logged no program with
+     one. A program whose stores are not known is not refused: it is taken to
+     write every open buffer, as before. The waves of a draw store nothing.
+
+     **The log names each refused form once.** A method's first 256 calls are
+     logged, and run 334 had used them up before its scene. A refused call of
+     method 18, 19 or 70 is now logged too when it is the first of its form
+     (`RefusedForm`): its method, whether it names a resource, the
+     description's dimension, format and mapping, and a buffer's stride and
+     flags. At most 256 forms are kept. Each refused call reads its description
+     once more and takes a lock; a served one does neither. The line of a
+     refused call ends with its form, as in "refused: a view of dimension 1,
+     format 24, typed".
+
+     No switch and no new hatch: each view was refused before and none is
+     approximated. No shader's text changes.
+
+     **Still refused, by name:** a view of no resource (step 120); a cube and
+     a multisampled view; another mapping; a typed buffer of a packed or scaled
+     format (step 119), an sRGB or a B8G8R8A8 one; a resource in host memory.
+
+     **Proof:** unit tests without the game: each of the 18 logged forms makes
+     its record; each other form is refused; a wave reads an element of each of
+     the 39 formats through both kinds of view, against numbers written out a
+     second time; the 14 formats a texture's view takes too have the same
+     number there; a raw view at an address stays raw; the slot is given its
+     region, with no write, for a dispatch and for a draw; the store above is
+     refused; the call writes the record and tells the GPU of no texture; a
+     form is logged once, after 100,000 calls too. Each rule was seen failing
+     when taken out. Under Wine, over vkd3d-proton on a software Vulkan
+     adapter, a dispatch reads an 8-bit typed and a structured view through a
+     table and stores both, element by element, with 0 past the typed view's
+     end, and the same program said to store through the typed view's slot is
+     refused; the resolver's other 54 tests pass there too. The new one is
+     written for WARP and not yet run on it. No test reads the refused call's
+     line as it is printed. Not run in the game or on a real card.
+
+     **To read from the next run:** no "view creation by method 18 not served"
+     line with a resource and dimension 1, but of the forms above; the forms
+     named, each a candidate for a step; stops with "a typed buffer format"
+     only where the instruction itself holds the format; and the wide entries
+     asked for and the refusals `PastMost` and `Straddles`, which may rise, as
+     a buffer passed over before now needs a region.

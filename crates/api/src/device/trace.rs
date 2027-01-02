@@ -51,7 +51,9 @@ pub(super) const VIEW_CREATIONS: [usize; 8] = [17, 18, 19, 20, 21, 24, 61, 70];
 
 /// Calls of each view creation logged from the start of a run: the title
 /// makes its targets' views at start-up, before any frame logged in order,
-/// and the first [`LOGGED`] calls cannot say which handles they fill.
+/// and the first [`LOGGED`] calls cannot say which handles they fill. A
+/// refused view past them is logged when it is the first of its form
+/// ([`unserved_logged`]).
 const VIEW_CREATIONS_LOGGED: u32 = 256;
 
 /// Bytes printed from behind a group's records pointer: two texture
@@ -215,6 +217,27 @@ impl Seen {
 /// the view creations logged past the first calls.
 pub(super) fn view_creation_logged(kind: usize, n: usize, before: u32) -> bool {
     kind == DEVICE_KIND && VIEW_CREATIONS.contains(&n) && before < VIEW_CREATIONS_LOGGED
+}
+
+/// Whether an unserved call of `kind` method `n` with `args`, counted as
+/// `seen`, is logged: one of the first calls, one of a frame logged in
+/// order, one a cap above still takes, or a refused view creation that is
+/// the first of its form (`first_form`).
+pub(super) fn unserved_logged(
+    kind: usize,
+    n: usize,
+    args: &[usize],
+    seen: &Seen,
+    first_form: bool,
+) -> bool {
+    // Counted first: the index buffer's cap counts its non-null views.
+    let evidence = evidence_logged(kind, n, seen.before, args);
+    // Last, so a call logged for another reason takes no late turn.
+    seen.logged()
+        || view_creation_logged(kind, n, seen.before)
+        || evidence
+        || first_form
+        || late_unserved_logged(kind, n)
 }
 
 /// Whether a call of `frame` is logged in call order, after `logged`
