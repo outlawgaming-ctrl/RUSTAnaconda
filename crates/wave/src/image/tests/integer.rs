@@ -142,12 +142,33 @@ fn a_load_gives_whole_numbers_and_no_sample_reads_them() {
             let sampled = op.samples();
             assert_eq!(
                 t.check_op(op, Shape::Plane) == Err(TEXTURE_FORM),
-                sampled || matches!(op, ImageOp::Atomic(_)) && format != FORMAT_32_UINT,
+                sampled
+                    || matches!(op, ImageOp::Atomic(_)) && format != FORMAT_32_UINT
+                    || op == ImageOp::Store && format == FORMAT_8_8_8_8_UINT,
                 "{format} {op:?}"
             );
         }
         let wave = of_numbers(placed(|_| (0, 0)), t);
         refused(wave, SAMPLE, TEXTURE_FORM, "an integer image sampled");
+    }
+}
+
+/// What this proves: a load gives each of a texel's four numbers by the T#'s
+/// select of it.
+#[test]
+fn a_load_gives_the_four_whole_numbers_of_a_texel() {
+    for (dst_sel, want) in [
+        ([4, 5, 6, 7], [0, 1, 0xfe, 0xff]),
+        ([6, 7, 1, 0], [0xfe, 0xff, 1, 0]),
+    ] {
+        let t = Texture {
+            dst_sel,
+            ..integer_t(FORMAT_8_8_8_8_UINT)
+        };
+        let mut wave = of_numbers(placed(|_| (1, 1)), t);
+        wave.images[0].texels = vec![[0, 1, 0xfe, 0xff]; texels(&wave).len()].into();
+        run(&mut wave, LOAD).unwrap();
+        assert_eq!(data(&wave, 0, 4), want, "{dst_sel:?}");
     }
 }
 

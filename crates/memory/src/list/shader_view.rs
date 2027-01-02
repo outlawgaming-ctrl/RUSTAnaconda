@@ -2,7 +2,8 @@
 //! over a resource (console device methods 18 and 19, the PC's
 //! `CreateShaderResourceView` and `CreateUnorderedAccessView`;
 //! docs/shader-draw-form.md §9.2), or at an address with no resource object
-//! (method 70, which a streamed texture is viewed by; §12.4 step 89), as
+//! (method 70, which a streamed texture is viewed by; §12.4 steps 89 and
+//! 139), as
 //! pure logic: the checks on the description the title passes against the
 //! resource's own, and the image descriptor (T#) the host writes into the
 //! title's descriptor.
@@ -20,8 +21,8 @@
 //! format of [`FORMATS`] (§12.4 steps 83, 102 and 131; before them, a 2D view
 //! of the whole one-level RGBA8 resource run 132 showed). Every other form is
 //! refused: a 1D array, a multisampled texture, part of a 3D texture's depth,
-//! and at an address all but a 2D texture of one slice, as no other is loaded
-//! from title memory.
+//! and at an address a 1D and a 3D texture, as neither is loaded from title
+//! memory.
 
 use super::target::{
     allows, TargetKind, ALLOW_DEPTH_STENCIL, ALLOW_UNORDERED_ACCESS, RESOURCE_TEXTURE1D,
@@ -124,11 +125,11 @@ const fn format(view: u32, typeless: u32, image: u32, channels: [u32; CHANNELS])
 
 /// The view formats served: those of the 2D texture views run 334 logged
 /// (its log of them was cut off at 251 calls), R16_UNORM, in which a
-/// 16-bit depth texture is read, and the block formats of streamed
-/// textures.
+/// 16-bit depth texture is read, the block formats of streamed textures, and
+/// R9G9B9E5 and R8G8B8A8_UINT, which run 339 refused at an address.
 // shortcut: no BC2 (74, 75) and no BC6H (95, 96); add them once a run's
 // refused view names one.
-const FORMATS: [Format; 30] = [
+const FORMATS: [Format; 32] = [
     // R32G32B32A32_FLOAT: 32_32_32_32_FLOAT.
     format(2, 1, 77, XYZW),
     // R16G16B16A16_FLOAT: 16_16_16_16_FLOAT.
@@ -144,6 +145,8 @@ const FORMATS: [Format; 30] = [
     // R8G8B8A8_UNORM and _UNORM_SRGB: 8_8_8_8_UNORM and _SRGB.
     format(R8G8B8A8_UNORM, 27, 56, XYZW),
     format(29, 27, 130, XYZW),
+    // R8G8B8A8_UINT: 8_8_8_8_UINT.
+    format(30, 27, 60, XYZW),
     // R16G16_FLOAT and _UNORM: 16_16_FLOAT and _UNORM.
     format(34, 33, 29, XY01),
     format(35, 33, 23, XY01),
@@ -161,6 +164,8 @@ const FORMATS: [Format; 30] = [
     format(62, 60, 5, X001),
     // A8_UNORM: 8_UNORM, its channel in alpha.
     format(65, 65, 1, [SEL_0, SEL_0, SEL_0, SEL_X]),
+    // R9G9B9E5_SHAREDEXP: 5_9_9_9_FLOAT.
+    format(67, 67, 132, XYZ1),
     // BC1_UNORM and _UNORM_SRGB, then BC3's.
     format(71, 70, 169, XYZW),
     format(72, 70, 170, XYZW),
@@ -189,6 +194,13 @@ impl Format {
 pub(super) fn image_format(view: u32) -> Option<u32> {
     let format = FORMATS.iter().find(|format| format.view == view)?;
     Some(format.image)
+}
+
+/// The family of DXGI `format`, whose formats D3D12 copies between texel by
+/// texel: its typeless one, or itself for a format that is not served.
+pub(super) fn family(format: u32) -> u32 {
+    let served = FORMATS.iter().find(|served| served.view == format);
+    served.map_or(format, |served| served.typeless)
 }
 
 /// Field offsets in the shader resource view description. The fields from
@@ -221,10 +233,11 @@ mod in_srv {
 mod in_at_address {
     use super::Range;
 
-    /// The union's last two dwords (a buffer's flags and padding). A 2D view
-    /// does not use them, and the texture call sites clear the whole
-    /// description before they fill it.
-    pub const UNUSED: Range<usize> = 0x20..0x28;
+    /// The union's last two dwords (a buffer's flags and padding). Only an
+    /// array's view uses them, for a plane and a clamp, and the texture call
+    /// sites clear the whole description before they fill it: both are 0
+    /// here, so none is of an array's stencil.
+    pub const UNION_END: Range<usize> = 0x20..0x28;
     /// Console field: the address of the texture's first byte.
     pub const ADDRESS: usize = 0x28;
     /// Console fields the texture call sites leave zero.
@@ -310,19 +323,21 @@ impl TextureView {
     /// ([`view::VIEW_DESC_BYTES`] long) is the description
     /// [`TextureView::checked`] takes, then the texture's address among the
     /// console's fields. `None` as there, when a console field is not what
-    /// the title's texture calls hold, or for any but a 2D view of a texture
-    /// of one slice, the only one whose texels are loaded.
+    /// the title's texture calls hold, or for a 1D or a 3D view, whose texels
+    /// are not loaded.
     pub fn at_address(resource_desc: &[u8], view: &[u8]) -> Option<TextureView> {
         if view.len() != view::VIEW_DESC_BYTES {
             return None;
         }
         let zero = |fields: Range<usize>| view[fields].iter().all(|&byte| byte == 0);
         let last_dword = u32_at(view, in_at_address::LAST_DWORD);
-        if !zero(in_at_address::UNUSED)
+        if !zero(in_at_address::UNION_END)
             || !zero(in_at_address::ZEROS)
             || !matches!(last_dword, PLAIN_LAST_DWORD | OTHER_LAST_DWORD)
-            || shape_of(u32_at(view, in_srv::DIMENSION)) != Some(Shape::Plane)
-            || described(resource_desc)?.depth_or_array != 1
+            || !matches!(
+                shape_viewed(u32_at(view, in_srv::DIMENSION))?,
+                Shape::Plane | Shape::Layers
+            )
         {
             return None;
         }
@@ -471,7 +486,7 @@ impl TextureView {
 
 /// The texture a [`TextureView`] is of, as the title's device call tells
 /// the GPU side: what a T# naming its address may mean.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Viewed {
     /// The resource object, by its address; 0 for none, a texture viewed at
     /// an address ([`Viewed::at_address`]).
@@ -771,15 +786,27 @@ pub mod fixture {
     /// The description of a streamed texture in `format`, `side` texels
     /// across and down and of `mips` levels, in the console's 64 KiB tiles.
     pub fn streamed_desc(format: u32, side: u32, mips: u16) -> Vec<u8> {
-        let sized = with(texture_desc(format, 1, mips), in_resource::WIDTH, side);
-        let sized = with(sized, in_resource::HEIGHT_DEPTH_MIPS, side);
-        with(sized, in_resource::LAYOUT, TILED_LAYOUT)
+        laid_out_desc(texture_desc(format, 1, mips), [side; 2], TILED_LAYOUT)
     }
 
-    /// [`texture_view_desc`] as method 70's texture calls build it: of the
-    /// texture at `address`, the rest of the console's fields zero.
+    /// The description `desc` of a texture of `width` by `height` texels and
+    /// of the layout field `layout`.
+    pub fn laid_out_desc(desc: Vec<u8>, [width, height]: [u32; 2], layout: u32) -> Vec<u8> {
+        let sized = with(desc, in_resource::WIDTH, width);
+        let sized = with(sized, in_resource::HEIGHT_DEPTH_MIPS, height);
+        with(sized, in_resource::LAYOUT, layout)
+    }
+
+    /// [`texture_view_desc`] as method 70's texture calls build it
+    /// ([`at_address`]).
     pub fn texture_view_desc_at(format: u32, address: u64) -> Vec<u8> {
-        let mut b = texture_view_desc(format);
+        at_address(texture_view_desc(format), address)
+    }
+
+    /// The description `view` of method 18 as method 70's texture calls build
+    /// it: of the texture at `address`, the rest of the console's fields zero.
+    pub fn at_address(view: Vec<u8>, address: u64) -> Vec<u8> {
+        let mut b = view;
         b.resize(view::VIEW_DESC_BYTES, 0);
         put(&mut b, in_at_address::ADDRESS, &address.to_le_bytes());
         let last_dword = PLAIN_LAST_DWORD.to_le_bytes();
@@ -993,6 +1020,7 @@ mod tests {
             (26, 26, 36, 0o1654),
             (28, 27, 56, 0o7654),
             (29, 27, 130, 0o7654),
+            (30, 27, 60, 0o7654),
             (34, 33, 29, 0o1054),
             (35, 33, 23, 0o1054),
             (41, 39, 22, 0o1004),
@@ -1004,6 +1032,7 @@ mod tests {
             (61, 60, 1, 0o1004),
             (62, 60, 5, 0o1004),
             (65, 65, 1, 0o4000),
+            (67, 67, 132, 0o1654),
             (71, 70, 169, 0o7654),
             (72, 70, 170, 0o7654),
             (77, 76, 173, 0o7654),
@@ -1017,11 +1046,12 @@ mod tests {
             (99, 97, 182, 0o7654),
         ];
         // An integer texture is not one of floats, so no sample reads it.
-        let integers = [5, 11, 20];
+        let integers = [5, 11, 20, 60];
         // The view of a stencil, integers on a plane of their own.
         let stencil = 22;
-        // What a store runs through: no sRGB, no stencil, no blocks, and the
-        // selects in turn, which A8 and B8G8R8A8 are not.
+        // What a store runs through: no sRGB, no shared exponent, no four
+        // whole numbers, no stencil, no blocks, and the selects in turn,
+        // which A8 and B8G8R8A8 are not.
         let stores = [
             2, 10, 16, 21, 26, 28, 34, 35, 41, 42, 49, 54, 56, 57, 61, 62,
         ];
@@ -1540,11 +1570,13 @@ mod tests {
             // A format the resource's does not match, and one not served.
             (in_srv::FORMAT, R8G8B8A8_UNORM),
             (in_srv::FORMAT, 95),
-            // A buffer, a texture array, a 3D texture and a cube.
+            // A buffer, an array of no slices, a 3D texture, and a cube and
+            // an array of none over one slice.
             (DIMENSION, 1),
             (DIMENSION, 5),
             (DIMENSION, 8),
             (DIMENSION, 9),
+            (DIMENSION, 10),
             (COMPONENT_MAPPING, 0x1689),
             (MOST_DETAILED_MIP, 7),
             (MIP_LEVELS, 0),
@@ -1576,7 +1608,6 @@ mod tests {
         }
         for (at, value) in [
             (in_resource::DIMENSION, 4),
-            (in_resource::ARRAY, 2 | 7 << 16),
             (in_resource::SAMPLE_COUNT, 4),
             (in_resource::FORMAT, 95),
             (in_resource::WIDTH, 1 << 14 | 1),
@@ -1585,14 +1616,54 @@ mod tests {
             assert_eq!(made(&view, &changed), None, "+{at:#x}={value:#x}");
         }
         assert_eq!(made(&view, &desc[..RESOURCE_DESC_BYTES - 1]), None);
-        // The other shapes, which a resource object may be viewed as.
-        for shape in [Shape::Line, Shape::Layers, Shape::Volume] {
+        // The other shapes a resource object may be viewed as.
+        for shape in [Shape::Line, Shape::Volume] {
             let desc = shaped_desc(R8G8B8A8_UNORM, shape, 1, 1);
             let over = shaped_view_desc(R8G8B8A8_UNORM, shape, [0, 1], [0, 1]);
             assert!(checked(&over, &desc).is_some(), "{shape:?}");
-            let mut at = texture_view_desc_at(R8G8B8A8_UNORM, ADDRESS);
-            at[..VIEW_DESC_BYTES].copy_from_slice(&over);
-            assert_eq!(made(&at, &desc), None, "{shape:?} at an address");
+            assert_eq!(
+                made(&at_address(over.clone(), ADDRESS), &desc),
+                None,
+                "{shape:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn slices_and_cubes_are_viewed_at_an_address_as_over_a_resource() {
+        let array = texture_desc(R8G8B8A8_UNORM, 12, 2);
+        let slices = |dimension, first, count| {
+            let view = shaped_view_desc(R8G8B8A8_UNORM, Shape::Layers, [0, 2], [first, count]);
+            with(view, DIMENSION, dimension)
+        };
+        for (over, layers, cube) in [
+            // A 2D view of an array is of its first slice.
+            (texture_view_desc(R8G8B8A8_UNORM), (0, 1), false),
+            (slices(5, 0, 12), (0, 12), false),
+            (slices(5, 3, 2), (3, 5), false),
+            (slices(9, 0, 0), (0, 6), true),
+            (slices(10, 6, 1), (6, 12), true),
+        ] {
+            let made =
+                TextureView::at_address(&array, &at_address(over.clone(), ADDRESS)).expect("taken");
+            let t = made.texture;
+            assert_eq!((t.base_layer, t.depth), layers);
+            assert_eq!(t.kind == IMG_CUBE, cube);
+            assert_eq!(Some(t), checked(&over, &array).map(|over| over.texture));
+        }
+        // Past the last slice; and a plane and a clamp, an array's in the
+        // union's last two dwords.
+        let whole = slices(5, 0, 12);
+        for over in [
+            slices(5, 0, 13),
+            slices(10, 1, 2),
+            with(whole.clone(), 0x20, 1),
+            with(whole, 0x24, 1.0f32.to_bits()),
+        ] {
+            assert_eq!(
+                TextureView::at_address(&array, &at_address(over.clone(), ADDRESS)),
+                None
+            );
         }
     }
 

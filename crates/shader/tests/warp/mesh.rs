@@ -71,7 +71,7 @@ fn pass_over(
     let code = compile(&lowered.mesh_waves().unwrap(), PROFILE).unwrap();
     let headers: Vec<_> = regions.iter().map(Region::of).collect();
     let layout = &lowered.layout;
-    let mut launch = layout.wide_launch(head, &headers, low, None, FIRST_GROUP);
+    let mut launch = layout.wide_launch(head, &headers, low, &[], FIRST_GROUP);
     // Kept until the pass has run, as the heap does not keep it.
     let texture = image.map(|image| {
         give_images(&mut launch, 1, &[Some(image.t)], &[]);

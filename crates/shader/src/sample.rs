@@ -423,8 +423,8 @@ pub(crate) fn image_text(facts: &ImageFacts) -> String {
         };
         declare("float4", &name, register);
         if image.texels != Texels::Floats {
-            // One channel where it is written, as an atomic runs on no other
-            // and `INTEGER_FORMATS` hold no more.
+            // One channel where it is written: an atomic runs on no other,
+            // and the integer formats of `STORED_FORMATS` hold no more.
             let texel = if image.stored { "uint" } else { "uint4" };
             declare(texel, &integers_name(&name), integers);
         }
@@ -858,10 +858,13 @@ bool image_given(uint n, uint t, out uint2 dims)
     {
         uint at = list + n * IMAGE_DWORDS;
         dims = uint2(launch[at + T_DWORDS], launch[at + T_DWORDS + 1u]);
-        [unroll] for (uint i = 0u; i < T_DWORDS; i++)
-        {
-            same = same && launch[at + i] == ld(t + i);
-        }
+        // Written out: DXC goes over the whole entry again for each loop it
+        // unrolls.
+        uint4 low = uint4(launch[at], launch[at + 1u], launch[at + 2u], launch[at + 3u])
+            ^ uint4(ld(t), ld(t + 1u), ld(t + 2u), ld(t + 3u));
+        uint4 high = uint4(launch[at + 4u], launch[at + 5u], launch[at + 6u], launch[at + 7u])
+            ^ uint4(ld(t + 4u), ld(t + 5u), ld(t + 6u), ld(t + 7u));
+        same = !any(low | high);
     }
     return same && dims.x != 0u;
 }

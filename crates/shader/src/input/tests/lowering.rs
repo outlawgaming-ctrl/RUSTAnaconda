@@ -9,6 +9,7 @@ use crate::container::{
     vertex_entry, vertex_lowering, InputLayout, StepLimits, VertexInputs, VERTEX_INDEX,
 };
 use crate::emit::NO_CALLEE;
+use crate::state::{launch_buffer, BUFFER_STRIDE, BUFFER_VERTICES, LAUNCH_BUFFER};
 use crate::{
     lower_lane, lower_lane_fetching, DrawError, LaneLaunch, Launch, Lowered, Slot, Stop,
     COMPUTE_REGIONS, READ_MEMORY_REGISTERS,
@@ -228,12 +229,9 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     assert!(lowered.hlsl().contains(&declared));
     // The buffer header's places are the launch block's.
     for (name, at) in [
-        ("LAUNCH_BUFFER", crate::state::LAUNCH_BUFFER),
-        ("LAUNCH_BUFFER_STRIDE", crate::state::LAUNCH_BUFFER_STRIDE),
-        (
-            "LAUNCH_BUFFER_VERTICES",
-            crate::state::LAUNCH_BUFFER_VERTICES,
-        ),
+        ("LAUNCH_BUFFER", LAUNCH_BUFFER),
+        ("LAUNCH_BUFFER_STRIDE", LAUNCH_BUFFER + BUFFER_STRIDE),
+        ("LAUNCH_BUFFER_VERTICES", LAUNCH_BUFFER + BUFFER_VERTICES),
     ] {
         assert!(lowered
             .hlsl()
@@ -242,7 +240,7 @@ fn the_fetch_reads_each_used_component_by_its_format() {
     // A sum past the top of the address space is not given.
     assert!(lowered
         .hlsl()
-        .contains("return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);"));
+        .contains("return mem_dword_in(address, address.y >= base.y);"));
 }
 
 #[test]
@@ -390,7 +388,7 @@ fn a_buffer_store_behind_the_fetch_is_lowered_when_the_fetch_gives_its_data() {
         let program = [&[CALL][..], &store, &[ENDPGM]].concat();
         let mut record = record(&three());
         put(&mut record, VGPRS_AT as usize, VGPRS.into());
-        let vertex = fetching_vertex(&program, &record, &isg1(&three_elements()));
+        let vertex = fetching_vertex(&program, &record, &[], &isg1(&three_elements()));
         let (entry, _) = vertex_entry(&vertex, Some(&layout), StepLimits::BUILT_IN);
         entry.unwrap()
     };
@@ -543,6 +541,77 @@ fn a_wide_vertex_entry_declares_every_region_fetching_or_not() {
             READ_MEMORY_REGISTERS.iter().filter(|r| declared(r)).count()
         };
         assert_eq!((regions(&narrow), regions(&wide)), (2, COMPUTE_REGIONS));
+    }
+}
+
+/// [`three_layout`] with the colour on slot 1, at 4.
+fn two_slots() -> Vec<InputElement> {
+    changed(1, |e| {
+        e.slot = 1;
+        e.offset = 4;
+    })
+}
+
+/// What this proves (§12.4 step 141): each buffer of a fetch has its own
+/// header, offsets and loops, one index past any buffer's last vertex stops
+/// the lane before a dword is read, and such an entry is given every region
+/// however its lane is launched.
+#[test]
+fn a_fetch_from_two_buffers_reads_each_by_its_own_header() {
+    let fetch = plan_of(&two_slots()).unwrap();
+    let fetch = fetch.executable(&three_record());
+    let lowered = lower_lane_fetching(&CALL_THEN_READ_V4, STEP_LIMIT, &fetch, false);
+    assert_eq!(refusals(&lowered), FETCHED_STOPS);
+    assert_eq!(lowered.memory_regions(), COMPUTE_REGIONS);
+    let (hlsl, text) = (lowered.hlsl(), fetch_text(&lowered));
+    let second = launch_buffer(1);
+    for declared in [
+        format!("static const uint LAUNCH_BUFFER = {LAUNCH_BUFFER}u;"),
+        format!("static const uint LAUNCH_BUFFER1 = {second}u;"),
+        format!(
+            "static const uint LAUNCH_BUFFER1_STRIDE = {}u;",
+            second + BUFFER_STRIDE
+        ),
+        format!(
+            "static const uint LAUNCH_BUFFER1_VERTICES = {}u;",
+            second + BUFFER_VERTICES
+        ),
+        "static const uint FETCH_OFFSETS[5] = { 0u, 4u, 8u, 16u, 20u };".to_string(),
+        "static const uint FETCH_OFFSETS1[1] = { 4u };".to_string(),
+        "static const uint FETCH_KIND1[4] = { 1u, 1u, 1u, 1u };".to_string(),
+    ] {
+        assert!(hlsl.contains(&declared), "{declared}");
+    }
+    let past = text.find("if (n >= vertices || n >= vertices1)").unwrap();
+    let reads = text.find("fetch_dword(vertex_base1, at_vertex1").unwrap();
+    assert!(past < reads);
+    assert!(text.contains("uint at_vertex1 = n * stride1;"));
+    assert!(text.contains("* stride1;\n[loop] for (uint k = 0u; k < 4u; k++)"));
+    // A check with a loop a buffer, then each one's writes with theirs.
+    assert_eq!(text.matches("[loop]").count(), 7);
+}
+
+/// What this proves (§12.4 step 141): a vertex entry whose inputs lie on two
+/// slots keeps its plan and names its tables' slots, as a wide one does, and
+/// one whose inputs lie on one slot names none.
+#[test]
+fn a_vertex_entry_that_fetches_from_two_slots_is_wide() {
+    let mut record = record(&three());
+    put(&mut record, VGPRS_AT as usize, VGPRS.into());
+    // The second slot of root parameter 0's table, in s8.
+    let rows = [[3, 8, 1, 0, 8]];
+    let vertex = fetching_vertex(&CALL_THEN_READ_V4, &record, &rows, &isg1(&three_elements()));
+    for (elements, regions, slots) in [
+        (three_layout(), 2, &[][..]),
+        (two_slots(), COMPUTE_REGIONS, &[(0, 1)]),
+    ] {
+        let layout: InputLayout = Ok(elements.clone());
+        let (entry, _) = vertex_entry(&vertex, Some(&layout), StepLimits::BUILT_IN);
+        let entry = entry.unwrap();
+        assert_eq!(entry.fetch, Some(plan_of(&elements)));
+        assert_eq!(entry.table_slots, slots);
+        let read = |register: &&u8| entry.hlsl.contains(&format!("register(t{register})"));
+        assert_eq!(READ_MEMORY_REGISTERS.iter().filter(read).count(), regions);
     }
 }
 

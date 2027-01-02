@@ -69,10 +69,11 @@
 //! double ones), the other 16- and 64-bit vector
 //! operations, memory other than a scalar buffer load, the lane loads
 //! `buffer_load_dword` to `x4` and the typed `buffer_load_format_*` and
-//! `tbuffer_load_format_*`, and the global loads `global_load_dword` to `x4`
+//! `tbuffer_load_format_*`, and the global loads `global_load_ushort` and `global_load_dword` to `x4`
 //! ([`memory`]), the stores `buffer_store_dword` to `x4` in a wave given
-//! writable memory or a vertex's that stores ([`Wave64::stores`]) and the
-//! 32-bit buffer atomics in the first ([`store`]), the
+//! writable memory or a vertex's or a pixel's that stores
+//! ([`Wave64::stores`]) and the typed stores and the 32-bit buffer atomics in
+//! the first and the last ([`store`]), the
 //! `image_sample`, `image_sample_b`, `image_sample_l`, `image_sample_lz`,
 //! `image_sample_c_lz`, `image_gather4_lz`, `image_gather4_lz_o`,
 //! `image_load` and `image_load_mip` of an image the wave is given, its `image_store` and the
@@ -192,11 +193,11 @@ pub struct Wave64 {
     /// Whether the wave may write its memory: a compute wave's may, and
     /// runs stores and atomics ([`store`]); every other wave's memory is
     /// read-only, but a pixel's writes its images ([`image`]) and a vertex's
-    /// may store ([`Wave64::stores`]).
+    /// or a pixel's may store ([`Wave64::stores`]).
     pub writable: bool,
-    /// Whether the wave runs the buffer stores of whole dwords, and no other
-    /// write, of a program whose memory is otherwise read-only ([`store`]): a
-    /// vertex's may.
+    /// Whether the wave runs buffer writes of a program whose memory is
+    /// otherwise read-only ([`store`]): a vertex's may run the stores of whole
+    /// dwords, and a pixel's all writes but an atomic that returns.
     pub stores: bool,
     /// Instructions whose result the lane order decided: two active
     /// lanes wrote one dword ([`store`]) or one texel ([`image`]). An
@@ -217,8 +218,8 @@ pub struct Wave64 {
     /// Whether the wave is a pixel's: the lanes of its launched lanes' quads
     /// that are not launched are helper lanes (see [`launch`]).
     pub pixel_quads: bool,
-    /// EXEC as the wave began its run: of a pixel's, the pixels covered. An
-    /// image write runs while no other lane is active
+    /// EXEC as the wave began its run: of a pixel's, the pixels covered. A
+    /// write runs while no other lane is active
     /// ([`launch::HELPER_STORE`]).
     covered: u64,
     /// The image levels the wave's image accesses read and write, each
@@ -508,11 +509,7 @@ impl Wave64 {
     ) -> Result<Stepped, Error> {
         let (program, at) = (code.run(place.run), place.at);
         let (inst, len) = decode_wave(program, at, self.wave).map_err(Error::Decode)?;
-        let refused = |refusal| Error::Refused {
-            offset: at,
-            instruction: inst.to_string(),
-            refusal,
-        };
+        let refused = |refusal| Error::refused(program, at, &inst, refusal);
         let next = at + len;
         let within = |at| jump::Place { run: place.run, at };
         // Code::new gave a fetch only to a main run whose first instruction
@@ -610,13 +607,16 @@ impl Wave64 {
         }
     }
 
-    /// As [`refusal`](Wave64::refusal), in a vertex's wave that stores
-    /// ([`Wave64::stores`]): a store of dwords is run, not refused
-    /// [`store::READ_ONLY`], and a buffer atomic or typed store is refused
-    /// [`store::VERTEX_WRITE`].
-    pub fn vertex_refusal(inst: &Instruction) -> Option<Refusal> {
+    /// As [`refusal`](Wave64::refusal), or for a `pixel`'s wave
+    /// [`pixel_refusal`](Wave64::pixel_refusal), in one that stores
+    /// ([`Wave64::stores`]): a buffer write is run, not refused
+    /// [`store::READ_ONLY`], but of a vertex's a buffer atomic or typed store
+    /// is refused [`store::VERTEX_WRITE`], and of a pixel's an atomic that
+    /// returns [`store::PIXEL_RETURN`].
+    pub fn storing_refusal(inst: &Instruction, pixel: bool) -> Option<Refusal> {
         match store::LaneWrite::of(inst, base_name(inst.info.name)) {
-            Ok(write) => write.op.vertex_refusal(),
+            Ok(write) => write.drawn_refusal(pixel),
+            Err(_) if pixel => Wave64::pixel_refusal(inst),
             Err(_) => Wave64::refusal(inst),
         }
     }

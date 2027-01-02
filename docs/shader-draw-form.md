@@ -304,8 +304,8 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   refusals). `input::plan` joins the record to the pipeline's input
   layout by semantic name, without case, and index (vertex fetch 2b),
   for formats 6, 16, 28 and 30 (6c, from run 116), and 2, 10 and 41
-  (§12.4 step 96), on one slot at offsets that are multiples of 4, and
-  refuses by name otherwise. Compiled and unit tested, not run in
+  (§12.4 step 96), on any slots (step 141) at offsets that are multiples of
+  4, and refuses by name otherwise. Compiled and unit tested, not run in
   the game.
 - **Vertex fetch (vertex fetch 6b, lowering built; the api passes the
   layout from vertex fetch 7a).** Given the pipeline's input layout, `container::draw_entries`
@@ -314,7 +314,7 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   fetch in place of the call at dword 0 (`lower_lane_fetching`), as
   `anaconda_wave::fetch` runs it: for each active lane, the vertex whose
   index v0 holds at launch is read from the buffer in the launch block's
-  header (§9.6), each used component written to its VGPR (v4 on, as the
+  header (§9.6), or from each of several (§12.4 step 141), each used component written to its VGPR (v4 on, as the
   record says; the others keep their launch value), a float as it is and
   a normalised byte through a table of the interpreter's 256 bit patterns,
   so no float arithmetic runs in HLSL, an unsigned byte zero-extended, and
@@ -338,12 +338,12 @@ compiled, not run here; they run on Windows CI. Not run in the game.
   layouts, are compared, so an element the shader does not read changes
   nothing). The resolver drops a draw of a pipeline of another plan as
   `Unresolved::LayoutChanged`, logged once a description with both
-  layout numbers (`list::resolve::fetch_buffer`). Since vertex fetch 7b
-  the resolver writes the buffer a fetching entry's plan reads into the
-  launch block's buffer header (§9.6), and drops the draw as
-  `Unresolved::VertexBuffer` when its slot is not bound or the view
+  layout numbers (`list::resolve::fetch_buffers`). Since vertex fetch 7b
+  the resolver writes each buffer a fetching entry's plan reads into the
+  launch block (§9.6), and drops the draw as
+  `Unresolved::VertexBuffer` when a slot is not bound or its view
   cannot be read, or as `Unresolved::FetchRegion` when a root view chose
-  the region and the buffer is not all in it. A made fetching draw counts
+  the region and a lone buffer is not all in it. A made fetching draw counts
   `Hatch::VertexFetchAssumed`, and its description's first logs vertex 0
   and what is assumed (the plan, the buffer, "host-written fetch").
   Compiled and unit tested on Linux; the lowered fetch against the
@@ -477,8 +477,9 @@ invalid ones), a channel select that is reserved or names a channel the
 format lacks, an element not aligned to its channel size or straddling
 the stride or `num_records` it is checked against, and a NaN of 16 bits
 or fewer. The lowering reads a MUBUF load's format through a table of
-128 entries (`TYPED_FACTS`) and an MTBUF load's as a constant, and
-normalizes whole channels by constant shifts only.
+128 entries (`TYPED_FACTS`) and an MTBUF load's as a constant, moves each
+channel down from its byte by constant shifts, and makes the four at once,
+by the same arithmetic for every format.
 
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources
 plan's D5) runs when it writes only MODE bits 7:0, leaves single floats
@@ -539,7 +540,7 @@ either off.
   run ended.
 - **Packing check** (headless, `launch::packing_difference`): each active
   lane's exports alone equal the same lane's in its whole wave, and so do
-  the images and the memory all lanes leave (steps 124 and 130), run alone
+  the images and the memory all lanes leave (steps 124, 130 and 138), run alone
   one after the other. A program whose lanes reach one texel or dword by
   several instructions may so be reported for the order alone. A world
   whose whole wave stops is not compared, and the test counts the worlds
@@ -821,14 +822,16 @@ run 63, run 68, run 69, run 78, run 83, run 88 or run 92:
 | list 70 | depth bounds, `(f32 min, f32 max)` in xmm1 and xmm2, which no logged word carries; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for any bounds, because a pipeline that enables the depth bounds test is not carried (`anaconda_pipeline::carried`), so no draw made reads them (first-draw PR N) |
 | list 71 | a value write, `(u64 address, u32 value, u32 0, stack dword 0)`; call site read in run 88: one vtable call site, the value zero-extended from a 32-bit register, the third register zeroed whole, only the low dword of the stack word written, and the result not read; 10 logged calls from four frames agree; served for that form only, the address not null, 4-aligned and in committed memory writable as it stands (not code, read-only data or a guard page; checked again at the write, which never lifts a protection); recorded as `Command::WriteValue`, which binds nothing and is not work; the queue's execute writes the 32-bit value on the CPU after the GPU takes the lists, in list order and call order, so a signal queued after the execute sees it (a shortcut: the write lands at submission, not when the host GPU reaches it, as `queue_signal` completes its fence at once); every write counts `Hatch::GraphicsNotServed` once: one made, since its effect is a reading no run has shown and it lands early; one that cannot be made; and one in a list reset before any execute took it; PC candidate `WriteBufferImmediate` (PC slot 66) by meaning, not by slot; that the CPU reads these values is not proven |
 | list 75 | a console-only bit of the bound pipeline, `(u32 bit)`; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for 0 only, every logged value; 1 stays unserved and marks the list (first-draw PR N) |
+| list 85 | `CopyTextureRegion(*const dst location, u32 x, y, z, *const src location, *const box)` (PC slot 16); run 334 logged 8 calls from one call site, whose code is not read: each location is the PC's (the resource, type 0, a subresource index), x, y and z are 0 and the box is null, subresources 0 to 7 of one texture onto the same of another; recorded when both are live and the destination is a texture, which marks nothing; replay makes that form and refuses a part by name; into a buffer it stays unserved and marks the list (§12.4 step 128) |
+| list 86 | `CopyResource(dst, src)` (PC slot 17); run 334 logged 8 calls from one call site, whose code is not read: both words are live resources and the rest leftovers; served as slot 85 is, for all of a texture onto one of its size, levels, slices and samples in a format of its family (§12.4 step 128) |
 | list 126 | three console-only state bytes, `(u32 byte, *const {u32, u32})`; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command when all three are 0, every logged value and the value the title's list reset stores; any other value, or a struct the host cannot read, stays unserved and marks the list (first-draw PR N) |
 | list 142 | a console-only 64-bit mask, `(u64 mask)`, perhaps a sample or coverage mask; call site read in run 92: the title's pre-draw flush, which sends it once after each list is taken and again when its value changes, and reads no result; served with no command for all ones only, every logged value, which masks nothing as a host pipeline's own sample mask does; any other mask stayed unserved and marked the list (first-draw PR N). Since §12.4 step 57 every value is recorded as `Command::SampleMask`, a state that does no work and marks nothing; replay refuses a draw or mesh dispatch while the mask is not all ones (`Refusal::SampleMask`, `Unresolved::State`, kind "sample mask"), not a clear or a dispatch, and a list starts all ones. The draws' line by state kind names the first four distinct masks that are not all ones the replayed lists set, kept once per replayed mask command |
-| list 146 | `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`, console only (the PC list ends at slot 85); call site read in run 68 and run 78 (registers): `(u32 group count, *const group)`, no other argument; run 86 logged 22 calls from four frames, each with one group, 21 of type 1 (texture) with one or two 64-byte records and one of type 2 (buffer); **record shape at the call site: read in run 88**: two twin flush functions call it, each passing the group count and the group array and nothing else; neither tests the result, and the caller skips a count of 0; the count is 1 in all 22 logged calls; 21 groups are of type 1 (texture) with 1 or 2 records at a stride of 0x40, one is of type 2 (buffer) with 8 records at a stride of 0x28, and none is of type 0 (global: the title writes no such group); every texture record has flags 0 and the all-subresources range; layout 0x1f appears only on the frame target, with sync NONE and access NO_ACCESS on its side, and reads as a present-like layout (an inference); of the 9 resources, 6 are marked as host-made and 3 are unproven; the flush clears the count but not the array, so the host reads only the counted groups; it is served only behind `ANACONDA_DRAW_REPLAY` and not yet merged; served form: 1 group of type 1, 1 to 16 records of 64 bytes (the PC `D3D12_TEXTURE_BARRIER`, its offsets asserted against the SDK at build time), copied at the call, each with flags 0, the full subresource range and a resource object the host made; recorded as `Command::Barrier`, which binds nothing and is not work; replay applies each record in command order, after a mark too, as a legacy barrier on the host resource the resolver names (`Resolve::resource`): a transition for layouts 2, 3, 4 and 6 (render target, unordered access, depth write, shader resource), and 3 to 3 as an unordered access barrier; sync and access are not translated, as a legacy barrier is a full sync; every other layout (`Unresolved::Layout`, layout 0x1f among them), a resource the host names none for (`Unresolved::Resource`), a host failure, or a reset before any execute took the record counts `Hatch::BarrierNotApplied` once per record; a refused record leaves its resource out of step across lists and executes (`Stale`): later records on it are refused until the title's layout returns to the host's, and every draw and clear with a target on an out-of-step resource is refused (`Unresolved::Barrier`), counted `Hatch::DrawDropped` for draws; an unserved 146 call also records `Command::LostBarrier`, which puts every resource out of step for the run; a record on part of its resource's subresources (27 of the 35 records run 96 logged in frame 900, most of them one subresource) is recorded as read and refused in replay as `Unresolved::Range`, which leaves only that resource out of step, as the host keeps one state for each resource (first-draw PR R); a buffer group (type 2) whose 1 to 16 records of 0x28 bytes (the PC `D3D12_BUFFER_BARRIER`) each name a host resource object is recorded as `Command::BufferBarrier` and applied as nothing, as the host keeps no state for title buffers, counted `Hatch::BufferBarrierSkipped` once per record (run 143: one unserved buffer group at frame 300 put every resource out of step and refused 11,235 draws); a record from layout undefined (0xffffffff; run 153 logged it with the discard flag, 1, the only other flag taken) moves the host texture from the state the resolver holds it in (`HostBarrier::Discard`) and brings an out-of-step resource back in step; layouts 5, 7 and 8 map to depth read, copy source and copy dest; since §12.4 step 83 layout 0x13 (the direct queue's generic read) maps to every read state the texture can be in, and a record to undefined asks the host nothing; a texture group holds up to 32 records (run 153 logged 31); a call holds 1 to 4 groups (run 157 logged a buffer group then a texture group in one call), each texture group recorded as its own `Command::Barrier`; global groups and every other form stay unserved and mark the list; layout 0x1f stays refused and counted until a later PR |
+| list 146 | `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`, console only (the PC list ends at slot 85); call site read in run 68 and run 78 (registers): `(u32 group count, *const group)`, no other argument; run 86 logged 22 calls from four frames, each with one group, 21 of type 1 (texture) with one or two 64-byte records and one of type 2 (buffer); **record shape at the call site: read in run 88**: two twin flush functions call it, each passing the group count and the group array and nothing else; neither tests the result, and the caller skips a count of 0; the count is 1 in all 22 logged calls; 21 groups are of type 1 (texture) with 1 or 2 records at a stride of 0x40, one is of type 2 (buffer) with 8 records at a stride of 0x28, and none is of type 0 (global: the title writes no such group); every texture record has flags 0 and the all-subresources range; layout 0x1f appears only on the frame target, with sync NONE and access NO_ACCESS on its side, and reads as a present-like layout (an inference); of the 9 resources, 6 are marked as host-made and 3 are unproven; the flush clears the count but not the array, so the host reads only the counted groups; it is served only behind `ANACONDA_DRAW_REPLAY` and not yet merged; served form: 1 group of type 1, 1 to 16 records of 64 bytes (the PC `D3D12_TEXTURE_BARRIER`, its offsets asserted against the SDK at build time), copied at the call, each with flags 0, the full subresource range and a resource object the host made; recorded as `Command::Barrier`, which binds nothing and is not work; replay applies each record in command order, after a mark too, as a legacy barrier on the host resource the resolver names (`Resolve::resource`): a transition for layouts 2, 3, 4 and 6 (render target, unordered access, depth write, shader resource), and 3 to 3 as an unordered access barrier; sync and access are not translated, as a legacy barrier is a full sync; every other layout (`Unresolved::Layout`, layout 0x1f among them), a resource the host names none for (`Unresolved::Resource`), a host failure, or a reset before any execute took the record counts `Hatch::BarrierNotApplied` once per record; a refused record leaves its resource out of step across lists and executes (`Stale`) until a later record has the host move it from the state it holds it in, and every draw and clear with a target on an out-of-step resource is refused (`Unresolved::Barrier`), counted `Hatch::DrawDropped` for draws; an unserved 146 call also records `Command::LostBarrier`, which puts every resource out of step for the run; a record on part of its resource's subresources (27 of the 35 records run 96 logged in frame 900, most of them one subresource) is recorded as read (first-draw PR R) and, since §12.4 step 125, applied to the mips, slices and planes it names, as the host keeps a state for each and the host writes the texture's counts of them into the copied record's padding; only the subresources a refused record names are left out of step, and only a range past the texture's end or of nothing is refused as `Unresolved::Range`, which names none and so leaves the whole texture out of step; a buffer group (type 2) whose 1 to 16 records of 0x28 bytes (the PC `D3D12_BUFFER_BARRIER`) each name a host resource object is recorded as `Command::BufferBarrier` and applied as nothing, as the host keeps no state for title buffers, counted `Hatch::BufferBarrierSkipped` once per record (run 143: one unserved buffer group at frame 300 put every resource out of step and refused 11,235 draws); a record from layout undefined (0xffffffff; run 153 logged it with the discard flag, 1, the only other flag taken) moves the host texture from the state the resolver holds it in (`HostBarrier::Discard`) and brings an out-of-step resource back in step; layouts 5, 7 and 8 map to depth read, copy source and copy dest; since §12.4 step 83 layout 0x13 (the direct queue's generic read) maps to every read state the texture can be in, and a record to undefined asks the host nothing; a texture group holds up to 32 records (run 153 logged 31); a call holds 1 to 4 groups (run 157 logged a buffer group then a texture group in one call), each texture group recorded as its own `Command::Barrier`; global groups and every other form stay unserved and mark the list; layout 0x1f stays refused and counted until a later PR |
 | queue 35 | the console's execute, `(u32 count, *const *list, u64 frame token, u32 flags)`, the flags a dword on the stack; both call sites read (run 63 and run 78) and both logged; served for the form of the site that submits a frame's lists only: its flags, 1 to 256 lists made here, none twice, and a frame token device method 80 handed out; the other site's form (other flags, a list no served method records) stays unserved |
-| device 18 | `CreateShaderResourceView(resource, *const D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle by value)`, the PC slot, no stack argument; run 132 logged 256 calls, all with the same callers (the call site's code is not read), each handle a 32-byte slot of the title's shader-visible heap; the title copies the descriptor into its root tables itself, so a pixel shader loads the slot's eight dwords as its T#; a texture's view is served for one form on a host-made render target (run 132's, widened by §12.4 steps 83 and 102): a 2D texture view (dimension 4), a 1D one (2), a 2D array one (5) or a 3D one (8), each of its own union's fields, mapping 0x1688 (the default), any run of mip levels inside the resource, plane 0 (plane 1 for the stencil of R32G8X24 only) and min LOD clamp 0.0 (the union's dwords past those of its dimension are not read); a `MipLevels` of -1 (all levels) is refused, as no logged call passes it; checks: a resource the host made over title memory by `CreateResourceAtAddress` (a committed resource, in host memory, is refused), its address (`Resource.address`) not 0, a texture of one sample of the view's dimension, the slices of an array view inside it (a 2D view of an array is of its first slice), the view's format one of the 30 in the T# format table (ten of them since §12.4 step 89) with the resource's format its own or its typeless family's (R8G8B8A8_UNORM, also over R8G8B8A8_TYPELESS, as `GFX10_FORMAT_8_8_8_8_UNORM`, Mesa's value), a T# that holds the view unchanged (base 256-aligned below 2^48, width and height at most 16384), and the 32 bytes at the handle readable and writable; the host writes a real gfx10.3 T# (`anaconda_memory::list::shader_view`, encoded by `anaconda_wave::image::Texture::words`): base the resource's address, width and height, the view's levels, the format's channel selects, the view's type, an array's first and last slice or a 3D texture's depth, `RESOURCE_LEVEL` 1 and `SW_MODE` linear, since the texels live in the host's own texture and a resolver finds it by the base address; a buffer's view (dimension 1) is served since §12.4 step 118, over a resource the host made over title memory too: a structured, a raw or a typed one in one of 39 formats, its elements inside the buffer, mapping 0x1688; the host writes its own 32-byte buffer record, tagged read-only; a view of no resource is served since §12.4 step 122, for a buffer and those four textures, mapping 0x1688: the host writes a null descriptor of its own, whose log line has a cap of its own; every other form (other dimensions and other formats among them) stays unserved; each view made counts `Hatch::GraphicsNotServed` until a resolver makes a host view from the T#, and is logged as device 20's |
+| device 18 | `CreateShaderResourceView(resource, *const D3D12_SHADER_RESOURCE_VIEW_DESC, CPU handle by value)`, the PC slot, no stack argument; run 132 logged 256 calls, all with the same callers (the call site's code is not read), each handle a 32-byte slot of the title's shader-visible heap; the title copies the descriptor into its root tables itself, so a pixel shader loads the slot's eight dwords as its T#; a texture's view is served for one form on a host-made render target (run 132's, widened by §12.4 steps 83 and 102): a 2D texture view (dimension 4), a 1D one (2), a 2D array one (5) or a 3D one (8), each of its own union's fields, mapping 0x1688 (the default), any run of mip levels inside the resource, plane 0 (plane 1 for the stencil of R32G8X24 only) and min LOD clamp 0.0 (the union's dwords past those of its dimension are not read); a `MipLevels` of -1 (all levels) is refused, as no logged call passes it; checks: a resource the host made over title memory by `CreateResourceAtAddress` (a committed resource, in host memory, is refused), its address (`Resource.address`) not 0, a texture of one sample of the view's dimension, the slices of an array view inside it (a 2D view of an array is of its first slice), the view's format one of the 32 in the T# format table (ten of them since §12.4 step 89, two since step 139) with the resource's format its own or its typeless family's (R8G8B8A8_UNORM, also over R8G8B8A8_TYPELESS, as `GFX10_FORMAT_8_8_8_8_UNORM`, Mesa's value), a T# that holds the view unchanged (base 256-aligned below 2^48, width and height at most 16384), and the 32 bytes at the handle readable and writable; the host writes a real gfx10.3 T# (`anaconda_memory::list::shader_view`, encoded by `anaconda_wave::image::Texture::words`): base the resource's address, width and height, the view's levels, the format's channel selects, the view's type, an array's first and last slice or a 3D texture's depth, `RESOURCE_LEVEL` 1 and `SW_MODE` linear, since the texels live in the host's own texture and a resolver finds it by the base address; a buffer's view (dimension 1) is served since §12.4 step 118, over a resource the host made over title memory too: a structured, a raw or a typed one in one of 39 formats, its elements inside the buffer, mapping 0x1688; the host writes its own 32-byte buffer record, tagged read-only; a view of no resource is served since §12.4 step 122, for a buffer and those four textures, mapping 0x1688: the host writes a null descriptor of its own, whose log line has a cap of its own; every other form (other dimensions and other formats among them) stays unserved; each view made counts `Hatch::GraphicsNotServed` until a resolver makes a host view from the T#, and is logged as device 20's |
 | device 20 | `CreateRenderTargetView(resource, *const D3D12_RENDER_TARGET_VIEW_DESC, CPU handle by value)`, the PC slot, no stack argument; run 86 read its one call site, which builds the PC description on its stack and takes the handle from its own free list; all 256 logged calls come from that site, with a resource and a description never null and handles on a 32-byte grid in one range; served for the one form with four or more logged calls (255 of 256): a 2D texture view (dimension 4) of plane 0, the rest of the description zero; the multisampled form (one call) stays unserved; checks: a resource the host made, a 2D texture of one sample and one slice, the view's format equal to the resource's (a typed view of a typeless resource is refused: the repository has no format family table), the mip below the resource's count (a count of 0 is the full chain), and the 32 bytes at the handle readable and writable; the resource's allow-render-target and allow-depth flags are not checked; the host writes its own tagged 32-byte record (`anaconda_memory::list::target`) into the descriptor; each view made counts `Hatch::GraphicsNotServed` until a resolver makes a host view from it; the first four served calls and each served call of a frame logged in order name their callers |
 | device 21 | `CreateDepthStencilView(resource, *const D3D12_DEPTH_STENCIL_VIEW_DESC, CPU handle by value)`, the PC slot, as device 20; run 86 read its one call site and all 256 logged calls come from it, under the same argument shapes; served for no flags with a 2D texture view (dimension 3, 33 calls) or a 2D texture array view (dimension 4, 222 calls, mip, first slice and slice count in the PC layout), the slices inside the resource's array; flags 1, 2 or 3 (one to three calls each) are served since §12.4 step 83, the multisampled form (one call) stays unserved; the other checks, the record and the count are device 20's, except that a depth view may also be a depth format of its typeless resource's family (R32G8X24_TYPELESS as D32_FLOAT_S8X24_UINT, which run 94 logged on description 3's depth target, and R32, R24G8 and R16 typeless as D32_FLOAT, D24_UNORM_S8_UINT and D16_UNORM; first-draw PR O) |
-| device 70 | a buffer view at an address, and since §12.4 step 89 a 2D texture view at one, `(*const D3D12_RESOURCE_DESC, *const view description, *mut descriptor)`, no stack argument; two call sites read in run 78, a third at load is not; of buffers, served for the two forms those sites build only: a structured view and a raw view of dwords over a plain buffer, the elements filling the buffer, the buffer's bytes readable (at most 64 KiB) and the descriptor writable; the host writes its own 32-byte record into the descriptor, and each view made counts `Hatch::GraphicsNotServed` until a root table is decoded; the first four served calls, and each served call of a frame logged in order, name their callers, so a run shows a call from the unread site that passed the checks |
+| device 70 | a buffer view at an address, and since §12.4 step 89 a 2D texture view at one (since step 139 also one of an array's slices or of cubes), `(*const D3D12_RESOURCE_DESC, *const view description, *mut descriptor)`, no stack argument; two call sites read in run 78, a third at load is not; of buffers, served for the two forms those sites build only: a structured view and a raw view of dwords over a plain buffer, the elements filling the buffer, the buffer's bytes readable (at most 64 KiB) and the descriptor writable; the host writes its own 32-byte record into the descriptor, and each view made counts `Hatch::GraphicsNotServed` until a root table is decoded; the first four served calls, and each served call of a frame logged in order, name their callers, so a run shows a call from the unread site that passed the checks |
 
 The frame wait, device method 80's op 2, keeps the interval the title sets
 at device slot 78, on a host clock until step 3. `ANACONDA_FRAME_HZ=N` makes
@@ -877,6 +880,7 @@ still not served until its call site is read (§9.2 item 1). From slot 32 to
 | list 50 | PC 46 `OMSetRenderTargets` | **settled by run 62**: `(u32 count, *const CPU handle, BOOL single range, *const CPU handle or null)` | Served; call site read in run 63. The descriptors behind the handles are device 20 and 21 views (run 86: the handles a draw dump binds are ones those methods filled, and the barrier before the draw names their resources); their bytes are copied at the call. |
 | list 52 | PC 48 `ClearRenderTargetView` | **settled by run 62**: `(CPU handle by value, *const [f32; 4], u32 rects, *const RECT)`; **proven by run 68 call site** (no rectangles passed) | Served, whole-target form only; the descriptor's bytes are copied at the call, as slot 50's are. A call with rectangles. |
 | list 70, 72, 74, 75 | a meta command name (70), `BuildRaytracingAccelerationStructure` (72), `CopyRaytracingAccelerationStructure` (74), `SetPipelineState1` (75); run 177's call sites read 72 as a timestamp written to memory and 74 as a wait on a 64-bit value (served) | do not fit as logged; candidates like the rest. The title uses ray tracing: `bvh.rs` serves the prebuild sizes of its structure builder. | Call site and four calls. For 72 and 74: the bytes behind the pointers read as build inputs or as structure addresses. For 75: the object kind of the pointer. Call order in a frame. |
+| list 85, 86 | PC 16 and 17 `CopyTextureRegion`, `CopyResource` (the PC list ends at slot 85, whose method takes no such words) | the words of every call run 334 logged fit, and so do their locations' bytes; runs 327, 329 and 330 logged the same calls | Served (§12.4 step 128). The sizes and formats of the destinations, which the log does not hold. A call with a box or an offset. |
 | list 126, 131, 132, 142, 146 | none (the PC list ends at slot 85 in `windows` 0.61.3) | console only; 146 is served for the texture form (§9.2); run 88 read 146's call sites and records (§9.2); the buffer group is served as nothing (`Hatch::BufferBarrierSkipped`) and layout 0x1f stays refused and counted until a later PR; 131 and 132 are called at load only; 126 is called once a frame with a struct argument | Call site, bytes behind pointers, call order. For 146: what layout 0x1f and the buffer group mean, and whether the 3 unproven resources are host-made. |
 | queue 31 | none | console only; a few calls, all before the counted frames, on another queue and thread (run 60); the page mappings (§12.4 steps 60 and 60b): `(u32 batch count, *const batch, u64 registered range address, u32 its page count, u32 fifth)`, the u32 arguments low dwords of their words, the fifth 0 in every logged call and constant 0 at the one call site; a batch is 24 bytes, `u64` title GPU address (64 KiB aligned), `u32` record count and a padding dword, `u64` pointer to that many 12-byte records `[kind, first pool page, page count]`: kind 1 maps pool pages at the batch's cursor, kind 2 unmaps (its pool word 0); the cursor starts at the batch's address and moves on each record's count; **proven by the run's lines and the call site** (step 60b); the title does not read the answer | Served (step 60b), batch by batch, only in a GPU-visible range and off the pool. Kind 1 with a count above 1 is inferred (the title writes none). What the fifth argument means. |
 | queue 32 | none | console only; once a frame in run 58; the frame end (`trace::PRESENT_LIKE`), not a partner of queue 31 | Bytes behind both pointers. |
@@ -1025,7 +1029,7 @@ and no list field set, so no command copies fields.
   refused work twice; no logged run does that. Work in a list that is
   neither executed nor reset before the run ends is not counted. Methods
   with no real effect yet stay unserved (queries other than an occlusion
-  heap's, §12.4 step 126, and copies between textures).
+  heap's, §12.4 step 126).
 - `Command::Barrier` holds slot 146's one texture group's records, 64
   bytes each, copied at the call. It binds nothing and is not work. The
   group and record shape is named once, in
@@ -1089,33 +1093,38 @@ method is proven.
   order between the draws and clears around it, and after a mark too: it
   reads no bound state, and skipping it would leave the host resource's
   state out of step with the title's for later lists. A record whose
-  layouts have no host state is refused (`Unresolved::Layout`). One to
-  undefined, whole or part, is taken and asks the host nothing, and its
-  resource stays as it was, in step or out (§12.4 step 83). A refused
-  record that changes the layout leaves its resource out of step with the
+  layouts have no host state is refused (`Unresolved::Layout`), and one
+  whose range is past the texture's end or of nothing (`Unresolved::Range`).
+  Since §12.4 step 125 all that follows is of each subresource a record
+  names, one mip of one slice of one plane, and not of its whole resource.
+  One to undefined is taken and asks the host nothing, and its
+  subresources stay as they were, in step or out (§12.4 step 83). A refused
+  record that changes the layout leaves them out of step with the
   title's; the replayer keeps that (`Stale`) across lists and executes,
-  with the before layout of the first refused record (a later refused
-  record, one from undefined included, does not change it). A later
-  record that moves the title's resource back to the layout the host's
-  was left in brings it back in step without reaching the host. Since
-  §12.4 step 57 a later whole record whose after layout has a host state
-  is handed to the host as `HostBarrier::Discard { after }`: from the
-  state the host holds the resource in, so the resource is back in step
-  once the host applies it (counted `Hatch::BarrierFromHostState`); a
-  host refusal leaves it out of step. Any other later record on an
-  out-of-step resource (part of it, or an after layout with no host state)
+  and for its log line the before layout of the first refused record (a
+  later refused record, one from undefined included, does not change it).
+  One refused as `Range` may have meant any subresource: it leaves the
+  whole texture out of step, its layout not known, which the log line
+  prints as 0xffffffff. Since §12.4 step 57 a later record whose after
+  layout has a host state is handed to the host as
+  `HostBarrier::Discard { after }`: from the states the host holds the
+  subresources in, so they are back in step once the host applies it
+  (counted `Hatch::BarrierFromHostState`); a host refusal leaves them all
+  out of step. Since step 125 so is one back to the layout they were left
+  in, which until then never reached the host. A later record on an
+  out-of-step subresource whose after layout has no host state
   is refused (`Unresolved::Barrier`) without reaching the host, and every
   draw and clear that decodes whole with a render or depth target on an
-  out-of-step resource is refused (`Unresolved::Barrier`). A draw reads
-  its other resources from title memory, not from host textures, so their
-  state does not reach it (first-draw PR P: run 96 refused description 3's
-  draw while some other resource was out of step, as the title moves
-  textures into unordered access, which host textures did not allow before
-  step 83). The
-  replayer logs each refusal reason and each out-of-step resource once a
-  run. A barrier call that was not recorded
-  (`Command::LostBarrier`) or a span that is not whole records puts every
-  resource out of step for the rest of the run. A reset drops only records
+  out-of-step subresource is refused (`Unresolved::Barrier`): a target's are
+  its mip and slices, in the planes its format has, and a depth clear's those
+  of the planes it clears. What a shader reads or stores to is asked of the
+  resolver instead, which refuses an image not in the state its program needs
+  (§12.4 step 83). The replayer logs each refusal reason once a run, and each
+  out-of-step resource once for each group of neighbouring subresources left
+  alike, with the range of the record that left the first. A barrier call that
+  was not recorded (`Command::LostBarrier`) or a span that is not whole
+  records puts every resource out of step for the rest of the run. A reset
+  drops only records
   no execute took, which the title never ran either, so it leaves nothing
   out of step. `Executed` counts barriers made and refused, and the queue
   counts each refused record `Hatch::BarrierNotApplied` and each record
@@ -1124,8 +1133,10 @@ method is proven.
   host pipeline for a description number, the host view
   behind a title handle, the four buffers of the draw root signature, and
   the host resource behind a title resource object a barrier names
-  (`Resolve::resource`). The resolver promises that resource is in the
-  state the barrier's before-layout maps to; D3D12 does not check it.
+  (`Resolve::resource`). Since step 125 (§12.4) a record moves each
+  subresource from the state the resolver says it is in, and from the one
+  the barrier's before-layout maps to only where the resolver knows none;
+  D3D12 does not check it.
   Every answer defaults to none, and a run uses `Unproven`, which answers
   none, unless `ANACONDA_DRAW_RESOLVE` lists description numbers. Then the
   run uses `DrawResolver` (first-draw PR K, `anaconda_d3d12::gpu::resolve`):
@@ -1136,62 +1147,61 @@ method is proven.
   title resource a target view names, from the resource description the
   view carries, with a descriptor for each view. The texture is the host's
   own (a render target is GPU-owned, §2.3), its earlier contents not
-  carried (`Hatch::PlaceholderTexture`), and is made in the state the
-  title's barriers left the resource in: a barrier on a resource with no
-  texture yet is only noted (`Held::NotYet`), or else in the render target
-  or depth write state. A barrier into the unordered access state is
-  refused (`Unresolved::Resource`) where the host texture does not allow it
-  (§12.4 step 83: a depth texture, or one whose title description does not).
-  One shortcut, refusing rather than guessing: so is a barrier on a title
-  resource with host textures of two descriptions or kinds, whose states
-  are not told apart. Each texture made is logged with its title address
-  and size. The shader inputs (`Resolve::arguments`): the launch SGPRs from
-  root arguments the description's user-SGPR tables name
-  (`anaconda_pipeline::launch`, `list::resolve::launch_sgprs`): root views
-  and root constants so far, with the primitive mask's SGPR assumed
+  carried (`Hatch::PlaceholderTexture`), and is made in the state its first
+  use needs: render target, depth write, unordered access or copy
+  destination. A barrier on a resource with no texture yet is only noted
+  (`Held::NotYet`), and the moves to the states noted are owed
+  (`Resolve::owed`) and recorded in the next list. A barrier into the
+  unordered access state is refused (`Unresolved::Resource`) where the host
+  texture does not allow it (§12.4 step 83: a depth texture, or one whose
+  title description does not). One shortcut, refusing rather than guessing: so
+  is a barrier on a title resource with host textures of two descriptions or
+  kinds, whose states are not told apart. Each texture made is logged with its
+  title address and size. The shader inputs (`Resolve::arguments`): the launch
+  SGPRs from root arguments the description's user-SGPR tables name
+  (`anaconda_pipeline::launch`, `list::resolve::launch_sgprs`): root views and
+  root constants so far, with the primitive mask's SGPR assumed
   (`Hatch::ShaderApproximate`); `Unresolved::RootConstants` when it names
-  constants the draw lacks or more than were set; `Unresolved::RootTable`
-  when it names a root table the draw has none bound at (a bound table's
-  SGPR holds the low half of its handle: shaders read it as the low half
-  of a base whose high half is 0, run 108, and a wave reads a 32-bit
-  address in its memory's 4 GiB window, `wave::memory::Memory::dword`,
-  while the descriptors the title writes hold full bases, run 123; a
-  region across two windows is refused as `Unresolved::Memory`,
-  `list::resolve::low_window`);
-  `Unresolved::LaunchSgprs` when a table is refused or a view it names is
-  not bound. A row of kind 5 takes the low half of the bound view heap's
-  start since §12.4 step 104, and with none bound the draw is refused as
-  `Unresolved::ViewHeapUnbound`. The row kind not known (6) is 0, assumed
-  and logged once per description: what it holds is static 104's first open
-  item, and refusing it and kind 5, while neither was known, refused 88 %
-  of shaders. The memory buffer is the title
-  region the first root view lies in (`Unresolved::Memory` when it lies in
-  none), or, with no root view, the region of the vertex buffer the draw
-  fetches from (vertex fetch 7b, `list::resolve::memory_address`); a
-  buffer not all inside the region a root view chose drops the draw as
-  `Unresolved::FetchRegion` (`list::resolve::region_refusal`: the buffer
-  must lie in the first region). A draw is given a second region at
-  `memory1` (t3): the title region of the bound descriptor table of the
-  least root parameter its launch map names
-  (`list::resolve::table_address`), when that is not
-  the first region; a table's SGPR holds only its handle's low half, and
-  the descriptors read through it point back at the first region, so the
-  wave needs both. When that region is not open or is over 4 GiB, it is
-  logged once a description and the draw has no second region (a read
-  there stops its lane). A table whose handle's low half widens into
-  the first region drops the draw as `Unresolved::Memory`
-  (`list::resolve::table_shadowed`, logged once a description), since a
-  wave reads the first region first and would take its dword instead of
-  the table's. With no second region `memory1` is bound to the
-  first's buffer under 0 dwords. A mesh draw, and a draw of a stage whose
-  launch names the table of a root parameter other than 0 or the view heap,
-  is given a list of up to eight (§12.4 steps 86, 93 and 104). With neither,
-  the launch block itself is bound as memory under a region of 0 dwords, so
-  every read stops its lane, and the launch block and stop buffers
-  from two mapped rings; the stops are read after the list's fence
-  (`Resolve::ran`, `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises
-  (formats, the root signature's layout, resource states, lifetimes); the
-  gate (the mark below) is built.
+  constants the draw lacks or more than were set; `Unresolved::RootTable` when
+  it names a root table the draw has none bound at (a bound table's SGPR holds
+  the low half of its handle: shaders read it as the low half of a base whose
+  high half is 0, run 108, and a wave reads a 32-bit address in its memory's 4
+  GiB window, `wave::memory::Memory::dword`, while the descriptors the title
+  writes hold full bases, run 123; a region across two windows is refused as
+  `Unresolved::Memory`, `list::resolve::low_window`);
+  `Unresolved::LaunchSgprs` when a table is refused or a view it names is not
+  bound. A row of kind 5 takes the low half of the bound view heap's start
+  since §12.4 step 104, and with none bound the draw is refused as
+  `Unresolved::ViewHeapUnbound`. The row kind not known (6) is 0, assumed and
+  logged once per description: what it holds is static 104's first open item,
+  and refusing it and kind 5, while neither was known, refused 88 % of
+  shaders. The memory buffer is the title region the first root view lies in
+  (`Unresolved::Memory` when it lies in none), or, with no root view, the
+  region of the first vertex buffer the draw fetches from (vertex fetch 7b,
+  `list::resolve::memory_address`); a lone buffer not all inside the region a
+  root view chose drops the draw as `Unresolved::FetchRegion`
+  (`list::resolve::region_refusal`: it must lie in the first region), while
+  several are given regions of their own (§12.4 step 141).
+  A draw is given a second region at `memory1` (t3): the title region of the
+  bound descriptor table of the least root parameter its launch map names
+  (`list::resolve::table_address`), when that is not the first region; a
+  table's SGPR holds only its handle's low half, and the descriptors read
+  through it point back at the first region, so the wave needs both. When that
+  region is not open or is over 4 GiB, it is logged once a description and the
+  draw has no second region (a read there stops its lane). A table whose
+  handle's low half widens into the first region drops the draw as
+  `Unresolved::Memory` (`list::resolve::table_shadowed`, logged once a
+  description), since a wave reads the first region first and would take its
+  dword instead of the table's. With no second region `memory1` is bound to
+  the first's buffer under 0 dwords. A mesh draw, and a draw of a stage whose
+  launch names the table of a root parameter other than 0 or the view heap, is
+  given a list of up to eight (§12.4 steps 86, 93 and 104). With neither, the
+  launch block itself is bound as memory under a region of 0 dwords, so every
+  read stops its lane, and the launch block and stop buffers from two mapped
+  rings; the stops are read after the list's fence (`Resolve::ran`,
+  `Hatch::ShaderStopped`). D3D12 checks nothing a resolver promises (formats,
+  the root signature's layout, resource states, lifetimes); the gate (the mark
+  below) is built.
 - One execute makes one host list, or several where a wait or the bound on
   one cuts it (§12.4 steps 82 and 111). Every made draw sets all the state it
   uses (root signature, pipeline, the four root arguments, targets,
@@ -1212,15 +1222,14 @@ method is proven.
   those too
   (§12.4 step 23). Before that step execute blocked to its end.
 - A list call that was not recorded marks the recording, and every draw,
-  clear and dispatch after the mark is refused, first among the decode's
-  reasons, as `Unresolved::Marked`: the unserved calls include the stencil
-  reference, root arguments and barrier forms that are not served, and a
-  served call whose check
-  fails leaves the state before it bound. A draw would use stale state, and
-  a clear would hit a target whose resource state is unknown. The mark
-  lasts to the list's reset, since the dropped call may set state any later
-  draw depends on; the first marking slot is kept, and the draw dump names
-  it. This is built (§9.9 step 11).
+  clear, dispatch and texture copy after the mark is refused, first among the
+  decode's reasons, as `Unresolved::Marked`: the unserved calls include the
+  stencil reference, root arguments and barrier forms that are not served, and
+  a served call whose check fails leaves the state before it bound. A draw
+  would use stale state, and a clear would hit a target whose resource state
+  is unknown. The mark lasts to the list's reset, since the dropped call may
+  set state any later draw depends on; each slot's first mark is kept, and the
+  draw dump names the first of all. This is built (§9.9 step 11).
 - Queue waits become real in the same change that first runs work. A queue
   wait on a fence whose completed value is below the waited value is kept on
   the queue. That queue's execute blocks on a condition variable until the
@@ -1242,7 +1251,9 @@ method is proven.
   `LAUNCH_BUFFER_VERTICES`, emitted from the Rust constants; vertex
   fetch 6b), and `Layout::launch` fills it when given a buffer, which the
   resolver gives `draw_launch` for each draw whose entry fetches, from
-  the view at its plan's slot (vertex fetch 7b), then where each
+  the view at its plan's slot (vertex fetch 7b); those of the buffers after
+  the first end a wide draw's block, `launch_buffer`, §12.4 step 141), then
+  where each
   entry's list of images starts at `LAUNCH_IMAGES` (0 for none; the lists
   come after all else, §11.10), then the second memory region's header at
   `LAUNCH_REGION1`, shaped as the first's (all zero with none), then at
@@ -1254,9 +1265,9 @@ method is proven.
   groups in x and in y, and the count and the headers of its table of
   learned commits (§12.4 steps 46, 82 and 123, `Layout::compute_launch`),
   a mesh pass's, and that of a plain draw with an entry given eight
-  regions, with the headers of its fourth to eighth regions and the
+  regions, with the headers of its fourth to eighth regions, the
   count of its regions that answer a 32-bit address (§12.4 steps 86 and
-  93, `Layout::wide_launch`). Which root argument feeds which SGPR is data on
+  93, `Layout::wide_launch`) and the one it may write (step 130). Which root argument feeds which SGPR is data on
   `Launch`, read from the stage record's user-SGPR table (step 8). A draw
   whose launch is filled in part by assumption (today the primitive mask's
   SGPR) counts `Hatch::ShaderApproximate`. A draw whose vertex entry
@@ -1314,11 +1325,12 @@ method is proven.
   span unmapped (the host unmaps whole views), and a title GPU range mapped
   as two views because its pool pages do not follow on. All removed in
   step 60c.
-- `BarrierFromHostState` (§12.4 step 57): a whole barrier record on an
-  out-of-step resource applied from the host's state to its after state,
-  counted once per record applied. The host's contents are the ones its
-  own barriers kept. No switch: the old rule only refused more. Removed
-  when no resource is left out of step.
+- `BarrierFromHostState` (§12.4 step 57): a barrier record that names an
+  out-of-step subresource, before step 125 one of a whole resource,
+  applied from the host's states to its after state, counted once per
+  record applied. The host's contents are the ones its own barriers kept.
+  No switch: the old rule only refused more. Removed when no subresource is
+  left out of step.
 - New `ANACONDA_DRAW_RESOLVE`: `Kind::Hatch { delete_in_step: 4 }` (design §5 step 4: no dropped draws),
   comma-separated description numbers, empty by default, and refused
   without `ANACONDA_DRAW_REPLAY=1`. It turns on `DrawResolver` (§9.6) for those
@@ -1687,11 +1699,11 @@ Runs happen on real hardware, and their logs stay out of git.
     The gate is built: every list call that goes unserved, a failed
     check in a served slot included, marks the list's recording
     (`Recording::mark`, set in the api's one unserved path), and the
-    decode refuses every draw, clear and dispatch after the mark, first
-    among its reasons, as `Unresolved::Marked`. The mark lasts to the
+    decode refuses every draw, clear and dispatch after the mark (and, since
+    step 128, every texture copy), first among its reasons, as `Unresolved::Marked`. The mark lasts to the
     list's reset, because a dropped call may set state any later draw
-    depends on; the first marking slot is kept, and the draw dump names
-    it. A refused slot 44 call thus no longer leaves an earlier root view
+    depends on; each slot's first mark is kept, and the draw dump names the
+    first. A refused slot 44 call thus no longer leaves an earlier root view
     usable. Compiled and unit tested, each guard removed in turn to see its
     test fail. Not run in the game. The pipelines by description number
     are built (first-draw PR I): `DrawPipelines::described` makes a
@@ -2164,10 +2176,10 @@ A pixel that reads I/J or a difference with no setup GS in its pipeline is `Draw
 Built in §12.4 step 91, for a program that needs real neighbour values: an `image_sample` or `image_sample_b` whose coordinates are computed, a derivative taken with `ds_swizzle_b32` or DPP, or a compare under `s_wqm`, which §11.2 stops at `HELPER_MASK`.
 
 - **The wave.** `Wave64::quad(q)` is lanes `4q` to `4q + 3` of a wave as a wave of their own, as `alone` is one of them. All four are launched, so none is a helper in §11.2's sense: each has its registers, and EXEC says which were covered. What `s_wqm` widens to is then known, and so is every lane mask. A move between lanes runs if it is the same permutation of each quad (`launch::stays_in_quad`). One that could tell where in its wave the quad lies still stops, as does a mask read as a number.
-- **Which programs.** `container::pixel_entry` lowers for one lane first. If that lowering can stop for want of a neighbour (`Lowered::needs_quad`), the program is lowered again with four (`lower_quad`). Every other program keeps the form and the cost of one lane. An instruction that only a helper lane stops counts where one may be active: after an `s_wqm`, and before the program puts EXEC back from a copy it made earlier (`quad::launched_masks` follows such copies through every path). So the common shape, `s_wqm`, interpolate and sample, EXEC put back, then an alpha test, keeps one lane. A program whose state would be past 2,048 dwords (half the temporary registers Direct3D gives a stage) keeps one lane too, and stops where it needs the others. Each form is given two memory regions or eight, by the entry's rows (§12.4 step 93).
+- **Which programs.** `container::pixel_entry` lowers for one lane first. If that lowering can stop for want of a neighbour (`Lowered::needs_quad`), the program is lowered again with four (`lower_quad`). Every other program keeps the form and the cost of one lane. An instruction that only a helper lane stops counts where one may be active: after an `s_wqm`, and before the program puts EXEC back from a copy it made earlier (`quad::launched_masks` follows such copies through every path). So the common shape, `s_wqm`, interpolate and sample, EXEC put back, then an alpha test, keeps one lane. A program whose state would be past 2,048 dwords (half the temporary registers Direct3D gives a stage) keeps one lane too, and stops where it needs the others. Each form is given two memory regions or eight, by the entry's rows (§12.4 step 93) and by whether it stores (step 138).
 - **The neighbours.** Each of a quad's four host invocations builds the same four-lane wave, runs it, and hands on its own lane's exports. What differs between the four is I, J and whether the pixel is covered. Each is moved as two 16-bit halves through `ddx_fine` and `ddy_fine`, which is exact, as integers below 2^16 subtract exactly in single floats. (Adding a float's derivative to it would not be.) It is done before anything else, in uniform flow, as FXC asks.
 - **A check that it is exact.** Direct3D does not say how quads lie on the target, nor how finely a card subtracts. So a 32-bit mark made from the pixel's place goes the same way, and each invocation compares the four it gets with the four it works out. One that differs stops the pixel, counted as `launch::QUAD_NOT_READ`.
-- **Image writes** (§12.4 step 124). Each of the quad's pixels runs the whole wave, so each makes the writes of its own lane alone (`own_lanes`), and no texel is counted in four times. The host drops what a pixel it does not cover would write. So a write stops as `HELPER_STORE` while a lane is active that was not at launch, as in the one-lane form.
+- **Writes** (§12.4 steps 124 and 138). Each of the quad's pixels runs the whole wave, so each makes the writes of its own lane alone (`own_lanes`), and no texel or dword is counted in four times. The host drops what a pixel it does not cover would write. So a write stops as `HELPER_STORE` while a lane is active that was not at launch, as in the one-lane form. What a pixel then loads of what its quad's other lanes stored to a buffer depends on which of the four ran first, which `Hatch::DrawStoreAssumed` counts with the draw.
 - **EXEC at launch** is the lanes whose `SV_Coverage` is not 0. It is 0 on a pixel that runs only for its neighbours (the D3D11.3 functional specification, §16.3.2).
 
 Assumed, and counted with the barycentrics (`Hatch::InterpolationAssumed`):
@@ -2423,13 +2435,15 @@ level and the taps its footprint asks for.
   resolver works out the address the wave loads the eight dwords at, step by
   step by the interpreter's own rules (`resolve::image_address`), reads them
   there and finds the texture at the T#'s base: the one
-  last bound as a target, cleared, put in unordered access or stored to there,
-  if the T# is one of it, else that of the newest texture view the title made
-  there (device methods 18, 19 and 70, `Resolve::texture_viewed`). The T# must
+  last bound as a target, cleared, put in unordered access, stored to or copied
+  onto there, by a refused copy too, if the T# is one of it, else that of the
+  newest texture view the title made there (device methods 18, 19 and 70,
+  `Resolve::texture_viewed`). That view comes first for a read where it is of
+  the address itself (method 70) and newer. The T# must
   be the one those methods write for it (`shader_view::sampled`, and `stored`
   for a store, whose format the host must store to) and of the shape the
-  program declares, and the title's barriers must have left it in the state
-  the entry uses it in, one state for all its levels and slices. A failure is
+  program declares, and the title's barriers must have left each level and
+  slice it names in the state the entry uses it in. A failure is
   logged once an image (`Said::ImageNotGiven`), and its view is a null one of
   that shape. An entry's views lie together in one shader-visible heap of
   65,536 (shared with dispatches' tables of learned commits since step 123;
@@ -2443,17 +2457,22 @@ level and the taps its footprint asks for.
   step 122) is given as such a null view too. That is no failure and no
   placeholder: 0 is what the title asked to read there.
 - **Textures the title streams** (§12.4 step 89). Where the newest view is
-  of an address and no resource object (method 70), the levels the T# names
-  are loaded from the title's memory there into a host texture of their own
-  (`gpu::loaded`), once for each view the title makes. A draw or dispatch
+  of an address and no resource object (method 70), the levels the T# names,
+  of an array those of its slices alone (step 139), are loaded from the
+  title's memory there into a host texture of their own (`gpu::loaded`), once
+  for each view the title makes. A draw or dispatch
   that reads one counts `Hatch::TextureLoadAssumed`. It is no placeholder,
-  though a made draw still counts one for its targets.
-- **Textures nothing wrote.** Only a store makes the texture of a resource
-  that was never a target; a read of one gets a null view, whose every channel
-  is 0, also one the T# fixes at 1. A draw or dispatch that reads a mip level,
-  or a slice of one, that no made draw drew to and no made draw or dispatch
-  stored to, or none since the title put the texture or a part of it in
-  unordered access, counts `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
+  though a made draw still counts one for its targets, and a read counts one
+  where the host also drew, stored or copied at the address, or refused a copy
+  onto it, as the bytes lack that (step 139).
+- **Textures nothing wrote.** Only a store, or a copy onto it (§12.4 step
+  128), makes the texture of a resource that was never a target; a read of one
+  gets a null view, whose every channel is 0, also one the T# fixes at 1. A
+  draw or dispatch that reads a mip level, or a slice of one, that no made draw
+  drew to and no made draw or dispatch stored to, and that was copied from no
+  such one, or none since the title put the texture or a part of it in
+  unordered access or a copy onto it was refused, counts
+  `Hatch::PlaceholderTexture`; an `image_sample`, `_b` or `_l` and an
   `image_load_mip` may read any level its T# names, every other access the
   first, and an atomic reads the texel it writes. One with an image not
   given counts as writing none, as its lanes may stop first.
@@ -2467,16 +2486,17 @@ level and the taps its footprint asks for.
   `image_load_mip` those its footprint or its program asks for.
   One a program stores to is not given (`SampleMismatch::Levels`). An
   `image_sample` or `_b` of a program that is no pixel program still stops
-  where it needs a footprint. The formats are those of §12.4 steps 83, 89 and
-  114. A program that reads, through a second T#, a texture while it is open
-  for unordered access is not given it. A resource whose flags allow both a
-  depth target and unordered access is a depth texture on the host, so a store
-  to it is not given. A view counts from the title's call, not from its place
-  in the lists. What is stored to a texture or drawn to it stays in the host's
-  texture: a buffer the title lays over the same memory reads what was there
-  before. A texture the title streams into a resource of its own and views
-  through that (methods 18 and 19) is not loaded: it reads as 0, counted as a
-  placeholder.
+  where it needs a footprint. The formats are those of §12.4 steps 83, 89, 114
+  and 139. A program that reads, through a second T#, a texture while it is
+  open for unordered access is not given it. A resource whose flags allow both
+  a depth target and unordered access is a depth texture on the host, so a
+  store to it is not given. A view counts from the title's call, not from its
+  place in the lists. What is stored to a texture or drawn to it stays in the
+  host's texture: a buffer the title lays over the same memory reads what was
+  there before, and so does a view the title then makes of the address itself
+  (method 70), whose reads count as a placeholder's. A texture the title
+  streams into a resource of its own and views through that (methods 18 and 19)
+  is not loaded: it reads as 0, counted as a placeholder.
 
 ### 11.9 Open questions that need a run on the PC
 
@@ -2553,6 +2573,12 @@ compute, and drawn from what the waves exported.
    are a counted hatch until they are.
 
 ### 12.4 Build steps
+
+What a step says is to be read from the next run,
+`tools/run-reading/read_run.py` reads from the run's log, the host's captured
+stderr. A step that asks for more adds its rows to that script's table, and a
+sample of each line they read to its test, which fails for a step with no row,
+for a row with no sample, and for a log line worded anew.
 
 1. **Record mesh work (built).** A stream with the primitive record is a
    mesh pipeline: it gets no draw entries (its code is not lowered as a
@@ -2727,8 +2753,9 @@ compute, and drawn from what the waves exported.
    pipeline as before, and any graphics bind unbinds it. `Bound` also
    folds the compute root constants (slot 39) and the bound program.
    Replay shows each dispatch it refuses as `Compute` to the host
-   (`Host::refused_dispatch`), which logs each program's first eight
-   (`DISPATCHES_LOGGED_EACH`): program, root signature, direct groups or
+   (`Host::refused_dispatch`), which logs each program's first eight of
+   each reason (`DISPATCHES_LOGGED_EACH`, of any until step 129): program,
+   root signature, direct groups or
    indirect buffer and offset, tables and constants. The replayer's
    running totals gain a dispatches line, with `Marked` split by the list
    slot of the mark (`MARKED_DISPATCHES`), as draws have. The queue logs
@@ -2764,8 +2791,9 @@ compute, and drawn from what the waves exported.
      (`Host::refused_mesh_indirect`, a no-op by default) with what its
      list holds since its start or last mesh dispatch: each compute
      dispatch (program, groups, tables) and each buffer barrier
-     (`MeshIndirectRefused::before`). The replayer logs the first 32 a
-     run, 4 an arguments buffer (`FirstMeshIndirects`), each with the last
+     (`MeshIndirectRefused::before`). The replayer logs the first of each
+     description, 256 a run (`FirstMeshIndirects`; until step 129, 32 a run
+     and 4 an arguments buffer), each with the last
      32 entries: `[graphics] replay: indirect mesh argument at A refused
      as ...; since ..., N dispatches and M buffer barriers: [...]`.
    - For the dispatches the replayer logs, the queue reads the first four
@@ -3799,7 +3827,8 @@ compute, and drawn from what the waves exported.
    **The rule:** an entry whose HLSL is at least
    `ANACONDA_DXC_LEAST_BYTES` (1 MiB by default, 512 KiB since step 37;
    0 none, 1 every entry)
-   is compiled by DXC at `-HV 2021 -O0 -Gis` for the 6.0 profile of its stage
+   is compiled by DXC at `-HV 2021 -O0 -Gis` (`-HV 2018` since step 137)
+   for the 6.0 profile of its stage
    (`cs_6_0`, `vs_6_0`, `ps_6_0`, `gs_6_0`), into DXIL for the same root
    signatures; every other entry by FXC as before. The choice is made in
    `compiled`, by the text's length alone, so it is the same every run
@@ -3851,7 +3880,8 @@ compute, and drawn from what the waves exported.
    guards rely on `||` not evaluating its right side, which HLSL 2021
    gives; the version is pinned with `-HV 2021` because a compiler whose
    default is older evaluates both sides, and a compiler that does not
-   know 2021 fails the probe, so DXC then counts as not available. Not built: a second compile at -O3 swapped in
+   know 2021 fails the probe, so DXC then counts as not available (since
+   step 137 it is pinned to 2018, and the guards no longer rely on it). Not built: a second compile at -O3 swapped in
    later; the whole corpus through DXC.
 
    Proof: compiled and unit tested (the threshold and its 0, the switch
@@ -3920,7 +3950,7 @@ compute, and drawn from what the waves exported.
    error ("source register relative index temp register ... uninitialized").
    So cases share a function only once their text is
    `SHARE_LEAST_BYTES` (1 MiB) or more (whole waves from 128 KiB, steps
-   73 and 77; an entry given eight regions to read from the first byte,
+   73 and 77; a vertex or pixel entry from 256 KiB, step 137; an entry given eight regions to read from the first byte,
    steps 86 and 93); below it each case keeps a
    function of its own with its literals, through the same rows table.
    In that run the large entry came to 436,555 chars, compiled by DXC in
@@ -5022,7 +5052,7 @@ compute, and drawn from what the waves exported.
     `region_header`, `region_place` and `region_load`, one expression of
     a region's number each; `mem_dword` and `mem_place`
     (regions_wide.hlsl, the only prelude text kept twice until
-    regions_read.hlsl, step 86) loop over
+    regions_read.hlsl, step 86; one text again since step 137) loop over
     `MEMORY_REGIONS` with `[unroll]`, the last region first, so the
     first region that gives an address wins; `region_load` reads each
     region but `n` at index 0, so a compiler that does not fold `n`
@@ -5069,7 +5099,7 @@ compute, and drawn from what the waves exported.
     times, and `anaconda-measure` before and after. **Not taken:** a loop over
     the headers that is not unrolled, with one switch for the load
     (fewer tests to compile, more run time; a candidate for the wide
-    entry only if its compiles hurt); a UAV array indexed with
+    entry only if its compiles hurt: taken in step 137); a UAV array indexed with
     `NonUniformResourceIndex` (needs shader model 5.1, and the FXC
     profile is 5.0); sizing the wide entry by the slots a program names
     (the rows give only an upper bound, and each size is one more shape
@@ -5449,7 +5479,7 @@ compute, and drawn from what the waves exported.
     rule that reads records by root constant on the CPU can give it a
     region (an inference from the stop names and earlier disassembly
     notes, not read again). The likely next step: the wide prelude
-    (`regions_wide.hlsl`) reports the first address not given, and the
+    (`regions_wide.hlsl` then) reports the first address not given, and the
     resolver learns that commit per program for later dispatches; not
     designed here.
 
@@ -5752,7 +5782,9 @@ compute, and drawn from what the waves exported.
     made while the resource was out of step, such as compute writes in
     unordered access. A partial record, or one to a layout with no
     host state, is refused `Barrier` unasked as before; a record back
-    to the layout the host holds is still taken unasked. A refused
+    to the layout the host holds is still taken unasked (since step 125
+    a partial record and one back to that layout are handed to the host
+    too). A refused
     record from undefined no longer replaces the layout first left.
     Read for it: a made host texture always has a noted state, so the
     `Discard` arm cannot fail after `resource` noted the new one.
@@ -5790,7 +5822,8 @@ compute, and drawn from what the waves exported.
     (`said::no_region_line`). The "table shadowed" line is keyed
     `Said::TableShadowed`, not a string built at every refusal.
     (b) `MARKED_MESH` counts marked direct and indirect mesh dispatches
-    by the mark's slot; the two mesh totals lines print their split.
+    by the mark's slot (since step 129 at each slot that marked before one);
+    the two mesh totals lines print their split.
     (c) An out-of-step resource keeps its first refused record's reason
     and after layout, and the "out of step" line names them
     (`Stale::left_lines`). No switch, no hatch: nothing new is skipped.
@@ -7736,8 +7769,9 @@ compute, and drawn from what the waves exported.
     refused every draw, clear and dispatch after it until the list's
     reset. The dispatch totals line gave slot 26 as the mark of 10,047
     refused dispatches in run 327 and of 310,130 in run 330. Both are
-    upper bounds on the dispatches this gives back: a list keeps its first
-    mark only, and a dispatch may be refused for its own reason next.
+    upper bounds on the dispatches this gives back: a list kept its first
+    mark only until step 129, and a dispatch may be refused for its own
+    reason next.
     The one form every call site read passes is served: one unordered access
     barrier on a null resource, which orders the unordered access of every
     resource (`barrier::unordered_on_all`). It records no command, as
@@ -7830,7 +7864,7 @@ compute, and drawn from what the waves exported.
     `COMPUTE_SHARE_LEAST_BYTES` (128 KiB). Step 31's reasons for 1 MiB
     do not hold there: a compute entry's registers are in a buffer, so
     an index read from a table makes no indexed temporary. Draw and lane
-    entries keep 1 MiB for those reasons, but for those step 93 gives eight
+    entries keep 1 MiB for those reasons (256 KiB since step 137), but for those step 93 gives eight
     regions, which share in spite of them; mesh waves entries, which have
     no table buffers (step 36), kept it until step 77. Both of a
     program's entries
@@ -7852,9 +7886,12 @@ compute, and drawn from what the waves exported.
     KB of other cases that compile to as much, rounded up): eight of
     them share, and 35 come to 46,880 bytes. Typed loads are not
     weighed: the programs that hold most of them came to 384 KB or less.
-    Since step 119 the constant is `TYPED_CASE_BYTES`, a store in the
+    Since steps 119 and 137 a compute program calls the function once and a
+    store or a load adds 6 to 9 KB. The constant is `TYPED_CASE_BYTES`. A store in the
     descriptor's format counts twice, so that four share, and a load in the
-    descriptor's format counts once.
+    descriptor's format counts once. They count so for whole waves alone: in a
+    vertex's or pixel's lane, which pays for sharing in indexed temporaries,
+    each counts as its text.
 
     No switch and no hatch: each case runs the same statements with the
     same values.
@@ -8224,8 +8261,8 @@ compute, and drawn from what the waves exported.
     marked its list. At the end of that run slot 61 was the mark of 220,403
     refused draws, 124,910 direct and 5,796 indirect mesh dispatches among
     them, and of 8,703 refused dispatches. Those are upper bounds on the
-    work this gives back: a list keeps its first mark only (slots 75, 85 and
-    86 mark too, and slot 30 did until step 126), and the work may be refused
+    work this gives back: a list kept its first mark only until step 129
+    (slots 75, 85, 86 and 30 marked too then), and the work may be refused
     for its own reason next.
     The rule: one command, no count buffer, an argument buffer this module
     made, and a signature whose only argument is type 0 or 1 is recorded as
@@ -8239,7 +8276,7 @@ compute, and drawn from what the waves exported.
     indirect draw leaves just what a refused direct draw leaves. No target
     changes its state, no buffer becomes stale, and the draw is counted. The
     gap both share: replay follows the buffer writes of dispatches only, and
-    since step 130 those a made draw's vertices may make. 474
+    since steps 130 and 138 those a made draw may make. 474
     of the 56,025 draw entry lines of run 334 that are not a mesh pipeline's
     name a `buffer_store_dword` among what stops the vertex program, and
     there may be more, as a line names only the first stops. If a refused
@@ -8480,14 +8517,15 @@ compute, and drawn from what the waves exported.
     sRGB format), it is made without, as before, and the log says so. The
     title's dispatches that would write it are not made yet (until step 87),
     so from any record into unordered access on, applied or refused, whole
-    or part, a sample of it counts `Hatch::PlaceholderTexture` until a draw
-    writes it again. A depth texture never allows it in D3D12, so 315 of the
+    or part, a sample of it counts `Hatch::PlaceholderTexture` until a draw,
+    or a copy since step 128, writes it again. A depth texture never allows it in D3D12, so 315 of the
     run's resources, which have both flags, stay refused there by name.
     Layout 0x13, the direct queue's generic read, is every read state of a
     texture, the depth read only for a depth texture. A record to undefined
     asks the host nothing: the title keeps no contents, and its next record
-    is from undefined. If that one is refused, the resource counts as left in
-    the layout it had before undefined, where the host still has it.
+    is from undefined. If that one is refused, the subresources it names count
+    as left in the layout they had before undefined, where the host still has
+    them.
 
     **Depth views** (method 21) take the read-only flags, 1 to 3, the
     stencil's only in a format with one, and keep them in the descriptor's
@@ -8501,9 +8539,9 @@ compute, and drawn from what the waves exported.
     of its 251 calls), which are served since steps 122 and 118;
     block-compressed formats, as no streamed texel reaches a host texture
     yet (ten since step 89); a state per mip level (a barrier on a part of a
-    resource, `Unresolved::Range`); layout 0x1f. A sampled depth texture
-    always counts as a placeholder, as what a draw writes to depth is not
-    kept.
+    resource, `Unresolved::Range`), built in step 125; layout 0x1f. A
+    sampled depth texture always counts as a placeholder, as what a draw
+    writes to depth is not kept.
 
     Proof: unit tested: each format's number, selects and families against
     numbers written out a second time, the plane, the levels at each end,
@@ -8649,7 +8687,8 @@ compute, and drawn from what the waves exported.
     read, the root view and the tables already take three regions and the
     buffers more, so an entry of three, as a compute program starts with,
     would be compiled, found short and compiled again. The waves
-    have a lowering (`lower_mesh`), a prelude text (`regions_read.hlsl`) and a
+    have a lowering (`lower_mesh`), a prelude text (`regions_read.hlsl`,
+    every entry's `regions.hlsl` since step 137) and a
     root signature (`mesh_root_signature`, 21 of 64 dwords, 26 since step
     134) of their own.
     The texts of plain draws, of the assembly and pixel entries and of every
@@ -8665,7 +8704,8 @@ compute, and drawn from what the waves exported.
     whatever their case text, while their constant arrays fit the 62 KiB of
     step 77. And `mem_dword` has its eight tests written out
     (`mesh::try_regions`), not in the unrolled loop of a wide compute entry,
-    over which DXC takes far longer. Measured with DXC (`cs_6_0`, `-O0`) under
+    over which DXC takes far longer (one loop, not unrolled, for every entry
+    since step 137). Measured with DXC (`cs_6_0`, `-O0`) under
     Wine in a container: the mesh tests' program after 30, 60 and 100 buffer
     loads, its DXIL and the time to compile it.
 
@@ -9087,10 +9127,12 @@ compute, and drawn from what the waves exported.
       KiB `D` order with no pipe XOR: a table of 16 offset bits for each
       element size, the tail of small levels first, then the whole-tile
       levels from the smallest to the largest (CREDITS.md). Refused by name:
-      4-byte elements, which two variants of the chip order in two ways;
+      4-byte elements, which two variants of the chip order in two ways
+      (taken since step 140);
       formats of depth and stencil, which lie apart; several levels of sides
       that are not powers of two; arrays; each other mode; and the title's
-      own rows (0x100) where the console pads them.
+      own rows (0x100) where the console pads them (arrays and these taken
+      since step 139).
     - **The load** (`gpu::loaded`). When a draw or dispatch first names a
       level, the CPU reads its bytes from title memory, puts them in rows in
       a 32 MiB staging ring, and a copy ahead of the list that reads it
@@ -9120,11 +9162,11 @@ compute, and drawn from what the waves exported.
     its rows' and so could end before its last tile.
 
     **Left out:** the level `image_sample` chooses, and with it loading more
-    than the base level (step 90); arrays, 3D and cube textures, BC2 and
-    BC6H, and layout 0x105; a texture viewed through a resource object
-    (method 18) whose bytes the title streamed; and a budget for the loaded
-    textures, which are not counted in `ANACONDA_VRAM_MIB`. The ring's and the
-    kept bytes' sizes are proposed, not measured.
+    than the base level (step 90); arrays and cubes (until step 139), 3D
+    textures, BC2 and BC6H, and layout 0x105; a texture viewed through a
+    resource object (method 18) whose bytes the title streamed; and a budget
+    for the loaded textures, which are not counted in `ANACONDA_VRAM_MIB`. The
+    ring's and the kept bytes' sizes are proposed, not measured.
 
     Proof: unit tested: each check of the view, each format's numbers, the
     order of each element size against the library's own bits written out a
@@ -9361,11 +9403,13 @@ compute, and drawn from what the waves exported.
     root parameter other than 0 or, since step 104, the view heap
     (`Evidence::lane_launch`), and two when they
     do not. A mesh stage reads eight always, as since step 86, and so does a
-    vertex entry that stores, since step 130. So whoever
+    vertex entry that stores, since step 130, a pixel entry that stores,
+    since step 138, and a vertex entry that fetches from several buffers,
+    since step 141. So whoever
     keeps an entry by its container and targets needs no more to tell the two
-    forms apart. An entry of eight regions has step 86's read-only form
-    (`regions_read.hlsl`, t0, t3 and t71 to t76); nothing in the HLSL files
-    changed.
+    forms apart: a fetch is planned once a container (§4). An entry of eight regions has step 86's read-only form
+    (`regions_read.hlsl`, `regions.hlsl` since step 137; t0, t3 and t71 to
+    t76); nothing in the HLSL files changed.
 
     A pixel that needs its neighbours runs as its quad (step 91) all the
     same. Its rows say how many regions it reads and its program how many
@@ -9403,7 +9447,8 @@ compute, and drawn from what the waves exported.
     the next, is read slot by slot. This is for mesh draws too.
 
     **Shared functions, against a written rule.** Steps 31 and 73 keep a draw
-    entry's functions unshared below 1 MiB of case text, as its registers are
+    entry's functions unshared below 1 MiB of case text (256 KiB since step
+    137), as its registers are
     an array and not a buffer: an index read from a table makes indexed
     temporaries, slower on the GPU, and FXC once failed on such a pixel
     entry. Steps 77 and 86 could share since a wave's registers are in a
@@ -9657,8 +9702,8 @@ compute, and drawn from what the waves exported.
     was, byte for byte. No switch and no new hatch.
 
     Left out, and refused by name as before: every other format, an input on
-    a second vertex buffer (`Slots`, four lines of run 334), and an offset
-    that is not a multiple of 4.
+    a second vertex buffer (`Slots`, four lines of run 334; taken since step
+    141), and an offset that is not a multiple of 4.
 
     **Proof:** unit tests without the game: each word of the two dwords, a
     denormal and a NaN among them, used and unused; the components and bytes
@@ -9919,7 +9964,8 @@ compute, and drawn from what the waves exported.
      `image_sample_b` of a 1D image (21 shaders) or a 3D one (14; both built
      in step 110), a gather of an array (5, built in step 120), and a cube
      (step 131), a 1D array and a multisampled image. A texture the title
-     streams (step 89) is loaded for a 2D image alone. A store to a 3D image
+     streams (step 89) is loaded for a 2D image alone (since step 139 for an
+     array's slices and for cubes too). A store to a 3D image
      must be to all the slices of its level, as Direct3D's views may name fewer
      and the T# cannot.
 
@@ -9989,7 +10035,7 @@ compute, and drawn from what the waves exported.
      Left out, and refused by name as before: LDS accesses of 8, 16 and 64
      bits (`ds_read_u16` 14 shaders, `ds_write_b16` 9) and the other LDS
      atomics; global stores, atomics and loads of 8 or 16 bits
-     (`global_load_ushort` 2), every flat access, and `glc`, `slc` and `dlc`
+     (`global_load_ushort` 2, taken since step 142), every flat access, and `glc`, `slc` and `dlc`
      on a global load. No switch and no new hatch.
 
      **Proof:** unit tests without the game: each atomic with and without its
@@ -10912,7 +10958,7 @@ compute, and drawn from what the waves exported.
      `v_alignbyte_b32`, as the guide takes five bits of it and the two dwords
      hold eight bytes; `ds_read_i16`, `ds_read_u16_d16` and the accesses of a
      byte; and the opcodes of step 121 (6 shaders) and `global_load_ushort`
-     (2).
+     (2; step 142).
 
      **Proof:** unit tests without the game: each opcode's words against an
      assembler's, each form of DPP over the lanes with its rows, its bound and
@@ -10950,8 +10996,8 @@ compute, and drawn from what the waves exported.
      The resource may not lie at address 0, which now holds for method 19 too.
 
      The table of typed formats has 39 rows, where it had 12: each format
-     Direct3D takes for a typed buffer whose channels a wave reads in memory
-     order. Method 19 reads the same table, so its 31 refused calls over a
+     Direct3D takes for a typed buffer whose channels are of 8, 16 or 32 bits
+     in memory order. Method 19 reads the same table, so its 31 refused calls over a
      buffer that run 334 logged (formats 62, 57 and 50) are served as well.
 
      A typed read-only record keeps its element's bytes as its stride. That
@@ -10967,12 +11013,12 @@ compute, and drawn from what the waves exported.
      would have written is then not known, as for a `ComputeDescriptor`
      refusal. The refusal is by the program's code, not by a store that ran:
      Direct3D takes any descriptor in a slot whose store no wave reaches, so a
-     refusal can be wrong. So each program's first one is logged, however many
-     of its dispatches were logged before, and its line ends with the table and
-     the slot. Run 334 logged no program with one. A program whose stores are
-     not known is not refused: it is taken to write every open buffer, as
-     before. The waves of a draw stored nothing then; a vertex's may since
-     step 130, by the same rule.
+     refusal can be wrong. So each program's first ones are logged, however
+     many were logged for other reasons (step 129), and each line ends with the
+     table and the slot. Run 334 logged no program with one. A program whose
+     stores are not known is not refused: it is taken to write every open
+     buffer, as before. The waves of a draw stored nothing then; a vertex's may
+     since step 130 and a pixel's since step 138, by the same rule.
 
      **The log names each refused form once.** A method's first 256 calls are
      logged, and run 334 had used them up before its scene. A refused call of
@@ -11096,49 +11142,87 @@ compute, and drawn from what the waves exported.
      was. No switch and no new hatch: a `d16` load counts as approximate as
      before, and nothing else is.
 
-     **The shader.** An access that may meet one of these formats calls
-     `packed_lane` or `packed_typed_store` (`packed.hlsl`,
-     `packed_store.hlsl`). They have the functions that were there move the
-     element as one dword, or as integers, and make the channels from that,
-     four at once. A `buffer_load_format_*` takes its format from the
-     descriptor as it runs, so every program with one holds them and its text
-     changed; an access whose instruction names a plain format, and every
-     program without a typed access, kept theirs byte for byte. Compared in two
-     trees with a target folder each: 361 texts of 38 programs of the corpus
-     changed, every one of them with the helpers, and the texts of the other
-     12,329 pairs of a program and an entry did not. By FXC a wave's entry with
-     one `buffer_load_format_xyzw` went from 41,240 to 46,640 bytes, a pass
-     with one `buffer_store_format_x` from 40,260 to 47,204 and with one
-     `buffer_store_format_xyzw` from 71,412 to 82,340, and a store took it
-     about half as long again.
+     **The shader.** One function loads every format and one stores it,
+     `typed_lane` (`typed.hlsl`) and `typed_store` (`store.hlsl`). Each finds
+     the element, then goes over its channels, a packed element's one dword
+     counting as one, in a loop that names no channel by its number: a loop
+     that indexes a vector FXC unrolls, and the memory's regions are read by
+     four copies of its body. The values are made from the channels' bits, and
+     the bits from the values, four at once and in one way for every format
+     (`field_channels`, `fields_stored`). A store's lanes are checked and then
+     written by two turns of one loop, so its function is called once; a pixel's
+     (step 138) is checked in the case and written in its commit, by a call
+     each. A format's facts hold the bits of each channel, and a number of at most 16
+     bits is made a float by one conversion, which is exact; the rest is
+     arithmetic on integers, as before. A channel moves to and from its byte
+     by constant shifts, as before, since WARP has read wrong bits by a
+     computed one (`permuted_byte` in `prelude_rest.hlsl`); the fields of a
+     packed dword still move by computed ones, as with two conversions. No side
+     of a choice in the two files reads memory or state, and none in the text
+     of an access writes any, so the text means the same where a compiler takes
+     both.
 
-     The run compiles with DXC (step 42), which writes the helpers out at each
-     call, and there more is added. Bytes of a pass that holds nothing but
-     accesses in the descriptor's format, before this step and with it, each
-     with a function of its own:
+     These helpers and the table of the formats left the prelude, which every
+     program holds, and a program with a typed access adds them. So the text of
+     every program changed once more. The 5,780 texts of the corpus's 1,156
+     programs without a typed access lost those lines and one comment and are
+     otherwise the same, and ten of them gave the same bytes by either
+     compiler.
 
-     | accesses | before | now |
+     This step was first built with the functions of the plain formats as they
+     were and a second conversion around them, as a `buffer_load_format_*`
+     takes its format from the descriptor as it runs. Each access then paid for
+     both conversions, a channel at a time and four at once, and a store for
+     each of them twice. CPU seconds and bytes of that text and of this one by
+     FXC, under Wine, on a machine shared with other work, where one text took
+     up to twice as long from one time to the next:
+
+     | FXC | two conversions | one |
      |---|---|---|
-     | 1 `buffer_store_format_x` | 48,612 | 59,220 |
-     | 7 | 324,572 | 401,984 |
-     | 1 `buffer_store_format_xyzw` | 48,864 | 67,088 |
-     | 7 | 326,536 | 462,236 |
-     | 7 `buffer_store_format_d16_xyzw` | 368,068 | 503,776 |
-     | 1 `buffer_load_format_xyzw` | 23,924 | 30,332 |
-     | 16 | 334,632 | 445,120 |
+     | 1 `buffer_load_format_xyzw`, a wave | 12.4 s, 46,640 | 0.8 s, 22,404 |
+     | the same, a vertex | 2.4 s, 38,628 | 0.3 s, 14,636 |
+     | the same, a pixel | 2.7 s, 38,620 | 0.3 s, 14,628 |
+     | 1 `buffer_store_format_x`, a pass | 36.8 s, 47,204 | 1.0 s, 15,756 |
+     | 1 `buffer_store_format_xyzw`, a pass | 45.9 s, 82,340 | 1.3 s, 16,964 |
+     | 3, a pass | 323 s, 229,396 | 6.6 s, 35,200 |
+     | 1 `tbuffer_store_format_xy`, a wave | 9.4 s, 21,164 | 0.9 s, 9,972 |
+     | the corpus's 8 slowest that write | 817 s, 1,353,424 | 56 s, 485,176 |
 
-     DXC took about twice as long or more over 7 of the stores and over the 16
-     loads; the machine was shared, so that is rough. So seven stores came past
-     the 450 KB from which a driver's time rises faster than the size (step
-     73), and the title's programs that hold most loads, 384 KB at the most
-     then, would have grown by about a third. By step 73's rule, a case counts
-     as the text of other cases that compiles to as much: a store in the
-     descriptor's format now as 32 KiB, twice what it did, and a load in it as
-     16 KiB and not its 2 KB of text. Four such stores or eight such loads
-     share a function, and come to 68,096 and 31,120 bytes. An access whose
-     instruction names the format counts as before. What the shared form costs
-     the graphics card is not known, as step 73 says. No text of the corpus
-     changed by this.
+     The run compiles with DXC (step 42), which writes a function out at each
+     call. Bytes and CPU seconds of a pass that holds nothing but accesses in
+     the descriptor's format, each with a function of its own, with the bytes
+     from before this step, all as HLSL 2021, which the run was told until
+     step 137:
+
+     | DXC | before | two conversions | one |
+     |---|---|---|---|
+     | 1 `buffer_store_format_x` | 48,612 | 59,220, 0.5 s | 13,780, 0.1 s |
+     | 7 | 324,572 | 401,960, 12.8 s | 67,820, 0.7 s |
+     | 1 `buffer_store_format_xyzw` | 48,864 | 67,088, 0.4 s | 16,612, 0.1 s |
+     | 7 | 326,536 | 462,148, 5.5 s | 87,684, 0.4 s |
+     | 7 `_d16_xyzw` | 368,068 | 503,732, 6.5 s | 106,896, 0.5 s |
+     | 1 `buffer_load_format_xyzw` | 23,924 | 30,332, 0.1 s | 14,784, 0.1 s |
+     | 16 | 334,632 | 444,916, 5.8 s | 164,432, 0.9 s |
+
+     Told to read HLSL 2018, which takes both sides of a choice, and not 2021,
+     DXC took 2.7 s over the 7 `buffer_store_format_xyzw` of two conversions
+     and 0.3 s over those of one, 339,608 and 67,912 bytes. With step 137's one
+     loop over the regions as well, 7 of them come to some 66 KB, one to 14,
+     and 7 `buffer_load_format_xyzw` to 57.
+
+     By step 73's rule, a case counts as the text of other cases that compiles
+     to as much. A typed access now compiles to as much as 3 to 5 KB of them,
+     but counts as it did with two conversions: a load in the descriptor's
+     format and a store in the instruction's as 16 KiB, and a store in the
+     descriptor's as twice that. So eight of either of the first share a
+     function in whole waves, and four of the last, which still compiles in far
+     less time. Over four `buffer_store_format_xyzw` that share FXC took 1.4 s,
+     and DXC 0.06 s for 17,172 bytes; with a function each FXC took 11.7 s, and
+     DXC 0.21 s for 51,644 bytes. In a vertex's or pixel's lane each counts as
+     its text: step 137's bound there stands for the code that the text comes
+     to, and sharing costs a lane indexed temporaries. What the shared form
+     costs the graphics card is not known, as step 73 says, nor is what a loop
+     over the channels costs it against four copies of the loop's body.
 
      **Proof:** unit tests without the game check each of the 24 formats, its
      channels' order and widths against the name the disassembler prints for
@@ -11150,29 +11234,57 @@ compute, and drawn from what the waves exported.
      (each new format's number kind, each packed one's order, each scaled one's
      width; 11 bits read as 10 and 10 as 11; the signs; subnormals, infinity
      and NaN; the select of 1; the alignment; the `d16` refusal; the store's
-     exactness), 10 in which text an access gets, and 43 in the shader's
-     helpers, run on the graphics adapter below. A review then found three
-     rules that no test saw, and each was seen failing since: the select of 1
-     for `USCALED` by itself, in the interpreter and in the shader; the
-     shader's refusal to store -0.0 as 0; and the order of the channels' bits
-     in a format's facts. So were the three of what a typed access counts as:
-     the load, the store, and the store counted twice.
+     exactness), and 108 in the shader's helpers and their calls as they are
+     now, run on the graphics adapter below. One more, the rounding of a stored
+     quotient, no test can see: of every quotient of 16 bits or fewer the
+     product is the whole number already, and no other value is stored. A
+     review then found three rules that no test saw, and each was seen failing
+     since: the select of 1 for `USCALED` by itself, in the interpreter and in
+     the shader; the shader's refusal to store -0.0 as 0; and the order of the
+     channels' bits in a format's facts. So were the three of what a typed
+     access counts as: the load, the store, the store counted twice, and none
+     of them in a lane. So was, with the learned commits of step 123, that a
+     typed load reports the address it was not given and none past its buffer's
+     bound.
 
      39 programs went into the corpus that compares the shaders with the
      interpreter: 20 that load and 19 that store. Under Wine, over vkd3d-proton
-     on a software Vulkan adapter, its 1,024 programs, compiled by FXC, leave
+     on a software Vulkan adapter, its 1,024 programs on this step's own
+     branch, before the join with the steps after it, compiled by FXC, leave
      each wave as the interpreter does, and the 82 that write the memory too;
      so do the 39 compiled by DXC. Two of the 39 were changed after that, for
      the review's first two rules, and run again, with the parts of the corpus
      that hold them; eight loads that share a function were run there by FXC.
+
+     That was with two conversions. With one, every value of a channel of 16
+     bits or fewer, and some 4,000 of one of 32, was loaded there in each of
+     the 63 formats, and what each gives was stored, with the floats next to
+     it, its negative and others: 5,774,480 loads and 24,540,968 stores of a
+     channel, by FXC and by DXC, each as the interpreter has it. The corpus's
+     115 programs with a typed access, the 49 of them that write with memory to
+     write too, leave each wave and the memory as the interpreter does, by FXC
+     and by DXC told to read HLSL 2021 and then 2018. Eight of them are new: no
+     program had shown the refusals of a channel not given before one that is,
+     of an element past its stride or a raw bound, of a NaN before a channel
+     not given and of an SGPR offset that leaves the range, nor an offset of 4
+     GiB by each range check, nor that an unaligned element past its range is
+     refused for the range. One more stopped at its third store of six, whose
+     SGPR offset was a constant, and now goes through them all. The whole
+     corpus passes there by FXC as well; the parts of it that take longest took
+     115 s at the most with no shader compiled before. All of it passes on WARP
+     in Windows CI too, where no part that writes is among the slowest tests.
+
      As the corpus grew and FXC takes longer over it, its tests went from 8
      parts to 12 (16 since the join with the steps after this one), and those
-     of the programs that write from 24 to 40. By the
-     compile times measured here, on a machine shared with other work, the
-     longest of them takes no longer than the longest did before; whether each
-     stays inside CI's 300 s is not seen. Those tests are written for WARP and
-     not yet run on it, and nothing here was run on a real card. Not run in the
-     game.
+     of the programs that write from 24 to 40 (60 since that join, as one of
+     the 40 took 252 s of CI's 300 with no shader compiled before). With the
+     two conversions they pass on WARP in Windows CI. Part 7 of the 16 first
+     ran into CI's 300 s there, with no shader compiled before: the new
+     programs had moved two of step 121's into it that summed fourteen pairs of
+     doubles each, and FXC's time grows with the square of the sums in a
+     program. They are now programs of two pairs. With one conversion FXC takes
+     less and the parts stay as many. Nothing here was run on a real card. Not
+     run in the game.
 
      **To read from the next run:** no stop should say `a typed buffer format
      other than`. `a typed buffer format the vendor's RDNA 2 table does not
@@ -11182,7 +11294,7 @@ compute, and drawn from what the waves exported.
      format does not hold exactly` mean that the title needs a rule that was
      read nowhere. Read how long the compute pipelines take to make, and the
      largest of them, against the run before: this step makes each typed access
-     in the descriptor's format larger, and more programs share functions.
+     smaller, and the loads in the descriptor's format share functions too.
 
 120. Built, the image reads that steps 84 to 114 left out and run 82's survey
      holds, all in compute shaders: `image_gather4_lz_o` (55 times in 6
@@ -11242,7 +11354,7 @@ compute, and drawn from what the waves exported.
      Left out, and refused by name as before: every other operation of
      doubles, an output modifier or a clamp of these, a packed shift with a
      clamp or of an inline float, the other packed integer opcodes, and
-     `global_load_ushort`.
+     `global_load_ushort` (step 142).
 
      **Proof:** unit tests without the game: each instruction's words against
      an assembler's; the interpreter's sum of 50,000 pairs of doubles against
@@ -11525,7 +11637,7 @@ compute, and drawn from what the waves exported.
      established, and the host follows nothing there.
 
      Left out, and refused by name: a pixel program's buffer writes, in at most
-     6 of those shaders; an image atomic that returns; an image one program
+     6 of those shaders (run since step 138); an image atomic that returns; an image one program
      both reads and writes, of which a pixel's reads run, as before; a write
      while a helper lane is active; every write of a vertex or mesh program; a
      rectangle list whose pixels write an image, in wireframe, with
@@ -11562,6 +11674,105 @@ compute, and drawn from what the waves exported.
      discards, gives its depth or writes an image, which would settle it; the
      count of the stop `a memory write by lanes while a lane the wave does not
      hold is active`; and how many draws are refused for having no target.
+
+125. Built, a barrier state for each mip, slice and plane of a texture. The
+     host kept one state for a whole texture, so it refused every barrier
+     record on part of one (`Unresolved::Range`) and left the whole texture out
+     of step. Run 334 refused 99,678 records so and left 244 textures out of
+     step for it: 208 depth arrays of three or six slices, the main depth,
+     whose depth and stencil planes are moved apart, three colour chains of 12
+     mips and others. It also refused 69,811 draws because a target was out of
+     step. How many of them were for these textures the log does not say.
+
+     A record names a run of mips, of slices and of planes, or one subresource
+     by its number, or all of them, as Direct3D's own record does. To know
+     which numbers those are, the host writes the texture's counts of mips,
+     slices and planes into the padding of the record it copies. Each
+     subresource then has a state of its own in the two places that had one for
+     a resource: the headless list of what is out of step (`Stale`) and the
+     host textures' states (`DrawResolver`). A refused record leaves out of
+     step only what it names, and a draw or a clear asks only for the mip,
+     slices and planes of its target, a depth clear only for the planes it
+     clears. The host makes one barrier of the whole texture where every
+     subresource moves alike, and else one for each that moves. A shader's
+     image is given when each level and slice its T# names is in the state the
+     program needs; its log line names the first that is not.
+
+     A record that took a texture back to the layout it had before a refused
+     one used to put it back in step with the host unasked, as if the host's
+     were in that layout. A subresource that no record had named before need
+     not be: it starts where its texture's first use needs it. So that record
+     too is now made from the state the host holds, and moves only what is not
+     in the one it wants.
+
+     The title moves the slices of an array apart before the first draw has the
+     host make the texture, and Direct3D makes a texture in one state. So it is
+     made in the state its first use needs, and the moves of the other
+     subresources are owed: they are recorded before anything else in the next
+     host list (`Resolve::owed`).
+
+     **What stays refused:** a range past the texture's end or of nothing, by
+     `Range`; a layout with no host state, a depth texture into unordered
+     access, and a texture whose format the host makes without it, each now for
+     the subresources named alone; and a record for other counts than the
+     host's texture has, by `Resource`. A record refused by `Range` may have
+     meant any subresource, so it leaves the whole texture out of step, in a
+     layout not known, which the log prints as 0xffffffff, until a later record
+     moves it. No new switch and no new hatch: `BarrierFromHostState` also
+     counts a partial record now, and one back to the layout before a refused
+     one.
+
+     **Limits.** The layout the title makes a resource in is not known where
+     the host makes its texture, so a subresource that no record named starts
+     in the state of the texture's first use. A shader that reads it in another
+     state is refused, and so is a copy from or onto it. A draw to it is right
+     unless a store, or a copy since step 128, had the texture made first: then
+     it starts in unordered access or as a copy's destination, and nothing
+     checks a target's state. None of run 334's textures is known to be used
+     so; three could be by their flags, and no copy it logged is known to go
+     onto a target. A record into unordered access still marks the
+     whole texture as not written, so reads of a chain made level by level may
+     be counted as a placeholder's too often. A group of 1,024 records (run
+     183) is still 1,024 calls to the host. The planes of video formats are not
+     counted. A resource with host textures of two descriptions or kinds takes
+     no record, as before, and now stays out of step from the first refused
+     one on, so no draw into it is made after that. Run 334's log shows no
+     resource with a second texture.
+
+     **Proof:** unit tested without the game: the counts, the three forms of a
+     range and its ends, the one barrier or several, and for each rule of
+     `Stale` that it holds for the subresources named and no others. On a
+     software adapter in a container: down a chain each draw reads the mip
+     level the draw before it drew, and each dispatch the one the dispatch
+     before it stored; one slice of a depth array is drawn while another is
+     read; a draw writes the stencil plane while its pixels read the depth
+     plane; after a record of the whole every level is read; what a texture is
+     owed is recorded in the next list and before a read-back; a record for
+     other counts is refused; a resource of two textures has no state and
+     takes none; a slice that no record had named is moved from where its
+     texture started; and only the levels and the slices a T# names are asked,
+     every face of a cube's. Each was seen
+     failing with its rule taken out, the draws and dispatches with every
+     partial record refused as before. No such adapter shows a wrong state: it
+     draws the same pixels. That each host barrier names the right subresource
+     and the state it is in, and that a copy out of a texture moves only the
+     subresource it copies, is left to one test with Direct3D's debug layer,
+     `records_on_parts_give_no_message_of_the_debug_layer`. It needs the
+     Graphics Tools of a Windows machine, is ignored by default and was not
+     run: run it there before this step is called proven. The other tests pass
+     on WARP in Windows CI. Not run in the game or on a real card.
+
+     **To read from the next run:** `Range` among the refused records, which
+     should be 0. If it is not, the out-of-step lines now end with the range's
+     six words and the texture's counts, and show a form not taken here. The
+     records made should rise by 143 a frame at least and the draws refused for
+     `Barrier` fall among the draws not refused `Marked`: steps 81 and 126 let
+     draws reach this check that a mark refused before, so the count by itself
+     may rise. The records refused for it, 526,620 in run 334, should fall
+     and `BarrierFromHostState` rise, as one back to the layout before a
+     refused one moves from the first count to the second. Then whether the 208
+     depth arrays get host textures, and any line `its texture is in state`,
+     with its level and slice: a state this step has wrong would show there.
 
 126. Built, the title's occlusion queries: list slots 28, `BeginQuery`, 29,
      `EndQuery`, and 30, `ResolveQueryData`, the PC's slots 52 to 54. None was
@@ -11600,13 +11811,14 @@ compute, and drawn from what the waves exported.
 
      A count the host does not know is written as 0xffffffff, the title's own
      value for no result, and counted by `Hatch::QueryResultUnknown`, one a
-     result: a draw of the query was refused; an indirect count in it may be
-     old (below); the list was marked before the query's end; the query was not
-     ended, or begun twice; its list was never executed; or the host had no
-     query left, which is logged once, or refused the execute. A GPU that fails
-     after it took the execute leaves the counts not known too, which the log
-     says and no hatch counts: nothing is replayed after it. That the callbacks'
-     skip leaves the object shown is inferred, not seen in a run.
+     result: a draw of the query was refused, or reached a shader stop (step
+     136); an indirect count in it may be old (below); the list was marked
+     before the query's end; the query was not ended, or begun twice; its list
+     was never executed; or the host had no query left, which is logged once,
+     or refused the execute. A GPU that fails after it took the execute leaves
+     the counts not known too, which the log says and no hatch counts: nothing
+     is replayed after it. That the callbacks' skip leaves the object shown is
+     inferred, not seen in a run.
 
      An indirect mesh dispatch whose count reads 0 draws nothing and is not
      refused, but that 0 may be an old one: run 334 read 983,632 mesh counts
@@ -11626,13 +11838,12 @@ compute, and drawn from what the waves exported.
 
      What a count is not: a draw made over contents the host does not carry
      counts as it is (`Hatch::PlaceholderTexture`, which every made draw counts
-     today); and a draw whose shader stops counts only
-     what it drew (`Hatch::ShaderStopped`), so a query over a vertex program
-     that stops can still read 0. Nor is an indirect count doubted that a
-     refused draw, or a vertex that stopped, was to store: nothing marks what
-     such a store would have written (step 130, "Not followed"), so an old
-     count is read as good, and a query over the mesh dispatch of an old 0 that
-     a barrier ordered is a known 0.
+     today). A draw whose shader stops leaves its query not known since step
+     136. But an indirect count is not doubted that a refused draw, or a vertex
+     or a pixel that stopped, was to store: nothing marks what such a store
+     would have written (step 130, "Not followed"), so an old count is read as good, and a
+     query over the mesh dispatch of an old 0 that a barrier ordered is a known
+     0.
 
      **Proof:** unit tested without the game: which heaps, queries and ranges
      are taken; the sum over cut lists; overlapping queries; each way a count
@@ -11650,12 +11861,12 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** no `Marked by list slot` entry for 28, 29
      or 30, and which slot marks these lists next; the `query resolve` lines,
-     which say how many results were counted, how many of those are 0 and the
-     most samples; and `QueryResultUnknown`, which falls as more of the
-     queries' draws are made. If nearly every counted result is 0 while the
-     scene's draws are made, the queries' own draws are wrong: look first at
-     their shaders' stops, and at the lines `what its vertices store to is not
-     given` (step 130).
+     which say how many results were counted, how many of those are 0, the
+     most samples, and how many were not known for a shader stop (step 136);
+     and `QueryResultUnknown`, which falls as more of the queries' draws are
+     made and fewer of them stop. If nearly every counted result is 0 while
+     the scene's draws are made, the queries' own draws are wrong, and not for
+     a stop.
 
 127. Built, a dispatch is given a region for each held commit that a buffer its
      table slots name runs through, as a draw is since steps 86 and 93.
@@ -11734,9 +11945,216 @@ compute, and drawn from what the waves exported.
      past the regions given for it` line, with its reason; the `Memory`
      refusals of those programs, about 497 a frame in run 334 (the total may
      hide the fall: a program that steps 131 to 133 no longer refuse may be
-     refused `Memory` next); the count of list splits, 4 in run 334, which step
-     123 may raise too; the pool chunks kept as `GPU-written`, 65 in run 334,
-     and `ShaderStopped`, which the storing draws of step 130 may raise too.
+     refused `Memory` next); the count of list splits, 4 in run 334, which steps
+     123 and 125 may raise too; the pool chunks kept as `GPU-written`, 65 in
+     run 334, and `ShaderStopped`, which the storing draws of step 130 may
+     raise too.
+
+128. Built, the title's copies between textures: list slots 86,
+     `CopyResource`, and 85, `CopyTextureRegion`, the PC's slots 17 and 16.
+     Neither was served, so each call marked its list. At the end of run 334
+     slot 86 was the mark of 9,354 refused draws and 1,145 dispatches, and
+     slot 85 of 99 and 1,115. What they copied was lost too, and no count
+     said so.
+
+     Run 334 logged 8 calls of each, and runs 327, 329 and 330 the same ones.
+     Slot 86 copies a whole resource: three render targets of 2560x1440, one
+     level, formats 0x1d, 0x1c and 0x1c, each onto a texture last seen in the
+     shader read layout, and, three times to and fro, two textures of which
+     one is 256x256 in format 0x2a. Slot 85 copies subresources 0 to 7 of one
+     texture onto the same of another, each whole. The log does not say what
+     the destinations are, nor the textures of two more slot 86 calls, nor
+     which barriers stand around any of them.
+
+     The rule: a copy into a texture is made in command order between the
+     host's own textures, `CopyResource` for all of it and
+     `CopyTextureRegion` for one subresource. The list keeps what both
+     resources are, as it does for a target. Nothing is moved for the copy:
+     each subresource it copies from must be in the copy source state (layout
+     7, or the read layout 0x13, which has it) and each it copies onto in the
+     copy destination state (layout 8), where the title's own barriers put
+     them (step 125 keeps a state for each). Where the others are does not
+     matter, so a copy of one level is made while another is a target, and
+     one from a slice of a texture onto another slice of the same.
+
+     The destination's texture is made when it has none. The source's is not:
+     nothing the host made wrote it, so the host holds none of its texels. The
+     title's memory may, where the title laid the texture there itself (steps
+     89 and 139), but no copy is made from there. What is known of the texels
+     goes with them: each level of the destination is then written if the
+     source's was, and otherwise a placeholder's, also where a draw had
+     written it before. None is written where the title viewed the source's
+     address itself (method 70) since the host last wrote there: the copy takes
+     the host's texels, and the title's own may stand there (step 139). A T# at
+     the destination's address means the destination from then on, until
+     something else comes there (step 139).
+
+     Refused by name, and logged with the size and format of both: a box, an
+     offset or rows in a buffer; two resources that differ in dimension, in
+     samples or in the size of what is copied; formats of two families; a
+     depth texture with another, or one subresource of one; a texture, or a
+     subresource of one, onto itself; a subresource out of range or of a
+     second plane (all `Unresolved::CopyForm`); a source with no host texture
+     (`CopySource`, or `CopySourceAtAddress` where the title viewed the
+     source's address with no resource object, by method 70, so that its
+     texels are likely the bytes there); a subresource copied from or onto
+     that is out of step or in another state (`Barrier`); and a copy after a
+     mark (`Marked`), as the lost call may have written its source.
+
+     A refused copy does not mark its list. It sets no state, so the work
+     after it is right but for what reads the destination, and that is taken
+     as not written, so a draw or dispatch that samples it counts
+     `Hatch::PlaceholderTexture`. That holds too where the title made no view
+     of the destination and viewed its memory by the address alone: a T# there
+     is given the destination, not the older bytes, until the title views the
+     address again. From then on it is given those bytes, which lack the copy,
+     and the read still counts (step 139). As every made draw counts that one
+     today, the copy itself counts `Hatch::CopySkipped`, in a list that is
+     reset unexecuted too. A copy into a buffer, or to or from what is no live
+     resource, still marks: nothing else would say that its bytes are missing.
+     No switch.
+
+     Slot 85's source in run 334 has a barrier that names a part of it. Step
+     125 applies it, so those copies should be made. What stays: a clear does
+     not count as a write, so a copy of a texture only cleared is taken as a
+     placeholder's; and a copy whose source's texels lie in title memory alone
+     is refused, and they are lost to its destination.
+
+     **Proof:** unit tested without the game: which calls are recorded and
+     which mark; the offset, box and location forms; each refusal above and
+     the order of those replay gives; the levels a copy names, of arrays and
+     3D textures too, and the subresources, of both planes of a depth texture;
+     that only those it copies must be in step; which copies get a line in the
+     log and what it says; and the counts, a reset's among them. On a software
+     adapter in a container: a whole copy of two levels, a copy of one level
+     into a smaller texture and the texels of both read back; one of a level
+     and one of a slice onto another of its texture, while the rest is in
+     other states, and their texels; the states, and that what the destination
+     is owed is recorded before the copy; the levels written and not, also
+     after a view of the source's address; unordered access for a destination
+     made by a copy, where the title allows it; the texture an address means,
+     after a refused copy too, of one slice and of an array; and the two
+     reasons for a source with no host texture.
+     Each of these was seen failing with its rule taken out. Not tested: the
+     log's totals by reason. The same tests pass on WARP in Windows CI. Not run
+     in the game or on a real card.
+
+     **To read from the next run:** the `Marked by list slot` entries for 85
+     and 86: one that remains is a copy into a buffer, or to or from what is
+     no live resource, as the log does not say what two of slot 86's calls
+     copy. The `a texture copy made` and `a texture copy refused as` lines
+     give two textures once for each thing that became of a copy between them,
+     not once a level, up to 64 lines for each slot, with what both are, and
+     so settle whether the destinations are of the source's size. One refused
+     as `Barrier` gives the states of what is copied on each side, where a copy
+     needs ones with 0x800 in them for its source and 0x400 for its
+     destination: so it says in which layout the title copies, if not in 7 and
+     8. One refused as `CopySourceAtAddress` says that a copy's source has to
+     be loaded from title memory. A texture out of step has a line of its own.
+     And `texture copies refused so far`, by reason.
+
+129. Built, what the log says of refused work in a first scene run. Several
+     bounded lines of run 334 were used up before its scene or early in it, so
+     that a run would not say what to build next. Only the log changes: what is
+     made and what is refused, and every hatch count, are as before.
+
+     **Dispatches.** Each program's first eight refused dispatches were logged,
+     whatever the reason. 944 of 982 programs used all eight up, 209 of them
+     only on a pipeline still compiling, and the 23 programs with a `Memory`
+     refusal have no line of such a dispatch. The eight are now of each program
+     and reason, so step 118's rule of its own for `ComputeStoreReadOnly` is
+     gone. The queue still reads tables for the lines by program alone, as it
+     cannot know the reason yet. The tables of every dispatch that is not after
+     a mark are read anyway (step 18), so the line of a later reason lacks them
+     only after a mark. It may say that its buffers were not checked.
+
+     **Draws refused before the host is asked.** Run 334 refused 2,097,154
+     draws. The host names the ones it refuses. One refused after a mark, for a
+     stale count, for its state or for a target out of step was only counted.
+     Replay now shows each to the host (`Host::refused_draw`), which logs it
+     once for each description, reason and set of targets (`FirstDraws`), a
+     target by its resource, mip and first slice. The line has the targets'
+     formats and sizes and the mips and slices drawn to (`slices 2+1` is one
+     from slice 2 on), with `no view` for one bound without a view, the call,
+     and after a mark every list slot that marked before it. `State` stands for eight gaps, so the
+     line names the one found, such as a sample mask with its value. Each of
+     the 105 shadow pipelines may draw into 208 maps, so only the first four
+     sets of a description and reason are logged, and 4,096 lines a run.
+
+     **Marks.** A recording kept its first mark only, so the totals named one
+     slot for a list with several. It now keeps the first mark of each slot,
+     and a refused draw, dispatch or texture copy counts at every slot that
+     marked before it.
+     The counts of `Marked by list slot` may so add up to more than the
+     refusals: a slot's count is the work that waits for it, perhaps among
+     others.
+
+     **Indirect mesh draws and unknown writers.** The 32 lines of the first
+     went to four draws of each arguments buffer, 20 of them to draws that were
+     read and made, and 12 lines named five descriptions. Now the first refused
+     one of each description is logged, 256 a run. The queue reads the tables
+     before it is known which draws are refused, so it reads those of the first
+     four of each description that may be. A line has no tables when four such
+     draws of its description came before it. How often is not known: of run
+     334's draws that were read, the log names the first 32, of three
+     descriptions, and none of those is among the five refused. An unknown
+     writer was already logged once for each program and reason, but the 256
+     lines were used up about 4,000 lines into the scene, with 467 programs
+     still to come. The bound is now 1,024.
+
+     **Stops.** A stop for a modifier, an operand or the form of an image
+     instruction now has the instruction's words after its text, in the line of
+     a wave that stopped and in the line of an entry, which shows the first
+     such instruction of each name. The text has no name for some bits: a
+     `v_permlanex16_b32` refused for one of op_sel's two high bits reads as one
+     that is served. A pointer load stops a wave whose pointer is not a
+     canonical address. That was named `operand not modelled`, as a form is, in
+     the line of every entry with a served load. It now has a reason of its
+     own (`LOAD_POINTER`), and such a load shows its name and count alone.
+
+     **Left out.** What a refused or partial barrier names is in the lines of
+     step 125, which keeps a state by subresource. No lines were added for
+     a list's marks: each list slot already has eight of its own, and the 64
+     that run 334 used up early are of buffers marked GPU-written, not of
+     lists. No switch and no new hatch.
+
+     Run 334 would have had about 1,500 to 3,500 more lines, of 394,762, by a
+     count of its programs, descriptions and reasons. That is a guess. The
+     bounds allow about 8,700: 4,096 of draws, 244 more of mesh draws, 768 more
+     of unknown writers, and about 3,600 of dispatches if each of the 372
+     programs that used their eight up on stale counts met one more reason. The
+     dispatches have no bound for a run, as before, only the eight.
+
+     **Proof:** unit tested without the game: a program's first eight of one
+     reason, then of the next; a recording with three marks at two slots;
+     draws, a mesh draw and a direct and an indirect dispatch counted at each
+     slot before them and not at one after; the line of a draw refused at each
+     place replay refuses one, with a colour and a depth target without a view
+     and with the gap of each kind of draw refused for its state, and no line
+     of one that is made or that the host refuses; one line for each
+     description, reason, set of colour targets and depth target, none past
+     four sets and none past the bound of a run; the first refused mesh draw of
+     each description after one that was made, and the bound of a run; the
+     tables the queue reads for the first four; the words of a modifier's and
+     an operand's stop in the interpreter; and the line of an entry with two
+     permlanes, an image sample of another form, and a served pointer load and
+     an opcode that is not served, which have no words. Each rule was taken out
+     in turn and a test seen failing. The change of the 256 to 1,024 has no
+     test. The graphics tests of the resolver ran on a software adapter in a
+     container, with FXC and DXC, and the new line of a refused mesh draw was
+     read in the output of one; no test checks what the host prints. To look a
+     refused draw up took 0.1 to 0.3 microseconds there with one target, and
+     0.6 with six colour targets and a depth target, on a busy machine. Run 334
+     refused about 2,500 such draws a frame late in the run, so this costs a
+     frame up to 1.4 ms until a run's 4,096 lines are used up. The same tests
+     pass on WARP in Windows CI. Not run in the game.
+
+     **To read from the next run:** `a draw refused before the host`, by
+     reason: which passes wait for a mark, a barrier or a count, and which
+     list slots stand before the scene's draws; `a dispatch refused as Memory`
+     and the other reasons that come after `PipelineCompiling`; the words of
+     each `v_permlanex16_b32` and image instruction in a `stops at:` line; and
+     the number of lines in all.
 
 130. Built, the buffer stores of vertex programs. Run 334 made no host
      pipeline for 449 descriptions whose pixel reads an attribute the vertex
@@ -11749,9 +12167,10 @@ compute, and drawn from what the waves exported.
      (`container::vertex_entry`, `LaneLaunch::stores`), so the text of every
      other entry is the same as before. That form reads eight regions whatever
      its rows name (step 93), and may write one of them, which its launch block
-     names after all else but the images (`give_written`). It writes that one
-     through a buffer of its own (u1), and reads it through the same buffer, so
-     a vertex loads back what it stored (`regions_stored.hlsl`). An address is
+     names after its regions (`give_written`). It writes that one
+     through a buffer of its own (u8; u1 before step 138), and reads it through the same buffer, so
+     a vertex loads back what it stored (`regions_stored.hlsl`, a part of
+     `region_load` since step 137). An address is
      answered by the same region as in a load; when that is not the region it
      may write, the store stops by name. Only stores of whole dwords run
      (`store::VERTEX_WRITE`).
@@ -11761,9 +12180,10 @@ compute, and drawn from what the waves exported.
      works it out for each draw (`resolve::written_base`), also through a buffer
      the draw's rows name, opens the commit that holds it to write, and gives
      the draw that region before those of the buffers its rows name, as the
-     regions may run out. The buffers based below 4 GiB alone come first, each
-     of which may take several regions (step 127): if they fill the eight, the
-     vertices are given none to store to. It is opened as a
+     regions may run out. The buffers based below 4 GiB alone come first, and
+     since step 141 the vertex buffers of a draw that fetches from several,
+     each of which may take several regions (step 127): if they fill the eight,
+     the vertices are given none to store to. It is opened as a
      second buffer over the same heap (`TitleMemory::writer`), because the draw
      may read the region too, in its other stages or as its index buffer, and
      one Direct3D resource cannot be in both states. Each storing draw waits
@@ -11779,7 +12199,7 @@ compute, and drawn from what the waves exported.
      account of who wrote an argument still knows dispatches alone, so it is
      the host that waits (`Recorder::read_argument`).
 
-     **One assumption**, counted by `Hatch::VertexStoreAssumed` for each made
+     **One assumption**, counted by `Hatch::DrawStoreAssumed` for each made
      draw given a region. A host runs a vertex as often as it likes and in any
      order, as the console may in its own way, so a store that is not of a
      value the vertex alone makes may leave something else. And which bytes the
@@ -11795,9 +12215,10 @@ compute, and drawn from what the waves exported.
      regions (steps 86 and 93), one whose tables, or a buffer its rows name
      below 4 GiB, cannot be given is refused whole, for its memory, also when
      none of its vertices reaches the store. Not followed: what a refused draw
-     or a stopped vertex would have stored; the tables and T#s the host reads
-     as it replays, which are read before a storing draw of the same execute
-     has run; and an argument stored through one view of a pool page and read
+     or a stopped vertex, or since step 138 a stopped pixel, would have stored;
+     the tables, the T#s and the bytes of a texture at an address (step 139)
+     that the host reads as it replays, which are read before a storing draw of
+     the same execute has run; and an argument stored through one view of a pool page and read
      through another, as with a dispatch's. The survey (§10) still lists the
      store among what stops a vertex program, and the draw's entry line says
      `stores`, or why the store was not followed.
@@ -11820,7 +12241,7 @@ compute, and drawn from what the waves exported.
      barriers around a storing draw, which no software adapter needs. The same
      tests pass on WARP in Windows CI. Not run in the game or on a real card.
 
-     **To read from the next run:** the count of `VertexStoreAssumed`; the
+     **To read from the next run:** the count of `DrawStoreAssumed`; the
      lines `what its vertices store to is not given`, by reason; the draw
      entries' `store not followed`; how many of the 449 descriptions still get
      no host pipeline; and whether `IndirectFlush` rises with no dispatch
@@ -11875,7 +12296,7 @@ compute, and drawn from what the waves exported.
      of a cube that takes its level from its quad (`image_sample`,
      `image_sample_b`), as two lanes may be on two faces; a store through a
      cube's T#; a 1D array's and a multisampled view; a cube viewed at an
-     address (method 70).
+     address (method 70; until step 139).
 
      **Proof:** unit tests without the game: the T#'s dwords against the
      array's, of one cube, of two, and of one that starts at a later face;
@@ -11998,7 +12419,7 @@ compute, and drawn from what the waves exported.
      than 0, is looked up in the list as a wide compute entry does it, in ten
      halving steps, and read through a table of raw views. For a stage that
      learns the host looks there too for the T# of an image, and for the V#
-     its vertices store through.
+     it stores through.
 
      Any other load stops the wave, and its entry reports the address after
      its stop slots, as a wide compute entry does; the compute entry of a mesh
@@ -12036,9 +12457,9 @@ compute, and drawn from what the waves exported.
      every stage: 33 dwords for a wide draw, 26 for a mesh draw's waves.
 
      What the table holds is read alone. A draw writes title memory only
-     through the region its vertices store to (step 130). It is ordered with
+     through the region it stores to (steps 130 and 138). It is ordered with
      the draws around it, and a load of the same draw beside that store is
-     what `VertexStoreAssumed` counts. A later dispatch that writes a commit
+     what `DrawStoreAssumed` counts. A later dispatch that writes a commit
      the draws read splits the list first, as for a draw's regions. The title
      maps one page of its pool at many addresses, each a resource of its own
      here, so a dispatch's barriers now come between two aliasing barriers of
@@ -12058,8 +12479,8 @@ compute, and drawn from what the waves exported.
      committed pages there since.
 
      **What stays refused:** an address with a high half of 0; one in no held
-     commit; a load not dword-aligned; a store or an atomic of a vertex
-     program into a learned commit, other than the one region of step 130; and
+     commit; a load not dword-aligned; a draw's store into a learned commit
+     that is not its one region of steps 130 and 138; and
      the loads of an entry without a heap row, of a narrow entry, and of one
      FXC compiled, which has no table. The first draw that meets a new commit
      still stops. A wave names one address a stop, so a mesh that walks
@@ -12102,8 +12523,8 @@ compute, and drawn from what the waves exported.
      when taken out, but the two barriers round a dispatch, which that adapter
      does not need. In those runs, and in no other, each region is read before
      the test of it, as that adapter reads an address all lanes share also in
-     a branch that no lane took. Not run on WARP, in the game or on a real
-     card.
+     a branch that no lane took. The seven tests passed on WARP too, in 1.5 to
+     4.7 s each. Not run in the game or on a real card.
 
      **To read from the next run:** the line above, where `replaced` and the
      commits left out should stay 0 and `learned` go level after the first
@@ -12132,3 +12553,441 @@ compute, and drawn from what the waves exported.
 
      **To read from the next run:** no line `rows name ..., past the 512 slots
      read of a table`, and what stops programs 1040, 1042 and 1043 next.
+
+136. Built, a count of the title's occlusion queries (step 126) is not known
+     when a draw of the query reached a shader stop. Until now it was the
+     samples that were drawn. A draw whose vertices stop draws nothing, or too
+     little, so its query read a known 0, and the title hides an object whose
+     count is 0 and leaves one with no result shown (both inferred in step
+     126): our fault hid the object. Step 130 made one case of it that was not
+     there before: a vertex program that stores, given no region to store to,
+     was refused, so its query was not known; now the draw is made, every
+     vertex that reaches the store stops, and its query read a known 0. No run
+     has counted a query yet, as run 334 served none; it counted 33,536 stop
+     reasons reached (`Hatch::ShaderStopped`), by draws and dispatches
+     together.
+
+     **The rule.** A result is not known, and written as 0xffffffff, when any
+     draw or mesh dispatch its query counts reached a stop, in any stage: a
+     vertex or a mesh group that stops leaves triangles out, and a pixel that
+     stops writes nothing and is not counted. It is not known either when the
+     resolver cannot say whether a draw stopped. A query whose draws reached no
+     stop keeps its exact count, also over a store through a V# of zeros, a
+     buffer of no bytes, for which no region is given and no vertex stops.
+
+     **How it is known.** The counters of a draw's stops are read on the CPU
+     after the GPU has run it, in two places that race: the thread that writes
+     the results, and the settle of the execute, which then frees the counters'
+     space for the next draws. So each host query keeps where the counters of
+     its draws are (`queries::Part`), and whether one of them stopped is read
+     once, by whichever asks first, and kept. The settle asks for every host
+     query its execute began before it frees the space, also as a later execute
+     may resolve the query, and waits if the other thread is reading just then.
+     To read a stop the other thread takes the resolver's lock, never the
+     replayer's, which the settle holds. A wait inside an execute frees
+     nothing. A draw outside every query does nothing more than before.
+
+     **The count.** A result not known for a stop is counted by
+     `Hatch::QueryResultUnknown` once, when its execute is settled, and
+     reported by the next execute, or by its own when that leaves the GPU
+     nothing to run, as the stops are (`StopsRead::query_results`); one known
+     to have no count when it is recorded is counted there as before, and not
+     again. The `query resolve` line says how many of its results were not
+     known for a stop. No switch, and no new hatch.
+
+     **What stays:** an indirect count that a refused draw, or a vertex or a
+     pixel that stopped, was to store is not doubted for a query over its mesh
+     dispatch, as step 126 says. And a draw that stops in a pixel or a triangle the query
+     would not have counted leaves it not known too.
+
+     **Proof:** unit tests without the game: a sum with a stop in any of its
+     parts; which parts each draw is told to, over cut lists and where queries
+     overlap; the sum of what settles say and its hatch; and the line. On a
+     software adapter in a container, with FXC: a draw whose vertices stop for
+     a buffer in no held commit, and one whose pixels do, each with its count
+     not known and counted once, where the same draw with its buffers held, or
+     with a V# of zeros, reads the pixels it drew; one with a refused draw
+     beside the stopped one, counted once too; a query over two host lists with
+     the stop in the first, beside one that overlaps it over draws that stop
+     nowhere, which keeps its exact count, both read before the settle of their
+     execute, after the next execute has settled it, and resolved by a later
+     one, also by one that does nothing else; two such queries with a wait
+     inside their execute after the stop; a mesh dispatch of which one group
+     stops and the other draws; and a settle that comes while another thread
+     reads a stop, which waits for it.
+     Each rule was taken out in turn and a test seen failing. The same tests
+     pass on WARP in Windows CI. Not run in the game or on a real card.
+
+     **To read from the next run:** how many results the `query resolve` lines
+     say were not known for a shader stop, beside those counted and those 0. If
+     they are most of them, few objects are hidden for a count of ours, and the
+     stops to fix first are those of the queries' draws: the lines `stopped at`
+     of their descriptions, and `what its vertices store to is not given` or
+     `what its pixels store to is not given` (steps 130 and 138).
+
+137. Built, entries that DXC compiles two to sixty times as fast. Some of
+     the scene's programs are long, and each is compiled once, on this machine
+     and on every other. DXC's own times by pass (`-ftime-report`) showed that
+     little of it goes to the program: most goes to two passes that go over a
+     whole entry again and again, once for each loop they unroll ("Dxil Loop
+     Unroll") and for each branch whose value is not used ("Dxil Erase Dead
+     Region"). By then every helper has been put in every place that calls it.
+
+     **Three cuts.**
+
+     - **Regions are read by one loop that is not unrolled, in one text for
+       every entry** (`regions.hlsl`). A wide compute entry had two unrolled
+       loops over its eight regions in each function that reads or writes
+       memory (step 46), and a mesh draw's waves and wide lanes had the eight
+       tests written out (step 86). Now a loop ends at the first region that
+       gives the address, and the dword is then read from that one
+       (`region_load`, a chain of branches by the region's number). What is
+       given is the same: the first region wins, a 32-bit address asks the low
+       regions alone, and a vertex that stores reads that region through the
+       buffer that writes it. `regions_wide.hlsl`, `regions_read.hlsl` and
+       `regions_stored.hlsl` are gone, and so is the editing of the text for
+       entries that learn: `mem_dword_in` is every entry's. A load or store of
+       a lane also looks at the memory once, whether its descriptor is raw or
+       has records (`lane_at`), where it had a look for each.
+     - **HLSL 2018 in place of 2021.** From 2021 on `?:`, `&&` and `||` are
+       branches. In 2018 both sides are evaluated, as FXC does, so the
+       compiler has hundreds of branches fewer. The text may no longer lean on
+       a side not being evaluated: each read of the state or the memory that
+       could lie out of bounds is now in an `if`, and a divisor is never 0.
+     - **A vertex's or pixel's lane shares functions from 256 KiB of cases**
+       (`LANE_SHARE_LEAST_BYTES`, proposed), not 1 MiB. Below the bound each
+       instruction keeps a function of its own, and a pixel of 862
+       instructions just under 1 MiB had that many.
+
+     **Measured,** DXC 1.9 as the host calls it, on programs made up of the
+     scene's opcodes in their own shares, each opcode's encodings from the
+     tests (processor time of the whole call, the best of three, before the
+     best of two, on a cloud machine):
+
+     | entry | before | now |
+     |---|---|---|
+     | compute, 2,765 dwords of all opcodes, three regions | 7.0 s, 705,940 bytes | 2.4 s, 532,856 bytes |
+     | the same, eight regions | 22.2 s, 1,101,036 bytes | 2.9 s, 609,992 bytes |
+     | compute, 169 dwords of stores and atomics, three regions | 2.6 s, 693,356 bytes | 1.2 s, 403,320 bytes |
+     | the same, eight regions | 87.6 s, 1,570,592 bytes | 1.4 s, 440,432 bytes |
+     | compute, 1,273 dwords of a draw's opcodes, eight regions | 5.6 s, 528,756 bytes | 1.3 s, 350,064 bytes |
+     | the waves of a mesh draw, the same dwords | 2.9 s, 506,376 bytes | 1.4 s, 350,968 bytes |
+     | pixel, the same, two regions, unshared before | 37.8 s, 1,631,176 bytes | 1.4 s, 290,008 bytes |
+     | pixel, the same, eight regions | 3.2 s, 507,976 bytes | 1.7 s, 350,612 bytes |
+
+     FXC takes about as long as before: a sixteenth of the tests' programs
+     126 s before and 136 s now, which ran beside other work.
+
+     **What it costs, not measured:** the GPU's time. A loop that ends early
+     runs fewer tests than eight written out, but a loop has a cost of its
+     own. A shared function in a vertex or pixel entry reads its registers at
+     indices from a table, which makes indexed temporaries; that was the
+     reason for 1 MiB. Every entry's text changed, so every entry is compiled
+     once more; no run was made since step 123, whose entries were new too.
+     **Where DXC is missing** (or `ANACONDA_DXC_LEAST_BYTES` is 0) a vertex or
+     pixel entry that shares only since this step may hold more than the 4,096
+     constant values FXC takes, as a wide one may since step 93: it is then
+     refused by name, where FXC compiled it before. The pixel above would be.
+     Image accesses cost little (16 of them under half a second) and were left.
+     The typed loads' and stores' helpers, the largest part left by this step,
+     were cut by step 119's one conversion.
+
+     No switch and no hatch: nothing is skipped or approximated.
+
+     **Proof:** unit tested: the text of each kind of entry, that it reads
+     each of its regions once, and the two bounds for sharing. On a software
+     adapter in a container, built with FXC and then with DXC: the tests of
+     compute passes, draws, mesh draws and the resolver; and built with FXC,
+     every instruction's. All have the results they had. Seen failing when
+     taken out: the low regions alone for a 32-bit address, the first region
+     winning, the read of the second and of the last region, the place of a
+     write, which region a vertex writes and that it is read back, the bound
+     of an address that is reported, a raw descriptor apart from one of
+     records, a load and a store past a raw one's bound (two programs new in
+     the tests, as none asked that), and the permute of bytes written out.
+     Not seen failing: the divisor of 0, whose result no compiler promises;
+     and the reported address of a vertex buffer that runs past the top of
+     the address space, which no draw is given. The same tests pass on WARP in
+     Windows CI. Not run in the game or on a real card.
+
+     **To read from the next run:** the compile times in the log beside run
+     339's, above all of the programs over 10 s; the time the driver takes for
+     their pipelines; the frame time of the scene, for the indexed temporaries.
+
+138. Built, the buffer writes of pixel shaders, which step 124 left out: in at
+     most 6 of the 1,669 pixel shaders of run 82's survey. Nothing counted yet
+     how many draws of the scene run them.
+
+     **The entry.** A pixel entry that a buffer write stops is lowered again to
+     store, as a vertex entry is (step 130), as one lane or as its quad
+     (`container::pixel_entry`). It may write one region, through the same
+     buffer and by the same words of the launch block. That buffer is now at
+     u8, one root parameter for both stages, as u1 is the setup geometry
+     entry's stops. A pixel's other rules are those of its image writes (step
+     124). Every buffer write a compute program runs, typed stores and atomics
+     too, runs here, but an atomic that returns what was there
+     (`store::PIXEL_RETURN`). In a quad's wave each
+     pixel makes the writes of its own lane alone, and a write stops by name
+     while a lane is active that the host does not cover (`HELPER_STORE`). The
+     text of every other entry is the same as before, but for that register in
+     a storing vertex's and a comment in that of a quad that writes images.
+
+     **The draw.** Its region is found, opened and waited for as a storing
+     vertex's, with the same lines and the same count, now
+     `Hatch::DrawStoreAssumed`: in which order the pixels of a draw reach a
+     dword is not known either, nor what its other stages see there; typed
+     stores of narrow channels that meet may leave a mix of the two; and a
+     pixel of a quad's wave that loads what it stored may miss what the other
+     three stored. A mesh
+     draw's pixels may store too, each pass waited for, and an indirect argument
+     such a draw wrote is read after it ran. A test that may reject a pixel
+     counts `Hatch::PixelStoreDepthAssumed`, and a rectangle list that may run a
+     pixel twice is refused, both as for images.
+
+     Left out: a second region for a draw whose vertices and pixels store to
+     two commits. It is given its vertices', and its pixels stop at their store,
+     by name; no program pair of the scene is known to do so. And still, as in
+     step 124, a draw with no colour and no depth target, which is not made.
+
+     **Proof:** unit tests without the game: which of a pixel's writes run, and
+     that one with a helper active writes nothing; which programs are lowered
+     again, in both forms; the text that keeps a quad's writes to its own lane;
+     the two counts; the rectangle lists refused. On a software adapter in a
+     container, one of the tests' programs for each list of buffer stores,
+     typed stores and atomics, run as a pixel's lane and as a quad's wave with
+     all, some and none of its pixels covered, in both wave sizes, leaves the
+     interpreter's registers and memory; drawn pixels leave its dwords, each once, a discarded
+     one and one that stops later too; and through the resolver the pixels of a
+     draw and of a mesh draw store to the buffer their table names, a later
+     dispatch adds to it, an indirect one runs the groups they stored, vertices
+     and pixels store to one buffer, a buffer that is not given stops the
+     pixels alone, and a V# in a commit draws learned is found for pixels as
+     for vertices. Each rule was seen failing when taken out, but the barriers
+     around a storing mesh pass, which no software adapter needs. As in step
+     124, one test needs WARP, where a helper active is one Direct3D does not
+     cover. It and the others pass there in Windows CI. Not run in the game or
+     on a real card.
+
+     **To read from the next run:** the count of `DrawStoreAssumed`, now of
+     both stages; the lines `what its pixels store to is not given`, by reason;
+     the entries' `store not followed`; and the draw entries whose pixel
+     `stores`, which would say that the scene has any.
+
+139. Built, the textures the title lays in its memory itself. Step 89 took the
+     view the title makes of a texture at an address, with no resource object
+     (device method 70), for a 2D texture of one slice alone. Run 339, built
+     before step 89, was refused 30 such views: 21 of 1x1 texel, as
+     default textures are, in R8G8B8A8_UNORM, R32_FLOAT and R8G8B8A8_UINT, of
+     1, 2, 6 or 12 slices and some viewed as cubes; 6 of 128 by 72 texels in
+     R32_FLOAT, the one whose fields were read of 7 levels in the title's own
+     rows (layout 0x100), the only layout read; 2 of 1280 by 720 texels in
+     R9G9B9E5_SHAREDEXP; and one of 256 by 128 in R8_UNORM. Step 89 takes those
+     of one slice in a format served, but not the bytes of one with 7 levels in
+     such rows. Each lane that reads one of the rest stops. These views are all
+     taken now, and their bytes where they lie in rows.
+
+     - **The view** (`TextureView::at_address`). Method 70 takes the views of
+       an array's slices and of cubes that method 18 does, with the same
+       checks, but for the stencil of an array. A 2D view of an array is of its
+       first slice, as there. A 1D and a 3D view stay refused.
+     - **The formats.** R9G9B9E5_SHAREDEXP (67) is viewed by methods 18, 19 and
+       70 as `GFX10_FORMAT_5_9_9_9_FLOAT` (132, Mesa's value), red, green and
+       blue and an alpha of 1; R8G8B8A8_UINT (30) as
+       `GFX10_FORMAT_8_8_8_8_UINT` (60), four whole numbers, which a load gives
+       as step 114's and no sample reads. Both are read only: method 19 makes a
+       view in them, and a program that stores or does an atomic through it is
+       not given the image, by name.
+     - **The order** (`anaconda_texture::Order`). Each slice is a whole chain
+       of levels, one straight after another: in rows, as the host's texture
+       computer tells the title and puts its texels; in the 64 KiB tiles
+       (0x10a) by the vendor's library's rule, as `Tiles` sizes such an array.
+       The title's own rows are now taken with any row length and number of
+       levels, as the same packed rows. The console would pad their rows and
+       put the smallest level first, but the title does not know that: it
+       asks the texture computer where each level and each row starts
+       (`resource_layout`), and writes there. This was read in the code that
+       fills the texture of 128 by 72 (title+0x3259290), whose place for a
+       level comes from title+0x5121980. The layout is the title's own choice:
+       it makes that texture with mode 0 (title+0x5b1b6a5), for which it sends
+       0x100 without asking the host (title+0x4ecc940); where it asks
+       (`XGSuggestSwizzleMode`), the host's answer is a 0 in the field. A
+       file's texture in this layout would lie padded and come out skewed; no
+       run showed one.
+     - **The load** (`gpu::loaded`). The levels of the slices the T# names go
+       in a texture of those alone, in one copy, which the view then reads
+       from its first slice on. Another run of slices is another texture.
+
+     A T# names what came last at its address: a resource bound as a target,
+     cleared, stored to, put in unordered access or copied onto, by a refused
+     copy too, or the title's newest view there, where that is of the address
+     itself. The T# of a resource object laid there before that view, of the
+     same description, is the same T#, so it is then given what the address
+     holds, for one slice and for an array. Only a read means the view: a store
+     still names the resource, and so does a read by a T# of another
+     description. A view counts from the title's call, not from its place in the
+     lists.
+
+     A limit: a view after the host's work there may mean bytes the title wrote
+     since, or what that work left, and nothing says which. The host takes it
+     for the title's bytes. They lack what the host drew, stored or copied, so
+     each read of them counts `Hatch::PlaceholderTexture` too, also where the
+     host's work came after the view. That counts too many, as the bytes are
+     right where the title did write them since; and too few where the work was
+     at another address of the same memory or of a resource released since, as
+     the host then knows of none there.
+
+     Two uses still take the host's older texture after the title viewed the
+     address: a read by a T# the newest view is not of, as where the title
+     views the memory there in two descriptions, or views a resource there that
+     nothing has used yet; and a copy from that resource (step 128). The title's
+     newer bytes, if it wrote any, are missed. Such a read, and one of what such
+     a copy wrote, count `Hatch::PlaceholderTexture` too, until the host binds,
+     clears, stores to or copies onto the resource again, any level of it.
+
+     No switch. Each draw or dispatch that reads one counts
+     `Hatch::TextureLoadAssumed`, as since step 89: that the bytes lie in this
+     order, and that the title makes its view again when it changes them.
+     Cost: a load of each of these textures once a view, of at most 48 KiB for
+     the small ones and 3.5 MiB for one of 1280 by 720, and at least 64 KiB of
+     device memory for each.
+
+     **Left out:** 1D and 3D textures at an address, as no run showed one; a
+     store to R8G8B8A8_UINT; elements of 4 bytes in the 64 KiB tiles, as since
+     step 89, which all of these formats but R8_UNORM have (taken since step
+     140); and a run of slices
+     whose rows pass the staging ring's 32 MiB, as those of a BC7 cube of 2048
+     by 2048 do. The last two are refused by name at the load.
+
+     **Proof:** unit tested without the game: the slices and the cubes a view
+     at an address names, each against the same view of a resource object, and
+     what is refused; the formats' numbers and selects; a load of four whole
+     numbers in the interpreter; where each level of each slice lies, in both
+     kinds of rows and in tiles with a tail, without one and with a tail alone.
+     On a software adapter in a container: each level of each slice loaded,
+     from the first slice and from a later one on; the texture a T# of slices
+     or cubes is given; what a T# names after a view of the address, a copy
+     refused and made, a view of a resource nothing used, a store and a target
+     of another format, of one slice and of an array, and which of those reads
+     count as a placeholder's, with the line said of them; the loads of whole
+     numbers, of four too, against the interpreter; and end to end, a dispatch
+     that reads the slices of a 1x1
+     texture of 12 from the first and from the sixth, its two cubes and its
+     first slice alone, a cube of R8G8B8A8_UINT, three of the 7 levels of a
+     texture of 128 by 72 floats in layout 0x100, and a later level of two
+     slices of R9G9B9E5_SHAREDEXP. The same tests pass on WARP in Windows CI.
+     Not run in the game or on a real card.
+
+     **To read from the next run:** the refused views of method 70, which
+     should be none of these; the `not given` lines of a texture at an
+     address, which name a layout whose order is not known; the lines of an
+     image not given because no store runs through its format, as a refused
+     view of either new format no longer shows that; and the `textures loaded
+     so far` line, whose levels now count each slice's. And the lines `the
+     texture at ..: resource .. was ..`, for each address at most one of a read
+     given title memory's bytes and one of a read given a host texture: what the
+     host did there, and whether before or after the title's last view by
+     address. One `copied onto there before` it and given title memory's bytes
+     is a texture the title moved by a copy and then viewed by its address,
+     unless it wrote there since: if there are such, a copy has to outlast a
+     later view.
+
+140. Built, the textures in 64 KiB tiles (layout 0x10a) whose elements have 4
+     bytes: R8G8B8A8, R11G11B10, R16G16, R32 and the others of that size that
+     are viewed at an address (step 139). Step 89 refused each by name, as the
+     vendor's library gives two orders for them, one for each variant of the
+     chip, which swap two bits of an element's offset in its tile (bits 6 and
+     7). Each lane that read such a texture stopped. For elements of 1, 2, 8 and
+     16 bytes the library's two tables are the same, and no size's depends on
+     the number of pipes.
+
+     **Which variant the console is.** The title's shaders say it: in run 82's
+     survey 573 of them use `v_fma_legacy_f32`. LLVM's assembler takes that
+     opcode for the chips from gfx1030 on and for none before (gfx1010 and
+     gfx1013 tried), and the library gives every chip from there on the second
+     order (`supportRbPlus`). So `anaconda_texture::Order` has one more table,
+     the second's.
+
+     No switch. As with each other size, a made draw or dispatch that reads one
+     counts `Hatch::TextureLoadAssumed`: that the console follows the library
+     here is not checked against a picture. The other order would show in each
+     square of 8 by 8 texels: two of its four squares of 4 by 4 change places.
+
+     **Left out:** elements of 12 bytes, which the library's tables do not
+     have; layouts 0x102 and 0x105; and R10G10B10A2, whose order is the same,
+     but of which no view at an address is served.
+
+     **Proof:** unit tested without the game: offsets worked out by hand, one
+     of them where the two orders part; that a tile's elements fill it; each
+     level of a chain of 256 by 256 texels, with whole tiles and a tail; and
+     that no level of a tail lies on another. On a software adapter in a
+     container: each level of a chain of 256 by 128 texels loaded, from the
+     first and from the second on. The same tests pass on WARP in Windows CI.
+     Not run in the game or on a real card. What to read from the next run is
+     step 139's.
+
+141. Built, vertex programs whose inputs lie in several vertex buffers. The
+     fetch the host writes read one (§4), and a layout that puts an input on a
+     second slot refused it whole (`Slots`), so that the program stopped at its
+     first dword. In run 334 that is four draw entry lines.
+
+     **The fetch.** The plan keeps each slot its inputs name, in the order they
+     first name them, and how much of a vertex they read there. The
+     interpreter's and the lowered fetch read every input from its own buffer,
+     at that one's stride; a vertex past the last of any of them stops the wave
+     by the same name as before, and so does a dword not given. The text of a
+     fetch from one buffer is as it was, byte for byte.
+
+     **The draw.** Such an entry reads eight regions whatever its rows name
+     (step 93), as nothing says that two buffers lie in one. Each buffer, and
+     here the first too, is given the regions that hold it whole, after the
+     tables and the buffers based below 4 GiB and before the one the draw
+     stores to (`named_buffer_regions`); when one cannot be, the draw is
+     refused `Memory`, by the slot and why, as every vertex reads it (the first
+     buffer of a draw with no root view by its address alone, as before). The
+     V# a draw stores through may lie in one of them. A slot that is not bound,
+     or whose view the fetch cannot read, refuses the draw `VertexBuffer` as
+     before. The launch block says the first buffer where it always did and the
+     others at its end (`launch_buffer`), after the word for the region an
+     entry may write (step 130), which every wide draw's now holds, 0 for none.
+     The log has a line of vertex 0 and one of what is assumed for each buffer.
+
+     No switch and no new hatch: every made draw that fetches counts
+     `Hatch::VertexFetchAssumed`, as before.
+
+     **Left out:** a draw that fetches from one buffer outside its root view's
+     region is still refused `FetchRegion`; and, by name as before, inputs that
+     step an instance.
+
+     **Proof:** unit tests without the game: the plan of inputs on two slots;
+     each read at its own buffer's stride; a vertex past the end of either; a
+     fetch given another number of buffers; the block's headers; where the
+     regions come in the list, and each way a buffer is not given; the log's
+     lines. On a software adapter in a container: the lowered fetch of two
+     buffers, the second of bytes, leaves the interpreter's registers, in range,
+     past either buffer and past the memory; a draw through the resolver whose vertices have each half in a commit of its own draws its
+     triangle, from its second vertex on, with a root view and without one, and
+     is refused when the second buffer is in no commit, runs past its own or is
+     not bound; and one that stores through a V# in its second vertex buffer's
+     commit stores. Each rule was seen failing when taken out. The same tests
+     pass on WARP in Windows CI. Not run in the game or on a real card.
+
+     **To read from the next run:** `fetch refused`, which those four lines
+     should no longer say, and any `memory:` refusal of a vertex buffer.
+
+142. Built, `global_load_ushort`, which two compute shaders of the survey of run
+     82 hold and stopped at. It is the global load of step 103 of 16 bits: at a
+     multiple of 2 it reads the half of the dword its address names and writes
+     it zero-extended. An odd address stops by name as an unaligned dword does
+     (`NOT_GIVEN`), before anything is written.
+
+     Left out, and refused by name as before: the global loads of 8 bits, of a
+     signed 16 and of 16 into a half of a register, and global stores and
+     atomics. No switch and no new hatch.
+
+     **Proof:** unit tests without the game: each half at both kinds of address,
+     its high bit set; an odd address in either half, one past the memory. On a
+     software adapter in a container the lowered text leaves the interpreter's
+     registers. Each rule was seen failing when taken out. Not run on WARP, in
+     the game or on a real card.
+
+     What to read from the next run is step 103's.

@@ -19,6 +19,8 @@
 //! region.
 
 mod learned;
+mod pixel_store;
+mod vertex_buffers;
 mod vertex_store;
 
 use super::draw::{
@@ -46,33 +48,38 @@ use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::{require_dxc, require_gpu};
 use anaconda_memory::list::barrier::{
-    BufferEntry, TextureBarrier, ACCESS_UNORDERED_ACCESS, ALL_SUBRESOURCES, LAYOUT_SHADER_RESOURCE,
-    LAYOUT_UNORDERED_ACCESS,
+    BufferEntry, PartCounts, TextureBarrier, ACCESS_UNORDERED_ACCESS, ALL_SUBRESOURCES,
+    LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_QUEUE_GENERIC_READ, LAYOUT_RENDER_TARGET,
+    LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS, TEXTURE_BARRIER_BYTES,
 };
 use anaconda_memory::list::indirect::{Argument, Writer};
-use anaconda_memory::list::query::{Query, Resolve as QueryResolve};
+use anaconda_memory::list::query::{Count, Query, Resolve as QueryResolve, Unknown};
 use anaconda_memory::list::replay::{Executed, Unresolved};
 use anaconda_memory::list::resolve::{
-    FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX, DRAW_PASSES,
-    HANG_PIECES_LOGGED,
+    resource_description, FetchFacts, FetchInput, COMPUTE_GROUPS_PER_PASS, COMPUTE_PASSES_MAX,
+    DRAW_PASSES, HANG_PIECES_LOGGED,
 };
 use anaconda_memory::list::shader_view::fixture::{
-    shaped_desc, shaped_unordered_desc, shaped_view_desc, streamed_desc, texture_view_desc_at,
-    unordered_texture_desc, MIP_LEVELS, MOST_DETAILED_MIP,
+    at_address, laid_out_desc, shaped_desc, shaped_unordered_desc, shaped_view_desc, streamed_desc,
+    texture_view_desc_at, unordered_texture_desc, DIMENSION, MIP_LEVELS, MOST_DETAILED_MIP,
 };
 use anaconda_memory::list::shader_view::{Shape, TextureView, Viewed};
 use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
 use anaconda_memory::list::target::fixture::{
-    bound_render_target, render_target_entry, texture_desc, with, with_flags, SIDE,
+    bound_render_target, depth_desc, entry_at, render_target_desc, render_target_entry,
+    texture_desc, with, with_flags, DEPTH_FORMAT, SIDE,
 };
-use anaconda_memory::list::target::ALLOW_UNORDERED_ACCESS;
+use anaconda_memory::list::target::{
+    TargetKind, TargetView, ALLOW_DEPTH_STENCIL, ALLOW_UNORDERED_ACCESS, CLEAR_DEPTH,
+    CLEAR_STENCIL, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, READ_ONLY_DEPTH,
+};
 use anaconda_memory::list::view::fixture::{
     shader_resource_desc, unordered_desc, R32_TYPELESS, UNORDERED_RAW,
 };
 use anaconda_memory::list::view::{BufferView, NullView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::{
-    self as recorded, Command, IndexBuffer, IndexFormat, Recording, Topology, VertexBuffer,
-    ViewHeap, DISPATCH_GROUPS_MAX,
+    self as recorded, Command, IndexBuffer, IndexFormat, Recording, RenderTargets, Topology,
+    VertexBuffer, ViewHeap, DISPATCH_GROUPS_MAX,
 };
 use anaconda_memory::pool::{PoolView, Section};
 use anaconda_memory::{
@@ -83,7 +90,7 @@ use anaconda_pipeline::launch::{
     Launch as SgprLaunch, LaunchRefusal, SlotMask, Source, SourceKind, StageMap,
 };
 use anaconda_pipeline::root_signature::Descriptor;
-use anaconda_pipeline::{Carried, OPAQUE, TOPOLOGY_TRIANGLE};
+use anaconda_pipeline::{Carried, DepthStencil, OPAQUE, TOPOLOGY_TRIANGLE};
 use anaconda_rdna::Wave;
 use anaconda_shader::container::PIXEL_LAUNCH;
 use anaconda_shader::{
@@ -96,7 +103,9 @@ use anaconda_shader::{
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
+use anaconda_wave::image::BufferSite;
 use anaconda_wave::memory::{Memory, RAW_BOUNDED, RAW_DWORDS};
+use anaconda_wave::mesh::MAX_VERTICES;
 use anaconda_wave::VGPRS;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -106,8 +115,10 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE as OsHandle, INVALID_HANDLE_VALUE};
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12Resource, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT, D3D12_BLEND_BLEND_FACTOR,
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATES,
-    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
+    D3D12_COMPARISON_FUNC, D3D12_COMPARISON_FUNC_ALWAYS, D3D12_COMPARISON_FUNC_EQUAL,
+    D3D12_DEPTH_WRITE_MASK_ALL, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_RESOURCE_STATES,
+    D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_STENCIL_OP,
+    D3D12_STENCIL_OP_INCR_SAT, D3D12_STENCIL_OP_KEEP,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -187,6 +198,7 @@ fn position_fetch() -> Fetch {
                 components: FETCHED_FLOATS as u8,
             },
             offset: 0,
+            buffer: 0,
         }],
         vertex_id: true,
         instance_id: false,
@@ -283,11 +295,11 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
         stop_names: [&[], &[]],
         learns: [vs, ps].map(learns),
-        fetch: None,
+        fetch: &[],
         interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
         table_slots: [&[], &[]],
-        written: None,
+        written: [vs, ps].map(written_of),
         mesh: None,
     }
 }
@@ -297,6 +309,12 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
 fn learns(lowered: &Lowered) -> Option<&'static [usize]> {
     let slots = || &*not_given_stop_slots(lowered.stops()).leak();
     lowered.learns().then(slots)
+}
+
+/// Where the buffer `lowered` stores to is named, where it stores.
+fn written_of(lowered: &Lowered) -> Option<&'static BufferSite> {
+    let site = lowered.written()?.clone().expect("its base");
+    Some(Box::leak(Box::new(site)))
 }
 
 /// What links a pixel program's attribute 0 to what `vs` hands on.
@@ -386,11 +404,11 @@ fn mesh_pipeline_lowered(
         ],
         stop_names: [&[], &[]],
         learns: [lowered, ps].map(learns),
-        fetch: None,
+        fetch: &[],
         interpolates: false,
         images: [images_of(lowered), images_of(ps)],
         table_slots,
-        written: None,
+        written: [lowered, ps].map(written_of),
         mesh: Some(MeshPipeline {
             waves: super::shared(lowered.mesh_waves().unwrap()),
             wave_dwords: lowered.layout.wave_dwords(),
@@ -417,7 +435,7 @@ fn described() -> Listed<'static> {
     })));
     let fetching = lower_lane_fetching(FETCH_POSITION, STEP_LIMIT, &position_fetch(), false);
     let fetches_in_view = DrawPipeline {
-        fetch: Some(Box::leak(Box::new(position_facts()))),
+        fetch: Box::leak(Box::new([position_facts()])),
         ..pipeline_of(&fetching)
     };
     Listed {
@@ -488,6 +506,45 @@ fn list_into(
     vertices: u32,
     clear: bool,
 ) -> Recording {
+    let view = (view, address);
+    let mut r = bound_list(format, resource, description, view, vertex_buffer, clear);
+    push_draw(&mut r, vertices);
+    r
+}
+
+/// Records into `r` a draw of `vertices`.
+fn push_draw(r: &mut Recording, vertices: u32) {
+    r.push(Command::Draw {
+        vertices,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    });
+}
+
+/// The title's bind of `buffer` at `slot`, its view kept by `r`.
+fn bound_vertices(r: &mut Recording, slot: u32, buffer: VertexBuffer) -> Command {
+    let view = [
+        &buffer.address.to_le_bytes()[..],
+        &buffer.size.to_le_bytes(),
+        &buffer.stride.to_le_bytes(),
+    ];
+    Command::VertexBuffers {
+        start: slot,
+        count: 1,
+        views: Some(r.copy(&view.concat()).unwrap()),
+    }
+}
+
+/// [`list_into`] before its draw.
+fn bound_list(
+    format: u32,
+    resource: u64,
+    description: usize,
+    (view, address): (u32, u64),
+    vertex_buffer: Option<VertexBuffer>,
+    clear: bool,
+) -> Recording {
     let mut r = Recording::new();
     let side = SIDE as f32;
     let mut commands = Vec::new();
@@ -526,24 +583,8 @@ fn list_into(
         bound_render_target(&mut r, HANDLE, format, resource),
     ]);
     if let Some(buffer) = vertex_buffer {
-        let view = [
-            &buffer.address.to_le_bytes()[..],
-            &buffer.size.to_le_bytes(),
-            &buffer.stride.to_le_bytes(),
-        ]
-        .concat();
-        commands.push(Command::VertexBuffers {
-            start: 0,
-            count: 1,
-            views: Some(r.copy(&view).unwrap()),
-        });
+        commands.push(bound_vertices(&mut r, 0, buffer));
     }
-    commands.extend([Command::Draw {
-        vertices,
-        instances: 1,
-        start_vertex: 0,
-        start_instance: 0,
-    }]);
     for command in commands {
         r.push(command);
     }
@@ -673,17 +714,49 @@ impl Title {
     }
 
     /// What replaying `lists` made of them, once the GPU has run them
-    /// (`TitleHeaps::settle`), with the stop reasons they reached and the
-    /// stages at the step limit.
+    /// (`TitleHeaps::settle`), with the stop reasons they reached, the
+    /// stages at the step limit and the query results not known for a stop.
     fn execute_all(&self, lists: &[&Recording]) -> Executed {
         let executed = self.heaps().execute(lists);
         let settled = self.heaps().settle();
         Executed {
             stops_reached: executed.stops_reached + settled.reached,
             step_limits_hit: executed.step_limits_hit + settled.step_limits_hit,
+            query_results_unknown: executed.query_results_unknown + settled.query_results,
             ..executed
         }
     }
+
+    /// What the queries of each resolve of the last execute counted, read
+    /// now.
+    fn counts(&self) -> Vec<Vec<Count>> {
+        let reads = self.heaps().query_results();
+        reads.into_iter().map(|read| read()).collect()
+    }
+}
+
+/// The occlusion query `index` of the title's one query heap.
+fn query(index: u32) -> Query {
+    Query {
+        heap: 0x5000,
+        index,
+    }
+}
+
+/// The resolve of the first `count` queries.
+fn resolve_queries(count: u32) -> Command {
+    Command::ResolveQueries(QueryResolve {
+        first: query(0),
+        count,
+        buffer: 0x6000,
+        at: 0x8000,
+    })
+}
+
+/// The pixels of `title`'s target that are not its clear's.
+fn pixels_drawn(gpu: &GpuContext, title: &Title) -> u64 {
+    let drawn = |pixel: &&[u32; CHANNELS]| **pixel != [CLEAR.to_bits(); CHANNELS];
+    target_pixels(gpu, title).iter().filter(drawn).count() as u64
 }
 
 impl Drop for Title {
@@ -1062,9 +1135,10 @@ fn a_mesh_dispatch_through_the_resolver_draws_its_groups_triangles() {
     assert_eq!(Readback::of(&gpu, &target), pixels);
 }
 
-/// What this proves (docs/shader-draw-form.md §12.4 step 126): a query of
-/// the title counts the samples a mesh dispatch draws, one for each pixel
-/// of its triangles, which do not overlap.
+/// What this proves (docs/shader-draw-form.md §12.4 steps 126 and 136): a
+/// query of the title counts the samples a mesh dispatch draws, one for each
+/// pixel of its triangles, which do not overlap. With a group that stops for
+/// what it asks for, the other drawn as before, it is not known.
 #[test]
 fn a_query_counts_the_samples_a_mesh_dispatch_draws() {
     let _turn = turn();
@@ -1072,43 +1146,38 @@ fn a_query_counts_the_samples_a_mesh_dispatch_draws() {
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
     let gpu = Arc::new(gpu);
-    let scene = mesh::memory(None);
-    let title = Title::of(&gpu, mesh_described(), [MESH].into(), |dwords| {
-        dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
-    });
-    let query = Query {
-        heap: 0x5000,
-        index: 0,
-    };
-    let mut list = mesh_list_ending(title.host as u64, Command::BeginQuery(query));
-    for command in [
-        Command::DispatchMesh {
-            x: FIRST_GROUP + GROUPS,
-            y: 1,
-            z: 1,
-        },
-        Command::EndQuery(query),
-        Command::ResolveQueries(QueryResolve {
-            first: query,
-            count: 1,
-            buffer: 0x6000,
-            at: 0x8000,
-        }),
-    ] {
-        list.push(command);
+    let refused = mesh::request((MAX_VERTICES + 1, 1));
+    for (first_request, stops) in [(None, false), (Some(refused), true)] {
+        let scene = mesh::memory(first_request);
+        let title = Title::of(&gpu, mesh_described(), [MESH].into(), |dwords| {
+            dwords[..scene.dwords.len()].copy_from_slice(&scene.dwords);
+        });
+        let mut list = mesh_list_ending(title.host as u64, Command::BeginQuery(query(0)));
+        for command in [
+            Command::DispatchMesh {
+                x: FIRST_GROUP + GROUPS,
+                y: 1,
+                z: 1,
+            },
+            Command::EndQuery(query(0)),
+            resolve_queries(1),
+        ] {
+            list.push(command);
+        }
+        let executed = title.execute(&list);
+        assert_eq!(
+            (executed.draws_made, executed.query_results_unknown),
+            (1, u64::from(stops))
+        );
+        let counts = title.counts();
+        if stops {
+            assert!(pixels_drawn(&gpu, &title) > 0, "the other group");
+            assert_eq!(counts, [[Err(Unknown::Stopped)]]);
+        } else {
+            assert_scene_drawn(&gpu, &title);
+            assert_eq!(counts, [[Ok(pixels_drawn(&gpu, &title))]]);
+        }
     }
-    let executed = title.execute(&list);
-    assert_eq!(
-        (executed.draws_made, executed.query_results_unknown),
-        (1, 0)
-    );
-    let results = title.heaps().query_results();
-    let drawn = assert_scene_drawn(&gpu, &title)
-        .iter()
-        .filter(|&&pixel| pixel != [CLEAR.to_bits(); CHANNELS])
-        .count() as u64;
-    let counted: Vec<_> = results.into_iter().map(|read| read()).collect();
-    assert_eq!(counted, [[Some(drawn)]]);
 }
 
 /// The target of `title` after a draw of the mesh scene, checked to hold
@@ -2301,11 +2370,12 @@ fn dispatches_write_textures_that_later_work_reads(wave: Wave) {
 
     let mut storing = dispatch_list(0, Some(table), [1, 1, 1]);
     let layouts = [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE];
-    move_images(&mut storing, &[TEXTURE_A, TEXTURE_B], layouts);
+    move_images(&mut storing, &[TEXTURE_A, TEXTURE_B], &desc, layouts);
     let mut opening = Recording::new();
     move_images(
         &mut opening,
         &[TEXTURE_A, TEXTURE_B],
+        &desc,
         [layouts[1], layouts[0]],
     );
 
@@ -2548,6 +2618,7 @@ fn draws_pixels_store_to_images_and_count_in_them_for_later_work_to_read() {
     move_images(
         &mut opening,
         &[TEXTURE_A, TEXTURE_B],
+        &stored,
         [layouts[1], layouts[0]],
     );
     let scene_at = title.host as u64 + IMAGE_SCENE_AT as u64;
@@ -2565,7 +2636,7 @@ fn draws_pixels_store_to_images_and_count_in_them_for_later_work_to_read() {
     });
     let meshes = mesh_list(title.host as u64, FIRST_GROUP + GROUPS);
     let mut closing = Recording::new();
-    move_images(&mut closing, &[TEXTURE_A, TEXTURE_B], layouts);
+    move_images(&mut closing, &[TEXTURE_A, TEXTURE_B], &stored, layouts);
     let reading = count_list(Some(table), [1, 1, 1]);
 
     // B is not given: what the pixels stored to A before it does not count
@@ -2695,22 +2766,43 @@ fn image_title(
     title
 }
 
+/// The barrier record of `range` of `resource`, a texture `desc` describes,
+/// from the first of `layout` to the second.
+fn record_of(
+    resource: u64,
+    desc: &[u8],
+    range: [u32; 6],
+    layout: [u32; 2],
+) -> [u8; TEXTURE_BARRIER_BYTES] {
+    let barrier = TextureBarrier {
+        resource,
+        sync: [0; 2],
+        access: [0; 2],
+        layout,
+        range,
+        counts: PartCounts::of(&resource_description(desc.try_into().unwrap())),
+    };
+    barrier.to_record()
+}
+
 /// Records into `r` the barriers of the whole of each of `textures`, a
-/// resource and its address, from the first of `layout` to the second.
-fn move_images(r: &mut Recording, textures: &[(u64, u64)], layout: [u32; 2]) {
-    let barriers = textures.iter().map(|&(resource, _)| {
-        let barrier = TextureBarrier {
-            resource,
-            sync: [0; 2],
-            access: [0; 2],
-            layout,
-            range: ALL_SUBRESOURCES,
-        };
-        barrier.to_record()
-    });
+/// resource and its address, with the mip levels and slices `desc` says,
+/// from the first of `layout` to the second.
+fn move_images(r: &mut Recording, textures: &[(u64, u64)], desc: &[u8], layout: [u32; 2]) {
+    let barriers =
+        (textures.iter()).map(|&(resource, _)| record_of(resource, desc, ALL_SUBRESOURCES, layout));
     let barriers: Vec<_> = barriers.collect();
     let barriers = r.copy(&barriers.concat()).unwrap();
     r.push(Command::Barrier(barriers));
+}
+
+/// Records into `r` the barrier of `range` of [`TEXTURE_A`], which `desc`
+/// describes, from the first of `layout` to the second.
+fn move_part(r: &mut Recording, desc: &[u8], range: [u32; 6], layout: [u32; 2]) {
+    let barrier = r
+        .copy(&record_of(TEXTURE_A.0, desc, range, layout))
+        .unwrap();
+    r.push(Command::Barrier(barrier));
 }
 
 /// The dispatches made, those of them that read a placeholder's texels, and
@@ -2807,6 +2899,7 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
         move_images(
             &mut opening,
             &[TEXTURE_A],
+            &desc,
             [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
         );
         let [mut storing, reading, apart] =
@@ -2814,6 +2907,7 @@ fn a_dispatch_stores_to_an_image_of_each_shape_and_the_next_reads_it() {
         move_images(
             &mut storing,
             &[TEXTURE_A],
+            &desc,
             [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
         );
 
@@ -2892,6 +2986,7 @@ fn a_load_of_a_given_level_counts_every_level_of_its_image() {
     move_images(
         &mut opening,
         &[TEXTURE_A],
+        &desc,
         [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
     );
     let [mut storing, whole, apart] =
@@ -2899,6 +2994,7 @@ fn a_load_of_a_given_level_counts_every_level_of_its_image() {
     move_images(
         &mut storing,
         &[TEXTURE_A],
+        &desc,
         [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
     );
     title.execute(&opening);
@@ -2963,6 +3059,7 @@ fn a_dispatch_counts_in_an_image_of_whole_numbers_and_the_next_loads_them() {
     move_images(
         &mut opening,
         &[TEXTURE_A],
+        &desc,
         [LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS],
     );
     let [clearing, adding, mut last, reading] =
@@ -2970,6 +3067,7 @@ fn a_dispatch_counts_in_an_image_of_whole_numbers_and_the_next_loads_them() {
     move_images(
         &mut last,
         &[TEXTURE_A],
+        &desc,
         [LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE],
     );
     title.execute(&opening);
@@ -2983,6 +3081,414 @@ fn a_dispatch_counts_in_an_image_of_whole_numbers_and_the_next_loads_them() {
     // Two threads add to each texel, twice, and two load it.
     let all: u32 = (1..=GROUP_LANES).sum();
     assert_eq!(dwords_at(table, 4)[0], 2 * 2 * all);
+}
+
+/// Where the places [`reading_title`] writes begin in the allocation, and
+/// the bytes of one: a triangle over the whole target, as the vertex shape
+/// reads it, then a T#.
+const READS_AT: usize = IMAGE_SCENE_AT;
+const READ_BYTES: usize = 0x200;
+/// Where the T# lies in a place.
+const READ_T_SHARP: usize = SCENE_DWORDS * 4;
+/// `image_load v0, v[40:42], s[40:47]` of a 2D image, which takes no third
+/// coordinate, and of an array.
+const LOAD_PLANE: [u32; 2] = [0xf000_1108, 0x000a_0028];
+const LOAD_LAYER: [u32; 2] = [0xf000_1128, 0x000a_0028];
+
+/// A pipeline over a whole target whose pixels are, in every channel, 1 more
+/// than the first channel of texel (3, 4) of the image of a place's T#, loaded
+/// by `load`; synthetic encodings.
+#[rustfmt::skip]
+fn one_more(load: [u32; 2]) -> DrawPipeline<'static> {
+    let pixel = [
+        0xf40c_0a04, 0xfa00_0000 | READ_T_SHARP as u32, // s_load_dwordx8 s[40:47], s[8:9]
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0x7e50_0283, // v_mov_b32_e32 v40, 3
+        0x7e52_0284, // v_mov_b32_e32 v41, 4
+        0x7e54_0280, // v_mov_b32_e32 v42, 0
+        load[0], load[1],
+        0xbf8c_3f70, // s_waitcnt vmcnt(0)
+        0x0600_00f2, // v_add_f32_e32 v0, 1.0, v0
+        0x5e10_0100, // v_cvt_pkrtz_f16_f32_e32 v8, v0, v0
+        0xf800_1c0f, 0x0000_0808, // exp mrt0 v8, v8, v8, v8 done compr vm
+        0xbf81_0000, // s_endpgm
+    ];
+    pipeline_with(
+        &lower_lane(VERTEX_FROM_SGPRS, STEP_LIMIT),
+        &lower_lane(&pixel, STEP_LIMIT),
+    )
+}
+
+/// A title of `pipelines` with a place for each of `views`, its T# of
+/// [`TEXTURE_A`], which `desc` describes.
+fn reading_title(
+    gpu: &Arc<GpuContext>,
+    pipelines: Vec<DrawPipeline<'static>>,
+    desc: &[u8],
+    views: &[Vec<u8>],
+) -> Title {
+    let (resource, address) = TEXTURE_A;
+    let mut whole = scene();
+    for (n, corner) in (0..).zip([(-1.0, -1.0), (3.0, -1.0), (-1.0, 3.0)]) {
+        placed(&mut whole, n * VERTEX_BYTES, corner);
+    }
+    let listed = (0..pipelines.len()).collect();
+    let asked = AtomicUsize::new(0);
+    let title = Title::of(gpu, Listed { pipelines, asked }, listed, |dwords| {
+        let places = dwords[READS_AT / 4..].chunks_exact_mut(READ_BYTES / 4);
+        for (place, view) in places.zip(views) {
+            let view = TextureView::checked(resource, address, view, desc).unwrap();
+            place[..SCENE_DWORDS].copy_from_slice(&whole.dwords);
+            place[SCENE_DWORDS..][..T_BYTES / 4].copy_from_slice(&view.texture.words());
+        }
+    });
+    title.heaps().texture_viewed(&Viewed {
+        resource,
+        address,
+        desc: desc.try_into().unwrap(),
+    });
+    title
+}
+
+/// A list that draws `description` of `title` over what `bound` records a
+/// binding of, reading place `place`.
+fn reading_list(
+    title: &Title,
+    description: usize,
+    place: usize,
+    bound: impl FnOnce(&mut Recording) -> Command,
+) -> Recording {
+    let address = (title.host as usize + READS_AT + place * READ_BYTES) as u64;
+    let mut r = bound_list(FLOAT4, RESOURCE, description, (0, address), None, false);
+    let bound = bound(&mut r);
+    r.push(bound);
+    push_draw(&mut r, 3);
+    r
+}
+
+/// The descriptor of the view `view` of [`TEXTURE_A`], which `desc`
+/// describes, copied into `r`.
+fn entry_of(r: &mut Recording, kind: TargetKind, view: &[u8], desc: &[u8]) -> recorded::Span {
+    let (resource, address) = TEXTURE_A;
+    let view = TargetView::checked(kind, resource, view, desc).unwrap();
+    r.copy(&entry_at(&view, desc, address)).unwrap()
+}
+
+/// The binding of the float target, and of the depth view `view` of
+/// [`TEXTURE_A`] when given.
+fn bound_with(r: &mut Recording, desc: &[u8], view: Option<&[u8]>) -> Command {
+    let Command::RenderTargets(bound) = bound_render_target(r, HANDLE, FLOAT4, RESOURCE) else {
+        unreachable!("it binds a render target");
+    };
+    Command::RenderTargets(RenderTargets {
+        depth: view.map(|_| HANDLE),
+        depth_view: view.map(|view| entry_of(r, TargetKind::Depth, view, desc)),
+        ..bound
+    })
+}
+
+/// Asserts that every pixel of `title`'s float target is `value` in each
+/// channel.
+fn assert_whole(gpu: &GpuContext, title: &Title, value: f32) {
+    let pixels = target_pixels(gpu, title);
+    let other = pixels.iter().find(|&&p| p != [value.to_bits(); CHANNELS]);
+    assert_eq!(other.map(|p| p.map(f32::from_bits)), None, "not {value}");
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 125): each draw
+/// reads the mip level the draw before it drew, in one list, with a record
+/// for one level between them; the texture, whose other levels were put in
+/// a read layout before the host made it, is drawn to all the same; and
+/// after a record of the whole every level is read. On WARP.
+#[test]
+fn a_draw_reads_the_mip_the_draw_before_it_wrote_down_a_chain() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const MIPS: u32 = 4;
+    let desc = texture_desc(FLOAT4, 1, MIPS as u16);
+    let views = (0..MIPS).map(|mip| shaped_view_desc(FLOAT4, Shape::Plane, [mip, 1], [0, 1]));
+    let views: Vec<_> = views.collect();
+    let title = reading_title(&gpu, vec![one_more(LOAD_PLANE)], &desc, &views);
+    let mip_of = |mip| [mip, 1, 0, 1, 0, 1];
+    let (read, target) = (LAYOUT_SHADER_RESOURCE, LAYOUT_RENDER_TARGET);
+
+    let mut last = Recording::new();
+    move_part(&mut last, &desc, ALL_SUBRESOURCES, [target, read]);
+    move_part(&mut last, &desc, mip_of(0), [read, target]);
+    let view = entry_of(
+        &mut last,
+        TargetKind::RenderTarget,
+        &render_target_desc(FLOAT4, 0),
+        &desc,
+    );
+    let clear = Command::ClearRenderTarget {
+        handle: HANDLE,
+        color: last.copy(&le(&[1.0; CHANNELS])).unwrap(),
+        rects: last.copy(&[]).unwrap(),
+        view,
+    };
+    last.push(clear);
+    move_part(&mut last, &desc, mip_of(0), [target, read]);
+    let mut lists = Vec::new();
+    for mip in 1..MIPS {
+        move_part(&mut last, &desc, mip_of(mip), [read, target]);
+        let next = reading_list(&title, 0, mip as usize - 1, |r| {
+            let Command::RenderTargets(bound) = bound_with(r, &desc, None) else {
+                unreachable!("it binds a render target");
+            };
+            let view = render_target_desc(FLOAT4, mip);
+            Command::RenderTargets(RenderTargets {
+                views: Some(entry_of(r, TargetKind::RenderTarget, &view, &desc)),
+                ..bound
+            })
+        });
+        lists.push(std::mem::replace(&mut last, next));
+        move_part(&mut last, &desc, mip_of(mip), [target, read]);
+    }
+    let whole = [read, LAYOUT_DIRECT_QUEUE_GENERIC_READ];
+    move_part(&mut last, &desc, ALL_SUBRESOURCES, whole);
+    lists.push(last);
+    let executed = title.execute_all(&lists.iter().collect::<Vec<_>>());
+    assert_eq!(executed.barriers_refused.total(), 0, "{executed:?}");
+    let made = (executed.clears_made, executed.draws_made);
+    assert_eq!((made, executed.stops_reached), ((1, 3), 0), "{executed:?}");
+    for mip in 0..MIPS {
+        let reading = reading_list(&title, 0, mip as usize, |r| bound_with(r, &desc, None));
+        let executed = title.execute(&reading);
+        let made = (executed.draws_made, executed.stops_reached);
+        assert_eq!(made, (1, 0), "{executed:?}");
+        // 1 in the first level, 1 more in each after it, and in the target.
+        assert_whole(&gpu, &title, (mip + 2) as f32);
+    }
+}
+
+/// [`one_more`] of `load`, its depth and stencil as `state` says, with a
+/// depth target of `format`.
+fn one_more_deep(load: [u32; 2], format: u32, state: DepthStencil) -> DrawPipeline<'static> {
+    DrawPipeline {
+        depth: format,
+        state: Box::leak(Box::new(Carried {
+            depth_stencil: state,
+            ..OPAQUE
+        })),
+        ..one_more(load)
+    }
+}
+
+/// A clear to depth 0.25 and stencil 0 of the planes `planes` of the depth
+/// view `view` of [`TEXTURE_A`], recorded into `r`.
+fn clear_depth(r: &mut Recording, planes: u8, view: &[u8], desc: &[u8]) {
+    let view = entry_of(r, TargetKind::Depth, view, desc);
+    r.push(Command::ClearDepthStencil {
+        handle: HANDLE,
+        flags: planes,
+        depth: 0.25f32.to_bits(),
+        stencil: 0,
+        view,
+    });
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 125): with one
+/// slice of a depth array in a read layout and the other in a depth write
+/// one, a draw writes the second's depth while its pixels read the first;
+/// then the second is read. On WARP.
+#[test]
+fn one_slice_of_a_depth_array_is_drawn_while_another_is_read() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const R32_FLOAT: u32 = 41;
+    let desc = with_flags(texture_desc(R32_TYPELESS, 2, 1), ALLOW_DEPTH_STENCIL);
+    let views = [0, 1].map(|slice| shaped_view_desc(R32_FLOAT, Shape::Layers, [0, 1], [slice, 1]));
+    let written = DepthStencil {
+        depth: true,
+        depth_write_mask: D3D12_DEPTH_WRITE_MASK_ALL.0 as u32,
+        depth_function: D3D12_COMPARISON_FUNC_ALWAYS.0 as u32,
+        ..OPAQUE.depth_stencil
+    };
+    let pipelines = vec![
+        one_more_deep(LOAD_LAYER, DEPTH_FORMAT, written),
+        one_more(LOAD_LAYER),
+    ];
+    let title = reading_title(&gpu, pipelines, &desc, &views);
+    let slice = |slice| depth_desc(DEPTH_FORMAT, DSV_TEXTURE2DARRAY, 0, slice, 1);
+    let to_read = [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_SHADER_RESOURCE];
+
+    let mut opening = Recording::new();
+    for of in [0, 1] {
+        clear_depth(&mut opening, CLEAR_DEPTH, &slice(of), &desc);
+    }
+    move_part(&mut opening, &desc, [1, 0, 0, 0, 0, 0], to_read);
+    let mut drawing = reading_list(&title, 0, 1, |r| bound_with(r, &desc, Some(&slice(0))));
+    move_part(&mut drawing, &desc, [0, 1, 0, 1, 0, 1], to_read);
+    let reading = reading_list(&title, 1, 0, |r| bound_with(r, &desc, None));
+    for (lists, drawn) in [
+        (&[&opening, &drawing][..], 1.25),
+        (&[&reading], 1.0 + DEPTH),
+    ] {
+        let executed = title.execute_all(lists);
+        let made = (executed.draws_made, executed.stops_reached);
+        assert_eq!(made, (1, 0), "{executed:?}");
+        assert_eq!(executed.barriers_refused.total(), 0, "{executed:?}");
+        assert_whole(&gpu, &title, drawn);
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 125): with the depth
+/// plane of a depth-stencil texture in a read layout and its stencil plane in
+/// a depth write one, a draw through a read-only depth view writes the
+/// stencil while its pixels read the depth; a later draw is let through by
+/// the stencil it left, and was not before. On WARP.
+#[test]
+fn the_depth_plane_is_read_while_the_stencil_plane_is_written() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const R32G8X24_TYPELESS: u32 = 19;
+    const D32_FLOAT_S8X24_UINT: u32 = 20;
+    const R32_FLOAT_X8X24_TYPELESS: u32 = 21;
+    let desc = with_flags(texture_desc(R32G8X24_TYPELESS, 1, 1), ALLOW_DEPTH_STENCIL);
+    let read = shaped_view_desc(R32_FLOAT_X8X24_TYPELESS, Shape::Plane, [0, 1], [0, 1]);
+    let stenciled = |pass: D3D12_STENCIL_OP, function: D3D12_COMPARISON_FUNC| {
+        let mut state = OPAQUE.depth_stencil;
+        state.stencil = true;
+        for face in [&mut state.front, &mut state.back] {
+            face.pass = pass.0 as u32;
+            face.function = function.0 as u32;
+        }
+        one_more_deep(LOAD_PLANE, D32_FLOAT_S8X24_UINT, state)
+    };
+    const COUNTS_UP: usize = 0;
+    const WHERE_COUNTED: usize = 1;
+    let pipelines = vec![
+        stenciled(D3D12_STENCIL_OP_INCR_SAT, D3D12_COMPARISON_FUNC_ALWAYS),
+        stenciled(D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_EQUAL),
+    ];
+    let title = reading_title(&gpu, pipelines, &desc, &[read]);
+    let view = depth_desc(D32_FLOAT_S8X24_UINT, DSV_TEXTURE2D, 0, 0, 0);
+    let mut opening = Recording::new();
+    clear_depth(&mut opening, CLEAR_DEPTH | CLEAR_STENCIL, &view, &desc);
+    let of_depth = [0, 1, 0, 1, 0, 1];
+    let layout = [LAYOUT_DEPTH_STENCIL_WRITE, LAYOUT_DIRECT_QUEUE_GENERIC_READ];
+    move_part(&mut opening, &desc, of_depth, layout);
+    title.execute(&opening);
+    // The description's flags follow its format and dimension.
+    let view = with(view, 8, READ_ONLY_DEPTH);
+    for (description, drawn) in [
+        (WHERE_COUNTED, 5.0),
+        (COUNTS_UP, 1.25),
+        (WHERE_COUNTED, 1.25),
+    ] {
+        let mut clearing = Recording::new();
+        let clear = Command::ClearRenderTarget {
+            handle: HANDLE,
+            color: clearing.copy(&le(&[5.0; CHANNELS])).unwrap(),
+            rects: clearing.copy(&[]).unwrap(),
+            view: render_target_entry(&mut clearing, FLOAT4, RESOURCE),
+        };
+        clearing.push(clear);
+        let drawing = reading_list(&title, description, 0, |r| {
+            r.push(Command::StencilRef(1));
+            bound_with(r, &desc, Some(&view))
+        });
+        let executed = title.execute_all(&[&clearing, &drawing]);
+        let made = (executed.draws_made, executed.stops_reached);
+        assert_eq!(made, (1, 0), "{executed:?}");
+        assert_whole(&gpu, &title, drawn);
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 125): a dispatch
+/// stores to one mip level what it read of the level above, which the one
+/// before it stored, each level going to a read layout by a record of its
+/// own. On WARP.
+#[test]
+fn a_dispatch_reads_the_mip_the_dispatch_before_it_wrote_down_a_chain() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const MIPS: u32 = 4;
+    const TABLE_BYTES: usize = IMAGES_IN_TABLE + 2 * T_BYTES;
+    // `image_store v4, v[1:2], s[40:47]`: 1.0 from every thread, in place of
+    // a number of its own, as two of them write each texel.
+    let mut first = at_a_texel_each(IMAGES_IN_TABLE, [0xf020_1108, 0x000a_0401]);
+    for word in &mut first {
+        if *word == 0x4a08_0081 {
+            *word = 0x7e08_0281; // v_mov_b32_e32 v4, 1
+        }
+    }
+    first.push(0xbf81_0000); // s_endpgm
+                             // `image_load v4, v[1:2], s[40:47]` of the table's second T#.
+    let load = [0xf000_1108, 0x000a_0401];
+    let mut step = at_a_texel_each(IMAGES_IN_TABLE + T_BYTES, load);
+    #[rustfmt::skip]
+    step.extend([
+        0xf40c_0c04, 0xfa00_0000 | IMAGES_IN_TABLE as u32, // s_load_dwordx8 s[48:55], s[8:9]
+        0xbf8c_c07f, // s_waitcnt lgkmcnt(0)
+        0x0608_08f2, // v_add_f32_e32 v4, 1.0, v4
+        0xf020_1108, 0x000c_0401, // image_store v4, v[1:2], s[48:55] dmask:0x1 unorm
+        0xbf81_0000, // s_endpgm
+    ]);
+    let mut summed = at_a_texel_each(IMAGES_IN_TABLE + T_BYTES, load);
+    // What it read, in place of the 1 each lane adds:
+    // `v_cvt_u32_f32_e32 v2, v4` for `v_mov_b32_e32 v2, 1`.
+    summed.extend(COUNTS.iter().map(|&word| match word {
+        0x7e04_0281 => 0x7e04_0f04,
+        word => word,
+    }));
+    let programs = [first, step, summed].map(|program| {
+        let lowered = lower_compute(&program, STEP_LIMIT);
+        counts_of(&program, &lowered, GROUP_THREADS)
+    });
+    let desc = with_flags(texture_desc(FLOAT4, 1, MIPS as u16), ALLOW_UNORDERED_ACCESS);
+    let (resource, address) = TEXTURE_A;
+    // Table `n` names level `n` to store to and the one before it to read,
+    // the first the last.
+    let title = Title::of(&gpu, Programs(programs.into()), BTreeSet::new(), |dwords| {
+        let tables = dwords[IMAGE_TABLE_AT / 4..].chunks_exact_mut(TABLE_BYTES / 4);
+        for (table, mip) in tables.zip(0..MIPS) {
+            let stored = shaped_unordered_desc(FLOAT4, Shape::Plane, mip, [0, 1]);
+            let stored = TextureView::unordered(resource, address, &stored, &desc).unwrap();
+            let before = (mip + MIPS - 1) % MIPS;
+            let read = shaped_view_desc(FLOAT4, Shape::Plane, [before, 1], [0, 1]);
+            let read = TextureView::checked(resource, address, &read, &desc).unwrap();
+            let images = table[IMAGES_IN_TABLE / 4..].chunks_exact_mut(T_BYTES / 4);
+            for (image, view) in images.zip([stored, read]) {
+                image.copy_from_slice(&view.texture.words());
+            }
+        }
+    });
+    title.heaps().texture_viewed(&Viewed {
+        resource,
+        address,
+        desc: desc.clone().try_into().unwrap(),
+    });
+    let table = |n: u32| (title.host as usize + IMAGE_TABLE_AT + n as usize * TABLE_BYTES) as u64;
+    let (read, unordered) = (LAYOUT_SHADER_RESOURCE, LAYOUT_UNORDERED_ACCESS);
+    let mut opening = Recording::new();
+    move_part(&mut opening, &desc, ALL_SUBRESOURCES, [read, unordered]);
+    let mut lists = vec![opening];
+    for mip in 0..MIPS {
+        let program = usize::from(mip != 0);
+        let mut storing = dispatch_list(program, Some(table(mip)), [1, 1, 1]);
+        move_part(&mut storing, &desc, [mip, 0, 0, 0, 0, 0], [unordered, read]);
+        lists.push(storing);
+    }
+    lists.push(dispatch_list(2, Some(table(0)), [1, 1, 1]));
+    let executed = title.execute_all(&lists.iter().collect::<Vec<_>>());
+    assert_eq!(executed.barriers_refused.total(), 0, "{executed:?}");
+    assert_eq!(counted(executed), (5, 0, 0), "{executed:?}");
+    // 1 in the first level, and 1 more in each after it.
+    assert_eq!(dwords_at(table(0), 4)[0], GROUP_LANES * MIPS);
 }
 
 /// Bytes of a 64 KiB tile.
@@ -3489,6 +3995,176 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     assert!(texels.chunks_exact(CHANNELS).all(|texel| texel == red));
 }
 
+/// [`TEXELS`], but lane `l` reads the texel at x and y = `l % 8` times the
+/// table's first dword, of slice `l / 8` of an array.
+fn slice_texels() -> Vec<u32> {
+    let words = TEXELS.iter().flat_map(|&word| match word {
+        0x2c04_0083 => vec![0x2c06_0083], // v_lshrrev_b32_e32 v3, 3, v0
+        0xd569_0002 => vec![0x7e04_0301], // v_mov_b32_e32 v2, v1
+        0x0000_1502 => vec![],
+        // image_load v[4:7], v[1:3], s[40:47] dmask:0xf 2D_ARRAY unorm
+        0xf000_1f08 => vec![0xf000_1f28],
+        word => vec![word],
+    });
+    words.collect()
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 139): the textures
+/// the title lays in its own memory and views there reach a dispatch: the
+/// slices of an array and the faces of its cubes, each from the first the T#
+/// names on, at a later mip level too; a 2D view of an array, of its first
+/// slice; the levels of a texture in the title's own rows; and the three
+/// channels of an R9G9B9E5_SHAREDEXP texel and the four numbers of an
+/// R8G8B8A8_UINT one. On WARP.
+#[test]
+fn slices_cubes_and_rows_viewed_in_title_memory_reach_a_dispatch() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const RGBA8: u32 = 28;
+    const RGBA8_UINT: u32 = 30;
+    const R32_FLOAT: u32 = 41;
+    const R9G9B9E5: u32 = 67;
+    /// The host's rows, and the title's own.
+    const ROWS: [u32; 2] = [0, 0x100];
+    const CUBE: u32 = 9;
+    const CUBE_ARRAY: u32 = 10;
+    const MEMORY_TILES: u32 = 4;
+    // Each dword of title memory is a texel of its own.
+    let texel = |format: u32, n: u32| match format {
+        R32_FLOAT => (n as f32).to_bits(),
+        RGBA8 | RGBA8_UINT => (n + 1).wrapping_mul(0x0102_0305),
+        _ => n.wrapping_mul(0x9e37_79b9),
+    };
+    let channels = |format: u32, texel: u32| match format {
+        R32_FLOAT => [f32::from_bits(texel), 0.0, 0.0, 1.0],
+        RGBA8 => texel.to_le_bytes().map(|byte| f32::from(byte) / 255.0),
+        RGBA8_UINT => texel.to_le_bytes().map(f32::from),
+        _ => {
+            let unit = 2f32.powi((texel >> 27) as i32 - 24);
+            let [r, g, b] = [0, 9, 18].map(|at| (texel >> at & 0x1ff) as f32 * unit);
+            [r, g, b, 1.0]
+        }
+    };
+    let programs = [TEXELS, &slice_texels()]
+        .map(|program| counts_of(program, &lower_compute(program, STEP_LIMIT), GROUP_THREADS));
+    let title = Title::of(&gpu, Programs(programs.into()), BTreeSet::new(), |_| ());
+    let table = title.host as u64 + IMAGE_TABLE_AT as u64;
+    let mut memory = HostPages::new(MEMORY_TILES).unwrap();
+    let address = memory.at() as u64;
+
+    let array = |levels, slices| (Shape::Layers, None, levels, slices);
+    let cubes = |dimension, slices| (Shape::Layers, Some(dimension), [0, 1], slices);
+    let plane = |levels| (Shape::Plane, None, levels, [0, 1]);
+    // A texture's format, sides, slices, levels and layout; its views, each a
+    // shape, a cube's dimension, its levels and its slices; and the slices the
+    // lanes then read.
+    for (format, sides, (slices, mips), layout, views) in [
+        (
+            RGBA8,
+            [1, 1],
+            (12, 1),
+            ROWS[0],
+            vec![
+                (array([0, 1], [0, 12]), 0..8),
+                (array([0, 1], [5, 7]), 5..12),
+                (cubes(CUBE, [0, 0]), 0..6),
+                (cubes(CUBE_ARRAY, [6, 1]), 6..12),
+                (plane([0, 1]), 0..1),
+            ],
+        ),
+        (
+            RGBA8_UINT,
+            [1, 1],
+            (6, 1),
+            ROWS[1],
+            vec![(cubes(CUBE, [0, 0]), 0..6), (plane([0, 1]), 0..1)],
+        ),
+        (
+            R32_FLOAT,
+            [128, 72],
+            (1, 7),
+            ROWS[1],
+            [0, 1, 3].map(|at| (plane([at, 7 - at]), 0..1)).into(),
+        ),
+        (
+            R9G9B9E5,
+            [64, 32],
+            (3, 2),
+            ROWS[0],
+            vec![(array([1, 1], [1, 2]), 1..3), (plane([0, 1]), 0..1)],
+        ),
+    ] {
+        let dwords = memory.bytes().chunks_exact_mut(4);
+        for (n, dword) in (0..).zip(dwords) {
+            dword.copy_from_slice(&texel(format, n).to_le_bytes());
+        }
+        let desc = shaped_desc(format, Shape::Layers, slices, mips);
+        let desc = laid_out_desc(desc, sides, layout);
+        title.heaps().texture_viewed(&Viewed {
+            resource: 0,
+            address,
+            desc: desc.clone().try_into().unwrap(),
+        });
+        let texels_of = |level: u32| sides.map(|side| side >> level);
+        let level_texels = |level| texels_of(level).iter().product::<u32>();
+        let slice_texels: u32 = (0..mips.into()).map(level_texels).sum();
+        for ((shape, cube, levels, of), read) in views {
+            let view = shaped_view_desc(format, shape, levels, of);
+            let view = match cube {
+                Some(dimension) => with(view, DIMENSION, dimension),
+                None => view,
+            };
+            let view = TextureView::at_address(&desc, &at_address(view, address)).unwrap();
+            let [width, height] = texels_of(levels[0]);
+            // As far apart as the image's shorter side lets eight lie.
+            let step = width.min(height) / 8;
+            let t_sharp = view.texture.words();
+            for (at, words) in [(TEXEL_STEP_AT, &[step][..]), (IMAGES_IN_TABLE, &t_sharp)] {
+                let to = (table + at as u64) as *mut u32;
+                // SAFETY: inside the allocation, which no list now uses.
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+            }
+            let program = usize::from(shape == Shape::Layers);
+            let executed = title.execute(&dispatch_list(program, Some(table), [1, 1, 1]));
+            let want = Executed {
+                dispatches_made: 1,
+                dispatches_loaded: 1,
+                ..Executed::default()
+            };
+            assert_eq!(executed, want);
+            let left = dwords_at(table + TEXELS_AT as u64, TEXEL_LANES * CHANNELS * 4);
+            let level_at: u32 = (0..levels[0]).map(level_texels).sum();
+            for (lane, got) in (0..).zip(left.chunks_exact(CHANNELS)) {
+                // Each eight lanes are a row of the 2D program's texels, and a
+                // slice of the array's.
+                let (x, eight) = (lane % 8 * step, lane / 8);
+                let (slice, y) = match shape {
+                    Shape::Plane => (read.start, eight * step),
+                    _ => (read.start + eight, x),
+                };
+                if !read.contains(&slice) {
+                    continue;
+                }
+                let at = slice * slice_texels + level_at + y * width + x;
+                let want = channels(format, texel(format, at));
+                let got = [0, 1, 2, 3].map(|c| match format {
+                    RGBA8_UINT => got[c] as f32,
+                    _ => f32::from_bits(got[c]),
+                });
+                // A host may be a unit in the last place off for a byte.
+                let close = (want.iter().zip(got)).all(|(want, got)| (want - got).abs() < 1e-6);
+                assert!(
+                    close,
+                    "format {format}, {view:?}: slice {slice}, lane {lane}: {got:?}, not {want:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Loads into the eight SGPRs from `first` on, for each `(first, byte)` of
 /// `loads`, the T# off the view heap, its low half in s6, at the index in
 /// byte `byte` of the block whose V# is first in the table whose low half is
@@ -3973,6 +4649,13 @@ fn dwords_at(address: u64, bytes: usize) -> Vec<u32> {
     // SAFETY: a live allocation of the test's; the replayer has waited for
     // its lists before `execute` returns.
     unsafe { std::slice::from_raw_parts(address as *const u32, bytes / 4).to_vec() }
+}
+
+/// Writes `dwords` at `address`, in a test's allocation the replayer has
+/// finished with.
+fn write_dwords(address: u64, dwords: &[u32]) {
+    // SAFETY: the allocation holds them there.
+    unsafe { std::ptr::copy_nonoverlapping(dwords.as_ptr(), address as *mut u32, dwords.len()) };
 }
 
 /// [`TABLE_STORES`]' entry as program 0, its launch map a table at s4 and
@@ -5409,7 +6092,7 @@ fn table_draw() -> DrawPipeline<'static> {
     };
     DrawPipeline {
         launch: Ok(Box::leak(Box::new(launch))),
-        fetch: Some(Box::leak(Box::new(position_facts()))),
+        fetch: Box::leak(Box::new([position_facts()])),
         table_slots: [&[(1, 0)], &[(COLOUR_TABLE, 0), (COLOUR_TABLE, 1)]],
         ..pipeline_with(
             &lower_lane_fetching(FETCH_AND_LOAD, STEP_LIMIT, &position_fetch(), true),
@@ -5465,7 +6148,12 @@ fn a_draw_reads_through_every_table_its_stages_name() {
     write_table_of(colours, colour, &IMAGE_COLOUR, [0; DESCRIPTOR_BYTES]);
     let wide = |colours, clear| {
         let root = (0, title.address);
-        let buffer = Some(title.fetched());
+        // Past its commit's end: one buffer, unlike several (step 141), need
+        // not be given whole.
+        let buffer = Some(VertexBuffer {
+            size: HOST_BYTES as u32 + FETCHED_STRIDE,
+            ..title.fetched()
+        });
         let mut list = list_into(FLOAT4, RESOURCE, WIDE, root, buffer, 0, clear);
         for (index, handle) in [(1, scales.address()), (COLOUR_TABLE.into(), colours)] {
             list.push(Command::GraphicsRootTable { index, handle });
@@ -5605,7 +6293,7 @@ fn each_stage_of_a_draw_loads_off_the_view_heap_in_a_commit_of_its_own() {
             ),
             DrawPipeline {
                 launch: Ok(Box::leak(Box::new(plain))),
-                fetch: Some(Box::leak(Box::new(position_facts()))),
+                fetch: Box::leak(Box::new([position_facts()])),
                 table_slots: [&[(1, 0)], &[]],
                 ..pipeline_with(
                     &lower_lane_fetching(&vertex, STEP_LIMIT, &position_fetch(), true),

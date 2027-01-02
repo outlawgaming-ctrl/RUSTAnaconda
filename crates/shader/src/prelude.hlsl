@@ -11,20 +11,18 @@
 
 // Where the wave's state is (`ld`, `st`) comes before this text: a buffer
 // of waves for the compute entry, the invocation's own array for a draw's.
-// So do the two memory regions every wave is given, `memory` and
-// `memory1`, and their dword readers `memory_load` and `memory1_load`:
-// read-only for every entry but a compute program's, which writes them
-// (lib.rs, READ_MEMORY and WRITTEN_MEMORY). A compute program's waves are
-// given a third, `memory2` (`memory2_load`); MEMORY_REGIONS says how many
-// a wave is given. Each holds its region's dwords
-// raw (see state.rs, memory_image), so a buffer placed over title memory
-// can be bound.
+// So do the MEMORY_REGIONS memory regions every wave is given, `memory`,
+// `memory1` and on, and their dword readers `memory_load`, `memory1_load`
+// and on: read-only for every entry but a compute program's, which writes
+// them (lib.rs, READ_MEMORY; compute.rs, written_memory; mesh.rs,
+// read_memory). Each holds its region's dwords raw (see state.rs,
+// memory_image), so a buffer placed over title memory can be bound.
 //
 // The launch block (see state.rs, Layout::launch): the scalar head a draw
 // launches its wave with, then the tail, which starts with the first
 // region's header at LAUNCH_REGION: its base address as a pair, its dwords'
 // count. The second region's header, shaped the same, is at LAUNCH_REGION1,
-// and a compute program's third region's at LAUNCH_REGION2.
+// the third's at LAUNCH_REGION2 and each after it in order from there.
 StructuredBuffer<uint> launch : register(t1);
 // The second region, `memory1`, is the title region of a draw's first
 // descriptor table, whose handle a launch SGPR holds. Its header's count
@@ -108,8 +106,9 @@ uint4 scalar_descriptor(uint first)
     uint high = ld(first + 1u);
     uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
     uint records = ld(first + 2u);
-    bool read = (high & SWIZZLE_ENABLE) == 0u && (ld(first + 3u) & TYPE_BITS) == 0u
-        && (stride == 0u || records <= 0xffffffffu / stride);
+    // Both sides of || are evaluated, and a divisor of 0 has no result.
+    bool fits = stride == 0u || records <= 0xffffffffu / max(stride, 1u);
+    bool read = (high & SWIZZLE_ENABLE) == 0u && (ld(first + 3u) & TYPE_BITS) == 0u && fits;
     uint bound = stride == 0u ? records : records * stride;
     return uint4(ld(first), high & BASE_HIGH, read ? 2u : 0u, bound);
 }

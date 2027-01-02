@@ -94,7 +94,7 @@ pub const DRAW_MEMORY_ROOTS: [u32; COMPUTE_REGIONS] = [
     VERTEX_IMAGE_ROOT + 6,
 ];
 
-/// The region of title memory a draw's vertices may write
+/// The region of title memory a draw's vertices and pixels may write
 /// ([`WRITTEN_REGISTER`]), after those of [`DRAW_MEMORY_ROOTS`] in a wide
 /// [`root_signature`]. The vertex entry's `stops` stand in for a draw that
 /// is given none, as a root UAV cannot be null: no store reaches them.
@@ -322,10 +322,9 @@ fn shader_model_6(device: &ID3D12Device) -> bool {
 /// A `wide` one, of a pipeline given a list of regions
 /// (`anaconda_memory::DrawPipeline::wide`, docs/shader-draw-form.md §12.4
 /// step 93), then has each later region's buffer, `memory2` to `memory7`
-/// (t71 to t76, [`DRAW_MEMORY_ROOTS`]), for every stage, and for the vertex
-/// stage the one of them it may write, a UAV (u1, [`WRITTEN_ROOT`]), and the
-/// commits draws' stops named, for every stage ([`DRAW_LEARNED_ROOTS`]): 33
-/// dwords.
+/// (t71 to t76, [`DRAW_MEMORY_ROOTS`]), the one of them an entry may write, a
+/// UAV (u8, [`WRITTEN_ROOT`]), and the commits draws' stops named
+/// ([`DRAW_LEARNED_ROOTS`]), all for every stage: 33 dwords.
 pub fn root_signature(
     device: &ID3D12Device,
     wide: bool,
@@ -367,8 +366,7 @@ pub fn root_signature(
             parameters.push(descriptor_parameter(srv, register));
         }
         assert_eq!(parameters.len(), WRITTEN_ROOT as usize);
-        let (written, vertex) = (WRITTEN_REGISTER.into(), D3D12_SHADER_VISIBILITY_VERTEX);
-        parameters.push(parameter(uav, written, vertex));
+        parameters.push(descriptor_parameter(uav, WRITTEN_REGISTER));
         assert_eq!(parameters.len(), DRAW_LEARNED_ROOTS[0] as usize);
         parameters.extend(learned_parameters(&learned));
     }

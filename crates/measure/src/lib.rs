@@ -172,20 +172,32 @@ pub enum Hatch {
     ShaderStopped,
     /// A copy skipped because a target used a stand-in format, or a
     /// captured frame whose shown target could not be read back (not one
-    /// 8-bit RGBA sample, or a host failure; first-draw PR L).
+    /// 8-bit RGBA sample, or a host failure; first-draw PR L), or a copy
+    /// into a texture of the title (list slots 85 and 86) not made: what its
+    /// destination holds is then counted as `PlaceholderTexture` by each
+    /// read, also one given the older bytes of title memory there
+    /// (docs/shader-draw-form.md §12.4 steps 128 and 139).
     CopySkipped,
     /// A CPU read of GPU-written memory that was not read back.
     ReadbackDropped,
-    /// A placeholder or neutral texture drawn instead of the real one.
+    /// A placeholder or neutral texture drawn instead of the real one, or one
+    /// that may lack what the host or the title last put at its address
+    /// (docs/shader-draw-form.md §12.4 step 139).
     PlaceholderTexture,
     /// A texture the host loaded from title memory, where the title reads
-    /// its files' bytes (docs/shader-draw-form.md §12.4 step 89). Two things
-    /// are assumed: that its bytes lie in the order the GPU vendor's public
-    /// address library gives for the description's layout, which no run has
-    /// checked yet, and that they do not change between two views the title
-    /// makes of them, as nothing watches them. Counted once for each made
-    /// draw or dispatch that reads one. Removed when a run has checked the
-    /// order and the pool's write watch answers for the bytes.
+    /// its files' bytes or writes its own (docs/shader-draw-form.md §12.4
+    /// steps 89 and 139). Three things are assumed: that its bytes lie, tiled,
+    /// in the order the GPU vendor's public address library gives for the
+    /// description's layout, or in rows, where the host's own answers put
+    /// them, which no run has checked yet; that they do not change between
+    /// two views the title makes of them, as nothing watches them; and that
+    /// they lack nothing the host drew, stored or copied over them: a read
+    /// where the host noted such work at their address counts
+    /// `PlaceholderTexture` too, but none is noted at another address of the
+    /// same memory, or of a resource released since.
+    /// Counted once for each made draw or dispatch that reads one. Removed
+    /// when a run has checked the order, the pool's write watch answers for
+    /// the bytes, and what the host writes there reaches them.
     TextureLoadAssumed,
     /// An `image_sample`, `image_sample_b` or `image_sample_l` whose level of
     /// detail and anisotropic taps are not shown to be the console's own
@@ -198,32 +210,37 @@ pub enum Hatch {
     /// of them reads, whether or not its S# and T# leave anything to choose.
     /// Removed when the console's rules are established.
     SampleFootprintAssumed,
-    /// A draw whose pixel program stores to an image, or counts in one,
-    /// under a depth, stencil or depth bounds test that may reject its
-    /// pixel (docs/shader-draw-form.md §12.4 step 124): the host tests after
+    /// A draw whose pixel program stores to an image or a buffer, or counts
+    /// in one, under a depth, stencil or depth bounds test that may reject its
+    /// pixel (docs/shader-draw-form.md §12.4 steps 124 and 138): the host tests after
     /// the program, so a rejected pixel's store is kept, and which of the
     /// two comes first on the console is a field of the program's record
     /// whose reading no run has checked. Counted once for each such made
     /// draw, whether or not a pixel was rejected. Removed when the field is
     /// read and the host's entry follows it.
     PixelStoreDepthAssumed,
-    /// A draw whose vertex program was given a region of title memory to
-    /// store to (docs/shader-draw-form.md §12.4 step 130). How often the
-    /// host runs a vertex, and in what order, is its own choice, as it is
-    /// the console's, so a store of more than a value the vertex alone
-    /// makes may differ; and the host reads the same bytes through another
-    /// buffer in the draw's other stages and in its index buffer, where
-    /// D3D12 says nothing of which of the two a read sees. Counted once for
-    /// each such made draw, whether or not a vertex stored. Removed when
-    /// the title's programs are shown to store nothing either can change.
-    VertexStoreAssumed,
+    /// A draw whose vertex or pixel program was given a region of title
+    /// memory to store to (docs/shader-draw-form.md §12.4 steps 130 and
+    /// 138). How often the host runs a vertex, and in what order it runs
+    /// vertices or pixels, is its own choice, as it is the console's, so
+    /// stores that meet may leave something else, and a typed store of
+    /// channels narrower than a dword that meets another a mix of both. A
+    /// pixel run with its quad stores its own dwords alone, so what it then
+    /// loads may lack what the quad's others stored. And the host reads the
+    /// same bytes through another buffer in the draw's other stages and in
+    /// its index buffer, where D3D12 says nothing of which of the two a read
+    /// sees. Counted once for each such made draw, whether or not a lane
+    /// stored. Removed when the title's programs are shown to store and load
+    /// nothing these can change.
+    DrawStoreAssumed,
     /// A result of an occlusion query written for the title as not known
-    /// (docs/shader-draw-form.md §12.4 step 126), one for each: a draw of
-    /// the query was not made or may have read an old count, the title did
-    /// not end it, its list was never executed or the host could not count.
+    /// (docs/shader-draw-form.md §12.4 steps 126 and 136), one for each: a
+    /// draw of the query was not made, reached a shader stop or may have read
+    /// an old count, the title did not end it, its list was never executed or
+    /// the host could not count.
     /// The title skips its visibility callbacks for such a result (read in
     /// run 76); that this leaves the object shown is inferred. Removed when
-    /// every draw is made.
+    /// every draw is made and none stops.
     QueryResultUnknown,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
@@ -421,7 +438,7 @@ pub enum Hatch {
     ComputeLaunchAssumed,
     /// The host replayer submitted the work it had recorded so far in an
     /// execute and waited for it to run, so an indirect argument a made
-    /// dispatch, or a made draw's vertices, may have written could be read
+    /// dispatch, or a made draw's stores, may have written could be read
     /// on the CPU (compute replay plan C6). A real wait, not a skipped one:
     /// it is counted because it splits the execute's host work and costs frame
     /// time. Counted once per wait. Removed by a host `ExecuteIndirect`
@@ -578,14 +595,14 @@ pub enum Hatch {
     /// `ShaderStopped`. Counted once per such dispatch or stage whose address
     /// was learned or replaced one. Removed when a run shows none.
     RegionLearnedFromStop,
-    /// A whole list barrier record (list slot 146) on a resource the host
-    /// holds out of step with the title's barriers, applied from the state
-    /// the host holds it in to the record's after state, not from the
-    /// title's before (docs/shader-draw-form.md §12.4 step 57). The host's
-    /// contents are the ones its own barriers kept, which may not be the
-    /// title's. Counted once per such record applied. Removed when every
-    /// barrier record the title makes is applied, so no resource is left
-    /// out of step.
+    /// A list barrier record (list slot 146) that names a subresource the
+    /// host holds out of step with the title's barriers, applied from the
+    /// states the host holds what it names in to the record's after state,
+    /// not from the title's before (docs/shader-draw-form.md §12.4 steps 57
+    /// and 125). The host's contents are the ones its own barriers kept,
+    /// which may not be the title's. Counted once per such record applied.
+    /// Removed when every barrier record the title makes is applied, so no
+    /// subresource is left out of step.
     BarrierFromHostState,
     /// A call or batch of the queue's page mappings (queue slot 31) not
     /// served: the title GPU ranges it maps or unmaps are not changed on
@@ -676,7 +693,7 @@ pub enum Hatch {
     /// views.
     TwinNotWatched,
     /// A title region that is read as for `TwinSpilled` and that a dispatch,
-    /// or a draw whose vertices store, is given as a region to write, or a
+    /// or a draw that stores, is given as a region to write, or a
     /// value write names, so it keeps the in-place
     /// path with `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the
     /// tracked readback of design §2.3 (§12.4 step 67.5). A twin made
@@ -869,7 +886,7 @@ impl Hatch {
         Hatch::TextureLoadAssumed,
         Hatch::SampleFootprintAssumed,
         Hatch::PixelStoreDepthAssumed,
-        Hatch::VertexStoreAssumed,
+        Hatch::DrawStoreAssumed,
         Hatch::QueryResultUnknown,
         Hatch::StubReturned,
         Hatch::FrameDropped,

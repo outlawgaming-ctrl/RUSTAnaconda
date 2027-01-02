@@ -1,104 +1,88 @@
 
 // A typed store's helpers (anaconda_wave::store, Wave64::typed_targets
 // and typed_write), added after the prelude to a program lowered with
-// writable memory the first time one of its instructions is a typed
-// store. They write through memory_merge (compute.rs, written_memory).
+// writable memory, or to a pixel's that stores, the first time one of its
+// instructions is a typed store. They write through memory_merge
+// (compute.rs).
 
-// The channel bits typed format `facts` stores for dword `value`, with y
-// 1, or y 0 when no bits' typed_channel gives `value` back
-// (anaconda_wave::memory::Typed::stored). The candidate is the nearest
-// bits; an exact value's nearest is the same in single and double floats.
-uint2 typed_stored(uint value, uint facts)
+// The bits each channel, of `bits` bits, stores of `data` as `number`, with
+// `held` whether field_channels gives `data` back from them
+// (anaconda_wave::memory::Typed::stored). The candidate is the nearest bits;
+// an exact value's nearest is the same in single and double floats.
+uint4 fields_stored(uint4 data, uint4 bits, uint number, out bool4 held)
 {
-    uint size_log = facts & TYPED_SIZE_LOG;
-    uint number = (facts >> TYPED_NUMBER_SHIFT) & TYPED_FIELD_MASK;
-    uint mask = size_log == 0u ? 0xffu : size_log == 1u ? 0xffffu : 0xffffffffu;
-    float f = asfloat(value);
-    float unsigned_max = float(mask);
-    float signed_max = float(mask >> 1u);
-    uint as_unorm = (uint)clamp(round(f * unsigned_max), 0.0, unsigned_max) & mask;
-    uint as_snorm = asuint((int)clamp(round(f * signed_max), -signed_max, signed_max)) & mask;
-    uint candidate = size_log == 2u ? value
-        : number == TYPED_UINT || number == TYPED_SINT ? value & mask
-        : number == TYPED_UNORM ? as_unorm
-        : number == TYPED_SNORM ? as_snorm
-        : half_rounded(value, true);
-    uint2 made = typed_channel(candidate, facts);
-    return uint2(candidate, made.y == 1u && made.x == value ? 1u : 0u);
-}
-
-// `bits` moved to byte `sub` of a dword, by constant shifts.
-uint channel_placed(uint bits, uint sub)
-{
-    return sub == 0u ? bits : sub == 1u ? bits << 8u : sub == 2u ? bits << 16u : bits << 24u;
+    uint4 mask = 0xffffffffu >> (32u - bits);
+    float4 f = asfloat(data);
+    float4 high = float4(number == TYPED_SNORM ? mask >> 1u : mask);
+    float4 low = number == TYPED_SNORM ? -high : 0.0;
+    uint4 norm = asuint((int4)clamp(round(f * high), low, high));
+    // A subnormal half float is its fraction times 2^-24.
+    uint4 magnitude = data & ~FLOAT_SIGN;
+    uint4 normal = (magnitude - (HALF_TO_FLOAT_BIAS << FLOAT_FRACTION_BITS)) >> HALF_DROPPED_BITS;
+    bool4 subnormal = magnitude < ((HALF_TO_FLOAT_BIAS + 1u) << FLOAT_FRACTION_BITS);
+    uint4 half_float = either(subnormal, (uint4)(asfloat(magnitude) * 16777216.0), normal);
+    half_float = either(magnitude == FLOAT_INFINITY, HALF_INFINITY, half_float) | ((data >> 16u) & HALF_SIGN);
+    uint4 candidate = mask & (number == TYPED_UINT || number == TYPED_SINT || bits.x == 32u ? data
+        : number == TYPED_FLOAT ? half_float >> (15u - min(bits, 15u))
+        : number == TYPED_UNORM || number == TYPED_SNORM ? norm
+        : asuint((int4)f));
+    // Only no bits set give 0, and a channel the format lacks stores none.
+    // Said apart, so that FXC drops the channels an instruction has not.
+    uint4 stored = either(bits == 0u, 0u, data);
+    bool4 none = stored == 0u;
+    held = either(none, 0u, field_channels(candidate, bits, number)) == stored;
+    return either(none, 0u, candidate);
 }
 
 // One lane's typed store: the element of format `facts` at byte `offset`
 // (a pair) with the SGPR offset `soffset` added, of record `index` when
 // `indexed`, through the descriptor at SGPR `first`, its channels made
 // from `data`. Gives 0, or the first TYPED_ code that applies: an
-// out-of-range element gives 0 and is not written. Writes nothing: each
-// channel's dword, bits and byte mask go to `places`, `values` and
-// `masks` for typed_write, a place PLACE_NOT_GIVEN where none is written.
-// Run for every lane before any lane writes, so a refused store writes
-// nothing.
+// out-of-range element gives 0 and is not written. Writes only when
+// `writing`, each channel's bytes in channel order, which a program asks
+// once no lane is refused, so a refused store writes nothing.
 uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset, uint soffset,
-    uint4 data, out uint2 places[4], out uint values[4], out uint masks[4])
+    uint4 data, bool writing)
 {
-    [unroll] for (uint n = 0u; n < 4u; n++)
+    uint4 bits = typed_bits(facts);
+    bool packed = is_packed(facts, bits);
+    bool4 held;
+    uint4 fields = fields_stored(data, bits, typed_number(facts), held);
+    if (packed)
     {
-        places[n] = uint2(0u, PLACE_NOT_GIVEN);
-        values[n] = 0u;
-        masks[n] = 0u;
+        uint4 shifted = fields << field_shifts(bits);
+        fields.x = shifted.x | shifted.y | shifted.z | shifted.w;
+        held.x = all(held);
     }
     uint size = typed_channel_bytes(facts);
-    uint count = typed_channels(facts);
-    uint3 counted = typed_at(first, size * count, indexed, index, add_pair(offset, soffset));
+    uint count = packed ? 1u : typed_channels(facts);
+    uint3 element = typed_at(first, size * count, indexed, index, add_pair(offset, soffset));
     uint3 uncounted = typed_at(first, size * count, indexed, index, offset);
     // One exit, no return inside the channel loop: with early returns,
     // WARP gave a lane's code as nonzero to its test and as 0 to the sum
     // after it.
-    uint code = counted.z != uncounted.z ? TYPED_SOFFSET
-        : counted.z == RANGE_OUT ? 0u
-        : counted.z == RANGE_STRADDLES ? TYPED_STRADDLES
-        : counted.z == RANGE_NOT_GIVEN ? TYPED_NOT_GIVEN
-        : (counted.x & (size - 1u)) != 0u ? TYPED_UNALIGNED
-        : 0u;
-    bool placing = code == 0u && counted.z == RANGE_IN;
-    uint mask = size == 1u ? 0xffu : size == 2u ? 0xffffu : 0xffffffffu;
-    // Unrolled to its four channels, as typed_lane's: it indexes a vector.
-    [unroll] for (uint c = 0u; c < 4u; c++)
+    uint code = element.z != uncounted.z ? TYPED_SOFFSET : element_refused(element, size, 0u);
+    bool placing = code == 0u && element.z == RANGE_IN;
+    uint mask = 0xffffffffu >> (32u - 8u * size);
+    // Each channel is moved to x, not named by `c`, as in typed_lane.
+    [loop] for (uint c = 0u; c < 4u; c++)
     {
         if (placing && code == 0u && c < count)
         {
-            uint2 at = add_pair(counted.xy, c * size);
+            uint2 at = add_pair(element.xy, c * size);
             uint2 place = mem_place(uint2(at.x & ~3u, at.y));
-            uint2 bits = typed_stored(data[c], facts);
-            if (place.y == PLACE_NOT_GIVEN)
+            code = place.y == PLACE_NOT_GIVEN ? TYPED_NOT_GIVEN : held.x ? 0u : TYPED_VALUE;
+            if (writing)
             {
-                code = TYPED_NOT_GIVEN;
-            }
-            else if (bits.y == 0u)
-            {
-                code = TYPED_VALUE;
-            }
-            else
-            {
-                places[c] = place;
-                values[c] = channel_placed(bits.x, at.x & 3u);
-                masks[c] = channel_placed(mask, at.x & 3u);
+                // By constant shifts, as in typed_lane.
+                uint2 placed = uint2(fields.x, mask);
+                placed = (at.x & 1u) != 0u ? placed << 8u : placed;
+                placed = (at.x & 2u) != 0u ? placed << 16u : placed;
+                memory_merge(place, placed.x, placed.y);
             }
         }
+        fields = fields.yzww;
+        held = held.yzww;
     }
     return code;
-}
-
-// Writes what typed_store found for a lane: each channel's bytes, keeping
-// the rest of its dword, in channel order.
-void typed_write(uint2 places[4], uint values[4], uint masks[4])
-{
-    memory_merge(places[0], values[0], masks[0]);
-    memory_merge(places[1], values[1], masks[1]);
-    memory_merge(places[2], values[2], masks[2]);
-    memory_merge(places[3], values[3], masks[3]);
 }

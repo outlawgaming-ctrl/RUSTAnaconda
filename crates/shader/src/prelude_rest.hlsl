@@ -23,21 +23,25 @@ uint2 byte_address(uint2 base, uint2 at)
     return address;
 }
 
+// mem_dword's of an address `within` its buffer's bounds, else 0 and 0. One
+// past them is not looked for: no region need hold it, and an entry that
+// learns would report it as an address to learn.
+uint2 mem_dword_in(uint2 address, bool within)
+{
+    uint2 dword = uint2(0u, 0u);
+    if (within)
+    {
+        dword = mem_dword(address);
+    }
+    return dword;
+}
+
 // The dword at byte `at` (a pair) of buffer `buffer` (buffer_shape's
 // form), with y 1 when it lies wholly within the bound and the memory
 // gives it, else 0 and 0.
 uint2 buffer_dword(uint4 buffer, uint2 at)
 {
-    uint2 loaded = mem_dword(byte_address(buffer.xy, at));
-    return buffer_holds(buffer, at, DWORD_BYTES) ? loaded : uint2(0u, 0u);
-}
-
-// Where a write puts the dword at byte `at` (a pair) of buffer `buffer`
-// (buffer_shape's form): mem_place's, PLACE_NOT_GIVEN past the bound.
-uint2 buffer_place(uint4 buffer, uint2 at)
-{
-    uint2 place = mem_place(byte_address(buffer.xy, at));
-    return buffer_holds(buffer, at, DWORD_BYTES) ? place : uint2(0u, PLACE_NOT_GIVEN);
+    return mem_dword_in(byte_address(buffer.xy, at), buffer_holds(buffer, at, DWORD_BYTES));
 }
 
 // Why an indexed lane load does not read through the descriptor at SGPR
@@ -70,17 +74,20 @@ uint2 times_stride(uint a, uint stride)
     return add_pair(uint2(high << HALF_DWORD_BITS, high >> HALF_DWORD_BITS), low);
 }
 
-// What indexed_dword's y gives for an out-of-range dword it does not read
+// What lane_dword's y gives for an out-of-range dword it does not read
 // as 0: its channel select is 1, or (OOB_SELECT 3) it straddles
 // num_records bytes.
 static const uint LOADED_SELECTS_ONE = 2u;
 static const uint LOADED_STRADDLES = 3u;
 
-// How indexed_at finds a dword: in range, out of range, or (OOB_SELECT 3)
-// out of range and straddling num_records bytes.
+// How indexed_at, lane_at and typed_at find a dword or an element: in
+// range, out of range, or (OOB_SELECT 3) out of range and straddling
+// num_records bytes; or past a raw descriptor's bound, where nothing is
+// given.
 static const uint RANGE_IN = 0u;
 static const uint RANGE_OUT = 1u;
 static const uint RANGE_STRADDLES = 2u;
+static const uint RANGE_NOT_GIVEN = 3u;
 
 // The dword at byte `offset` (a pair) of record `index` of the buffer at
 // SGPR `first`: its address as xy, and z RANGE_IN, RANGE_OUT or
@@ -103,205 +110,48 @@ uint3 indexed_at(uint first, uint index, uint2 offset)
     return uint3(byte_address(uint2(ld(first), high & BASE_HIGH), at), range);
 }
 
-// Dword `i` of an indexed lane load, at byte `offset` (a pair) of record
-// `index` of the buffer at SGPR `first`: y 1 when it is read, 0 when the
-// memory does not give it, LOADED_STRADDLES or LOADED_SELECTS_ONE when it
-// is out of range and refused; an out-of-range dword otherwise reads 0
-// (anaconda_wave::memory::Indexed).
-uint2 indexed_dword(uint first, uint index, uint2 offset, uint i)
+// The dword a lane access names, at byte `at` (a pair): of the raw buffer
+// `base` (descriptor_base's form), or where that is none (z 0) of record
+// `index` of the buffer at SGPR `first`. Its address as xy, and z a RANGE_
+// constant. So the two kinds of descriptor share one look at the memory.
+uint3 lane_at(uint4 base, uint first, uint index, uint2 at)
 {
-    uint3 at = indexed_at(first, index, offset);
-    uint2 loaded = mem_dword(at.xy);
+    uint3 placed;
+    if (base.z != 0u)
+    {
+        bool holds = buffer_holds(base, at, DWORD_BYTES);
+        placed = uint3(byte_address(base.xy, at), holds ? RANGE_IN : RANGE_NOT_GIVEN);
+    }
+    else
+    {
+        placed = indexed_at(first, index, at);
+    }
+    return placed;
+}
+
+// Dword `i` of a lane load, where lane_at puts it: y 1 when it is read, 0
+// when the memory does not give it, LOADED_STRADDLES or LOADED_SELECTS_ONE
+// when it is out of a record's range and refused; such a dword otherwise
+// reads 0 (anaconda_wave::memory::Indexed).
+uint2 lane_dword(uint4 base, uint first, uint index, uint2 at, uint i)
+{
+    uint3 placed = lane_at(base, first, index, at);
+    uint2 loaded = mem_dword_in(placed.xy, placed.z == RANGE_IN);
     bool one = ((ld(first + 3u) >> (i * SELECT_BITS)) & SELECT_MASK) == SELECT_ONE;
-    uint refused_y = at.z == RANGE_STRADDLES ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
-    return at.z == RANGE_IN ? loaded : uint2(0u, refused_y);
+    uint refused_y = placed.z == RANGE_STRADDLES ? LOADED_STRADDLES : one ? LOADED_SELECTS_ONE : 1u;
+    return placed.z == RANGE_IN || placed.z == RANGE_NOT_GIVEN ? loaded : uint2(0u, refused_y);
 }
 
-// Where a write puts the dword at byte `offset` (a pair) of record `index`
-// of the buffer at SGPR `first`: mem_place's when in range, else y
-// PLACE_DROPPED (not written) or PLACE_STRADDLES (refused).
-uint2 indexed_place(uint first, uint index, uint2 offset)
+// Where a lane's write puts the dword lane_at finds: mem_place's when in
+// range, else y PLACE_NOT_GIVEN (past a raw bound), PLACE_DROPPED (not
+// written) or PLACE_STRADDLES (refused).
+uint2 lane_place(uint4 base, uint first, uint index, uint2 at)
 {
-    uint3 at = indexed_at(first, index, offset);
-    uint2 place = mem_place(at.xy);
-    uint2 outside = uint2(0u, at.z == RANGE_STRADDLES ? PLACE_STRADDLES : PLACE_DROPPED);
-    return at.z == RANGE_IN ? place : outside;
-}
-
-// A typed format's facts (lib.rs, `typed_facts`; TYPED_FACTS by
-// number): 0 when the format is not read, else its channel bytes' log2
-// in bits 1:0, its channels in TYPED_CHANNELS_SHIFT and its number
-// (TYPED_UNORM ...) in TYPED_NUMBER_SHIFT.
-static const uint TYPED_FIELD_MASK = 7u;
-
-// Bytes of a channel of typed format `facts`.
-uint typed_channel_bytes(uint facts)
-{
-    uint size_log = facts & TYPED_SIZE_LOG;
-    return size_log == 0u ? 1u : size_log == 1u ? 2u : 4u;
-}
-
-// Channels of an element of typed format `facts`.
-uint typed_channels(uint facts)
-{
-    return (facts >> TYPED_CHANNELS_SHIFT) & TYPED_FIELD_MASK;
-}
-
-// Whether channel select `select` gives a dword of format `facts`: 0, 1
-// or one of its channels (anaconda_wave::memory::Typed::check_selects).
-bool select_fits(uint select, uint facts)
-{
-    return select == SELECT_ZERO || select == SELECT_ONE
-        || (select >= SELECT_X && select - SELECT_X < typed_channels(facts));
-}
-
-// The guard bit's place in a 32-bit window whose top bit is the leading
-// 1: below the 24 bits a single float keeps (the leading 1 and its
-// fraction).
-static const uint WINDOW_GUARD_BITS = 32u - (FLOAT_FRACTION_BITS + 1u) - 1u;
-
-// c / (limit - 1) as a single float's bits, rounded to nearest, for
-// 0 < c < limit - 1 and `limit` 2^m with m 7, 8, 15 or 16
-// (anaconda_wave::memory's `quotient`). The quotient's binary digits are
-// c's m digits repeated, so once c is normalised its first 32 are known
-// without a division, and as they repeat no tie is possible: it rounds
-// up exactly when the digit after the 24 kept is 1.
-uint norm_quotient(uint c, uint limit)
-{
-    uint2 n = normalised(c, limit);
-    uint d = n.x;
-    uint window = limit == 0x80u ? (d << 25u) | (d << 18u) | (d << 11u) | (d << 4u) | (d >> 3u)
-        : limit == 0x100u ? d * 0x01010101u
-        : limit == 0x8000u ? (d << 17u) | (d << 2u) | (d >> 13u)
-        : d * 0x00010001u;
-    uint exponent = FLOAT_BIAS - 1u - n.y;
-    uint significand = window >> (WINDOW_GUARD_BITS + 1u);
-    uint guard = (window >> WINDOW_GUARD_BITS) & 1u;
-    return (exponent << FLOAT_FRACTION_BITS) + significand - FLOAT_MIN_NORMAL + guard;
-}
-
-// The dword typed format `facts` makes of channel bits `raw`, with y 1,
-// or y 0 for a 16-bit float NaN (anaconda_wave::memory::Typed::channel).
-uint2 typed_channel(uint raw, uint facts)
-{
-    bool wide = (facts & TYPED_SIZE_LOG) == 2u;
-    uint number = (facts >> TYPED_NUMBER_SHIFT) & TYPED_FIELD_MASK;
-    uint sign = (facts & TYPED_SIZE_LOG) == 0u ? 0x80u : HALF_SIGN;
-    uint ones = sign * 2u - 1u;
-    uint unsigned_norm = raw == 0u ? 0u : raw == ones ? FLOAT_ONE : norm_quotient(raw, sign * 2u);
-    bool negative = (raw & sign) != 0u;
-    uint magnitude = negative ? sign * 2u - raw : raw;
-    uint signed_norm = (magnitude == 0u ? 0u : magnitude >= sign - 1u ? FLOAT_ONE : norm_quotient(magnitude, sign))
-        | (negative ? FLOAT_SIGN : 0u);
-    bool is_nan = ((raw >> HALF_FRACTION_BITS) & HALF_EXPONENT) == HALF_EXPONENT && (raw & HALF_FRACTION) != 0u;
-    uint value = number == TYPED_UINT || wide ? raw
-        : number == TYPED_SINT ? (raw ^ sign) - sign
-        : number == TYPED_UNORM ? unsigned_norm
-        : number == TYPED_SNORM ? signed_norm
-        : widened_half(raw);
-    return uint2(value, number == TYPED_FLOAT && !wide && is_nan ? 0u : 1u);
-}
-
-// Channel bits of `bytes` (1, 2 or 4) at byte `sub` (aligned to them) of
-// `dword`, by constant shifts.
-uint channel_bits(uint word, uint sub, uint bytes)
-{
-    uint bits8 = sub == 0u ? word & 0xffu : sub == 1u ? (word >> 8u) & 0xffu
-        : sub == 2u ? (word >> 16u) & 0xffu : word >> 24u;
-    uint bits16 = sub == 0u ? word & 0xffffu : word >> HALF_DWORD_BITS;
-    return bytes == 1u ? bits8 : bytes == 2u ? bits16 : word;
-}
-
-// How typed_at finds an element past a raw descriptor's bound.
-static const uint RANGE_NOT_GIVEN = 3u;
-
-// The typed element of `bytes` bytes at byte `offset` (a pair), of record
-// `index` when `indexed`, through the descriptor at SGPR `first`: its
-// address as xy, and z RANGE_IN, RANGE_OUT or RANGE_STRADDLES when
-// indexed (anaconda_wave::memory::Indexed::element), RANGE_IN or
-// RANGE_NOT_GIVEN past a raw bound (Buffer::bytes_at). A typed load and a
-// typed store both place an element by this.
-uint3 typed_at(uint first, uint bytes, bool indexed, uint index, uint2 offset)
-{
-    uint high = ld(first + 1u);
-    uint stride = (high >> STRIDE_SHIFT) & STRIDE_BITS;
-    uint records = ld(first + 2u);
-    uint mode = (ld(first + 3u) & OOB_SELECT_BITS) >> OOB_SELECT_SHIFT;
-    bool past_bytes = offset.y != 0u || offset.x > records || records - offset.x < bytes;
-    bool out_of_range = mode == OOB_SELECT_RAW ? past_bytes
-        : index >= records || (mode == OOB_SELECT_WITH_OFFSET && (offset.y != 0u || offset.x >= stride));
-    // In range by OOB_SELECT 0, the offset is below the stride.
-    bool straddles = mode == OOB_SELECT_RAW ? out_of_range && offset.y == 0u && offset.x < records
-        : mode == OOB_SELECT_WITH_OFFSET && !out_of_range && offset.x + bytes > stride;
-    uint4 raw = typed_base(first);
-    uint2 element = indexed
-        ? byte_address(uint2(ld(first), high & BASE_HIGH), add_pair(times_stride(index, stride), offset.x) + uint2(0u, offset.y))
-        : byte_address(raw.xy, offset);
-    uint range = !indexed ? (buffer_holds(raw, offset, bytes) ? RANGE_IN : RANGE_NOT_GIVEN)
-        : straddles ? RANGE_STRADDLES : out_of_range ? RANGE_OUT : RANGE_IN;
-    return uint3(element, range);
-}
-
-// One lane's typed load (anaconda_wave::memory, Wave64::typed_read and
-// typed_element): the element of format `facts` at byte `offset` (a
-// pair), of record `index` when `indexed`, through the descriptor at SGPR
-// `first`, its dwords by the channel selects `selects` into `result`.
-// Gives 0, or the first TYPED_ code that applies: an out-of-range element
-// gives 0s, or TYPED_SELECTS_ONE when `selects_one`.
-uint typed_lane(uint first, uint facts, bool indexed, uint index, uint2 offset, uint4 selects,
-    bool selects_one, out uint4 result)
-{
-    result = uint4(0u, 0u, 0u, 0u);
-    uint size = typed_channel_bytes(facts);
-    uint3 placed = typed_at(first, size * typed_channels(facts), indexed, index, offset);
-    if (placed.z == RANGE_STRADDLES)
-    {
-        return TYPED_STRADDLES;
-    }
-    if (placed.z == RANGE_OUT)
-    {
-        return selects_one ? TYPED_SELECTS_ONE : 0u;
-    }
-    if (placed.z == RANGE_NOT_GIVEN)
-    {
-        return TYPED_NOT_GIVEN;
-    }
-    uint2 element = placed.xy;
-    if ((element.x & (size - 1u)) != 0u)
-    {
-        return TYPED_UNALIGNED;
-    }
-    uint4 channels = uint4(0u, 0u, 0u, 0u);
-    uint count = typed_channels(facts);
-    // Unrolled to its four channels: FXC unrolls a loop that indexes a
-    // vector, and refuses one marked [loop] (X3531).
-    [unroll] for (uint c = 0u; c < 4u; c++)
-    {
-        if (c >= count)
-        {
-            break;
-        }
-        uint2 at = add_pair(element, c * size);
-        uint2 loaded = mem_dword(uint2(at.x & ~3u, at.y));
-        if (loaded.y == 0u)
-        {
-            return TYPED_NOT_GIVEN;
-        }
-        uint2 made = typed_channel(channel_bits(loaded.x, at.x & 3u, size), facts);
-        if (made.y == 0u)
-        {
-            return TYPED_HALF_NAN;
-        }
-        channels[c] = made.x;
-    }
-    uint number = (facts >> TYPED_NUMBER_SHIFT) & TYPED_FIELD_MASK;
-    uint one = number == TYPED_UINT || number == TYPED_SINT ? 1u : FLOAT_ONE;
-    [unroll] for (uint j = 0u; j < 4u; j++)
-    {
-        uint chosen = selects[j];
-        result[j] = chosen == SELECT_ZERO ? 0u : chosen == SELECT_ONE ? one : channels[chosen & 3u];
-    }
-    return 0u;
+    uint3 placed = lane_at(base, first, index, at);
+    uint2 place = mem_place(placed.xy);
+    uint outside = placed.z == RANGE_NOT_GIVEN ? PLACE_NOT_GIVEN
+        : placed.z == RANGE_STRADDLES ? PLACE_STRADDLES : PLACE_DROPPED;
+    return placed.z == RANGE_IN ? place : uint2(0u, outside);
 }
 
 // Whether a lane is active that the wave was neither launched with nor
@@ -884,14 +734,13 @@ uint permuted_byte(uint a, uint b, uint selector)
     return selector >= PERM_ONES ? 0xffu : constant;
 }
 
+// Its four bytes are written out: DXC goes over the whole entry again for
+// each loop it unrolls.
 uint v_perm_b32(uint a, uint b, uint c)
 {
-    uint d = 0u;
-    [unroll] for (uint place = 0u; place < 4u; place++)
-    {
-        d |= permuted_byte(a, b, (c >> (place * 8u)) & 0xffu) << (place * 8u);
-    }
-    return d;
+    uint low = permuted_byte(a, b, c & 0xffu) | permuted_byte(a, b, (c >> 8u) & 0xffu) << 8u;
+    uint high = permuted_byte(a, b, (c >> 16u) & 0xffu) | permuted_byte(a, b, c >> 24u) << 8u;
+    return low | high << 16u;
 }
 
 // The bits above the highest set bit, below the lowest set bit, and from

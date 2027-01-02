@@ -4,8 +4,8 @@
 //!
 //! The draws through the vertex and pixel entries are in [`draw`], a
 //! mesh shader's pass and draw in [`mesh`], a compute program's pass in
-//! [`compute`], its image accesses in [`image`], and those through the
-//! first real resolver in [`resolve`]. The
+//! [`compute`], its image accesses in [`image`], a pixel's buffer writes in
+//! [`pixel_store`], and those through the first real resolver in [`resolve`]. The
 //! tests of this binary take turns at WARP ([`turn`]; see
 //! `crates/d3d12/tests/warp.rs`: two queues of one device must not compile
 //! shaders at once).
@@ -14,11 +14,12 @@ mod compute;
 mod draw;
 mod image;
 mod mesh;
+mod pixel_store;
 mod resolve;
 
 use crate::corpus;
 use anaconda_d3d12::gpu::blit::{self, blob_bytes, buffer_desc, committed, transition};
-use anaconda_d3d12::gpu::draw::ShapeTableBuffer;
+use anaconda_d3d12::gpu::draw::{mesh_root_signature, ShapeTableBuffer};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::{Adapter, AdapterKind, GpuContext};
 use anaconda_harness::require_gpu;
@@ -48,6 +49,8 @@ use windows::Win32::Graphics::Direct3D12::{
 
 /// Bytes in a dword.
 const DWORD: usize = 4;
+/// What a buffer read in place of the written one holds.
+const STALE: u32 = 0xdead_beef;
 // The root parameters of the shader's bindings, the run's; only the tests
 // of image accesses bind the image's table, and a reading test's
 // `memory1` is bound to `memory` again when it gives no second region
@@ -254,7 +257,8 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let gpu =
         require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
             .and_then(|adapter| GpuContext::new(&adapter)));
-    let root = root_signature(&gpu);
+    // Of several buffers it reads every region a mesh stage does.
+    let root = mesh_root_signature(gpu.device()).unwrap();
     // The draw form's vertex entry of each fetching program compiles too.
     for program in corpus::FETCH_PROGRAMS {
         for fetch in &corpus::fetches() {
@@ -268,7 +272,8 @@ fn every_fetch_leaves_each_wave_as_the_interpreter_does() {
     let mut compiled = Compiled::default();
     corpus::check_fetching(|lowered, before, image, launch, waves| {
         let code = compiled.code(&lowered.hlsl(), PROFILE).unwrap();
-        run(&gpu, &root, &code, before, &[image], launch, waves, None)
+        let images = vec![image; lowered.memory_regions()];
+        run(&gpu, &root, &code, before, &images, launch, waves, None)
     });
 }
 
@@ -994,8 +999,7 @@ fn run(
 /// given (its header gives 0 dwords), the shape tables' image and rows
 /// (`Lowered::shape_image`) bound as buffers when not empty, the `launch`
 /// block, a `stops` buffer of `stops` zeroed dwords and the image's `table`
-/// if any, and gives back the states, each image and the stops in that order: each filled, run
-/// in place, and read back.
+/// if any, and gives back the states, each image and the stops in that order.
 #[allow(clippy::too_many_arguments)]
 fn run_writing(
     gpu: &GpuContext,
@@ -1011,39 +1015,59 @@ fn run_writing(
 ) -> Vec<Vec<u32>> {
     assert!((1..=regions).contains(&images.len()) && regions <= COMPUTE_REGIONS);
     let device = gpu.device();
-    let pipeline = pipeline(gpu, root, code);
     let tables = (!tables.is_empty()).then(|| ShapeTableBuffer::new(device, tables, rows).unwrap());
     let mut written = vec![Counter::filled(device, before)];
     written.extend(images.iter().map(|image| Counter::filled(device, image)));
     written.push(Counter::new(device, stops));
     let launch = uploaded(device, launch);
+    let (states, counts) = (&written[0], &written[written.len() - 1]);
+    let given = &written[1..=images.len()];
+    run_in_place(gpu, root, code, &written, waves, |list| {
+        // SAFETY: every buffer bound lives until `run_in_place` returns.
+        unsafe {
+            list.SetComputeRootUnorderedAccessView(WAVES, states.buffer.GetGPUVirtualAddress());
+            list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
+            for (n, root) in WRITABLE_MEMORY.into_iter().enumerate().take(regions) {
+                let region = given.get(n).unwrap_or(&given[0]);
+                list.SetComputeRootUnorderedAccessView(root, region.buffer.GetGPUVirtualAddress());
+            }
+            list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());
+            if let Some(tables) = &tables {
+                tables.bind(list);
+            }
+            bind_images(list, table);
+        }
+    })
+}
+
+/// Runs `code` over `root` for `waves` threads with what `bind` binds, and
+/// gives back what it leaves in each of `written`: each filled, run in place,
+/// and read back.
+fn run_in_place(
+    gpu: &GpuContext,
+    root: &ID3D12RootSignature,
+    code: &[u8],
+    written: &[Counter],
+    waves: usize,
+    bind: impl FnOnce(&ID3D12GraphicsCommandList),
+) -> Vec<Vec<u32>> {
+    let device = gpu.device();
+    let pipeline = pipeline(gpu, root, code);
     let allocator: ID3D12CommandAllocator =
         unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
     let list: ID3D12GraphicsCommandList =
         unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None) }
             .unwrap();
-    let (states, counts) = (&written[0], &written[written.len() - 1]);
-    let given = &written[1..=images.len()];
     // SAFETY: every resource recorded lives until the GPU has run the list.
     unsafe {
-        for buffer in &written {
+        for buffer in written {
             buffer.fill(&list);
         }
         list.SetComputeRootSignature(root);
         list.SetPipelineState(&pipeline);
-        list.SetComputeRootUnorderedAccessView(WAVES, states.buffer.GetGPUVirtualAddress());
-        list.SetComputeRootShaderResourceView(LAUNCH, launch.GetGPUVirtualAddress());
-        for (n, root) in WRITABLE_MEMORY.into_iter().enumerate().take(regions) {
-            let region = given.get(n).unwrap_or(&given[0]);
-            list.SetComputeRootUnorderedAccessView(root, region.buffer.GetGPUVirtualAddress());
-        }
-        list.SetComputeRootUnorderedAccessView(STOPS, counts.buffer.GetGPUVirtualAddress());
-        if let Some(tables) = &tables {
-            tables.bind(&list);
-        }
-        bind_images(&list, table);
+        bind(&list);
         list.Dispatch(waves as u32, 1, 1);
-        for buffer in &written {
+        for buffer in written {
             buffer.copy_out(&list);
         }
         list.Close().unwrap();

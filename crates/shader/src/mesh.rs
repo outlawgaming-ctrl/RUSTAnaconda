@@ -4,16 +4,16 @@
 //! ([`assembly`]) draws what each group's two waves left in the `waves`
 //! buffer, by the rules of `anaconda_wave::mesh::assemble`.
 
+use crate::compute::memory_store;
 use crate::draw::{exports, stage_fields, FIRST_REASON_SLOT, STEP_LIMIT_SLOT};
-use crate::emit::{region_buffer, Emitter};
+use crate::emit::{region_buffer, written_regions, Emitter};
 use crate::state::{
-    launch_region, ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP,
+    ExportFlags, ExportSlot, Slot, Status, ALLOC, ALLOC_SENT, LAUNCH_FIRST_GROUP, LAUNCH_WRITTEN,
     SLOTS, STATUS,
 };
 use crate::{
-    draw_stop_names, indented, lowered, region_header, DrawError, Lowered, Stop, COMPUTE_REGIONS,
-    COMPUTE_STOPS, IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
-    WRITABLE_MEMORY_REGISTER,
+    draw_stop_names, indented, lowered, DrawError, Lowered, Stop, COMPUTE_REGIONS, COMPUTE_STOPS,
+    IMAGES_READ, IMAGE_REGISTER, MEMORY1_REGISTER, PARAMETERS_OUT, VERTEX_STOPS,
 };
 use anaconda_rdna::{EXP_PARAM_FIRST, EXP_POS_FIRST, EXP_PRIM};
 use anaconda_wave::access::DWORD_BITS;
@@ -51,10 +51,11 @@ pub const READ_MEMORY_REGISTERS: [u8; COMPUTE_REGIONS] = {
     ]
 };
 
-/// The UAV register of the region a wide vertex entry may write
-/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)): after its
-/// [`VERTEX_STOPS`], as a compute entry's first region.
-pub const WRITTEN_REGISTER: u8 = WRITABLE_MEMORY_REGISTER;
+/// The UAV register of the region a wide vertex or pixel entry may write
+/// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)): after the last
+/// stage's `stops`, as one root parameter gives it to both stages and the
+/// geometry entry's `stops` are at a register of their own too.
+pub const WRITTEN_REGISTER: u8 = crate::PIXEL_STOPS + 1;
 
 /// Host vertices of a primitive: its corners.
 const CORNERS: usize = 3;
@@ -159,19 +160,14 @@ pub fn lower_mesh_given(program: &[u32], vgprs: usize, learns: bool, step_limit:
 }
 
 /// The declarations of the `regions` memory regions a wide read-only entry
-/// reads ([`READ_MEMORY_REGISTERS`]), before the program: their dword
-/// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s, where the launch
-/// block says how many answer a 32-bit address
-/// ([`Layout::wide_launch`](crate::Layout::wide_launch)).
+/// reads ([`READ_MEMORY_REGISTERS`]), before the program, and their dword
+/// readers, as [`READ_MEMORY`](crate::READ_MEMORY)'s.
 pub(crate) fn read_memory(regions: usize) -> String {
     let mut text = format!(
         "
 // The memory regions a wave is given.
 static const uint MEMORY_REGIONS = {regions}u;
-// Where the launch block holds how many of them answer a 32-bit address.
-static const uint LAUNCH_LOW_REGIONS = {}u;
-",
-        launch_region(regions)
+"
     );
     for (n, register) in READ_MEMORY_REGISTERS.iter().enumerate().take(regions) {
         let buffer = region_buffer(n);
@@ -189,12 +185,13 @@ return {buffer}[index];
     text
 }
 
-/// The declaration of the region a storing vertex entry may write
+/// The declaration of the region a storing vertex or pixel entry may write
 /// ([`LaneLaunch::stores`](crate::LaneLaunch::stores)), after
 /// [`read_memory`] of the `regions` it reads: the buffer `stores_to` over that
 /// region's memory, where the launch block says which region it is
-/// ([`give_written`](crate::give_written)), and `memory_store`, which writes
-/// a dword of it.
+/// ([`give_written`](crate::give_written)), and [`memory_store`], which writes
+/// a dword of it. What else a pixel's writes need is in the tables
+/// (`Emitter::typed_store`, `Emitter::atomic_function`).
 pub(crate) fn stored_memory(regions: usize) -> String {
     format!(
         "
@@ -205,43 +202,10 @@ static const uint LAUNCH_WRITTEN_REGION = {}u;
 // region's own buffer: a wave reads what it stored.
 RWByteAddressBuffer stores_to : register(u{WRITTEN_REGISTER});
 
-// Writes `value` to the dword at `place` (mem_place's form); nothing where
-// it names no region.
-void memory_store(uint2 place, uint value)
-{{
-if (place.y == PLACE_FIRST)
-{{
-stores_to.Store(place.x * DWORD_BYTES, value);
-}}
-}}
-",
-        launch_region(regions) + 1
+{}",
+        LAUNCH_WRITTEN,
+        memory_store(&written_regions(regions, true))
     )
-}
-
-/// The steps of a wide read-only entry's `mem_dword` (regions_read.hlsl)
-/// that try each of `regions` regions, the last first. With `stores`, a
-/// storing entry's `mem_found` (regions_stored.hlsl).
-pub(crate) fn try_regions(regions: usize, stores: bool) -> String {
-    let step = |n| {
-        let (header, buffer) = (region_header(n), region_buffer(n));
-        let took = match stores {
-            false => format!(
-                "value = at.y != 0u ? {buffer}_load(at.x) : value;
-given |= at.y;"
-            ),
-            true => format!(
-                "found = at.y != 0u ? uint3({buffer}_load(at.x), at.x, {}u) : found;",
-                n + 1
-            ),
-        };
-        format!(
-            "at = region_index({header}, address);
-at = {n}u < answering ? at : uint2(0u, 0u);
-{took}"
-        )
-    };
-    (0..regions).rev().map(step).collect::<Vec<_>>().join("\n")
 }
 
 impl Lowered {

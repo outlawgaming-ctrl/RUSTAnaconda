@@ -492,6 +492,43 @@ fn a_report_names_the_stage_the_size_and_what_stops_the_program() {
 }
 
 #[test]
+fn a_stop_for_how_an_instruction_is_written_names_its_first_ones_words() {
+    /// `s_cbranch_scc1` past the next three dwords.
+    const OVER_3: u32 = 0xbf85_0003;
+    let program = [
+        // `s_load_dwordx4 s[4:7], s[0:1], null`, which is served: only what
+        // the wave holds stops it.
+        0xf408_0100,
+        0xfa00_0000,
+        OVER_3,
+        // `v_permlanex16_b32 v1, v0, s0, s1` and then of v2, with op_sel's
+        // bit 2, for which llvm-mc prints nothing.
+        0xd778_2001,
+        0x0004_0100,
+        ENDPGM,
+        OVER_3,
+        0xd778_2002,
+        0x0004_0100,
+        ENDPGM,
+        OVER_3,
+        // An image sample of texels, not of the unit square.
+        0xf080_1308,
+        0x0081_0b02,
+        ENDPGM,
+        REFUSED,
+    ];
+    let (line, _) = report(&container(&program), true);
+    let stops = line.split_once("stops at: ").unwrap().1;
+    assert_eq!(
+        stops,
+        "image_sample x1 [image_sample v[11:12], v[2:3], s[4:11], s[16:19] dmask:0x3 \
+         dim:SQ_RSRC_IMG_2D unorm (0xf0801308 0x00810b02)] s_load_dwordx4 x4 \
+         v_frexp_mant_f16_e32 x1 v_permlanex16_b32 (modifier not applied: op_sel) x2 \
+         [v_permlanex16_b32 v1, v0, s0, s1 (0xd7782001 0x00040100)]"
+    );
+}
+
+#[test]
 fn a_pipelines_draw_entries_are_made_or_say_why_not() {
     let shader = container(&[NOP, ENDPGM]);
     let pixel = patched_pixel(1);
@@ -1407,7 +1444,7 @@ fn the_draw_line_says_whether_the_vertex_entry_fetches() {
     assert_eq!(fetch_said(&refused), "; fetch refused: NoCall");
     let plan = Fetch {
         inputs: Vec::new(),
-        reads: 0,
+        slots: Vec::new(),
     };
     assert_eq!(fetch_said(&Some(Ok(plan))), "; fetches");
 }
@@ -1668,23 +1705,6 @@ fn compute_container_with_rows(
     container_with_psv0(&shader, &psv0(PSV0_INFO_SIZE, [64, 1, 1]))
 }
 
-/// As [`filled_record`], its user-SGPR table holding `rows`.
-fn record_with_rows(
-    len: usize,
-    code: &[u8],
-    rows: &[[u32; TABLE_ROW_DWORDS]],
-) -> (Vec<u8>, Vec<u8>) {
-    let (mut record, _) = filled_record(len, code);
-    let row_bytes = (TABLE_ROW_DWORDS * DWORD) as u64;
-    put(&mut record, USER_SGPR_TABLE.count_at, rows.len() as u32);
-    let second_at = after_code(len, code) + rows.len() as u64 * row_bytes;
-    put_qword(&mut record, SECOND_TABLE.offset_at, second_at);
-    (
-        record,
-        bytes(&[rows.concat(), SECOND_ROW.to_vec()].concat()),
-    )
-}
-
 /// What this proves (§12.4 steps 93 and 104): a vertex or pixel entry is
 /// given every region, and the slots its rows name, when they name the table
 /// of a root parameter other than 0, that one alone too, or the view heap;
@@ -1858,11 +1878,13 @@ fn a_draw_entry_learns_when_its_rows_name_the_view_heap() {
 
 #[test]
 fn a_wide_draw_entry_that_does_not_learn_is_what_it_was_before_any_did() {
-    // Pinned on the text before step 134.
+    // Pinned on the text before step 134, again when step 119's typed helpers
+    // left the prelude, the texts diffed to differ in that alone, by 137, and
+    // by 138, which moved the register of what the vertex's stores write.
     let texts = wide_entries([3, 16, 1, 0, 0x109]).map(|(_, text)| text);
     assert_eq!(
         crate::tests::digest(&texts.concat()),
-        7_543_136_744_315_222_675,
+        10_884_823_959_297_433_878,
         "{texts:?}"
     );
 }
@@ -2344,6 +2366,73 @@ fn a_vertex_entry_stores_only_where_the_host_can_follow_its_descriptor() {
     let image = vertex_of(&[0xf020_1f08, 0x0002_0004], &[table]);
     assert!(!writes(&image) && refused(&image), "{:?}", image.stops);
     assert_eq!((image.written, &image.table_slots[..]), (None, &[][..]));
+}
+
+/// The pixel entry of `program`, which has no target, whose record's table
+/// holds `rows`.
+fn pixel_of(program: &[u32], rows: &[[u32; TABLE_ROW_DWORDS]]) -> DrawEntry {
+    let code = code(&[program, &[ENDPGM]].concat());
+    let (mut record, tail) = record_with_rows(PIXEL_RECORD_BYTES, &code, rows);
+    put(&mut record, EXPORT_PATCH_DWORDS_AT, PATCH_DWORDS as u32);
+    let container = container_of(&fssm_with(&[PIXEL_STAGE], &record, &code, &tail));
+    pixel_entry(&container, &[], 0, None, StepLimits::BUILT_IN).unwrap()
+}
+
+/// What this proves (§12.4 step 138): a pixel's entry, a lane or its quad's,
+/// is made to store as a vertex's is, and an atomic there is a write like a
+/// store, but for one that returns, which stops by name whatever else the
+/// program writes.
+#[test]
+fn a_pixel_entry_stores_only_where_the_host_can_follow_its_descriptor() {
+    // s_load_dwordx4 s[0:3], s[8:9], 0x20, and the next slot's V#.
+    let [loaded, next] = [0x20, 0x40].map(|at| [0xf408_0004, 0xfa00_0000 | at]);
+    // buffer_atomic_add v4, s[0:3], 0 offen; and the same with glc.
+    let [add, returning] = [0xe0c8_1000, 0xe0c8_5000].map(|word| [word, 0x8000_0401]);
+    let table = [3, 8, 1, 0, 8];
+    let none: &[u32] = &[];
+    for (quad, held) in [(none, 1), (&crate::tests::RIGHT_OF_ROW, 4)] {
+        let made = |parts: &[&[u32]]| {
+            let entry = pixel_of(&[quad, &parts.concat()].concat(), &[table]);
+            let lanes = format!("static const uint HELD = {held}u;");
+            assert!(entry.hlsl.contains(&lanes), "{lanes}");
+            let writes = entry.hlsl.contains("RWByteAddressBuffer stores_to");
+            assert_eq!(entry.hlsl.contains("(t76)"), writes, "every region");
+            assert_eq!(entry.table_slots.is_empty(), !writes);
+            let stops = entry.stops.iter().map(Stop::to_string);
+            let stops: String = stops.collect::<Vec<_>>().join("; ");
+            (entry.written.map(|written| written.is_ok()), writes, stops)
+        };
+        let followed = |parts: &[&[u32]]| {
+            let (written, writes, stops) = made(parts);
+            assert_eq!((written, writes), (Some(true), true), "{stops}");
+            assert!(!stops.contains(&READ_ONLY.to_string()), "{stops}");
+            stops
+        };
+        let returns = anaconda_wave::store::PIXEL_RETURN.to_string();
+        for parts in [
+            &[&loaded[..], &STORE_S0][..],
+            &[&loaded, &add],
+            &[&loaded, &STORE_S0, &add],
+        ] {
+            assert!(!followed(parts).contains(&returns));
+        }
+        assert!(followed(&[&loaded, &STORE_S0, &returning]).contains(&returns));
+        // Two places, an atomic's one of them, and a base of a lane's own
+        // (v_readfirstlane_b32 s0, v0).
+        for parts in [
+            &[&loaded[..], &STORE_S0, &next, &add][..],
+            &[&loaded, &[0x7e00_0500], &STORE_S0],
+        ] {
+            let (written, writes, stops) = made(parts);
+            assert_eq!((written, writes), (Some(false), false));
+            assert!(stops.contains(&READ_ONLY.to_string()), "{stops}");
+        }
+        // No write that runs, and no write.
+        let (written, writes, stops) = made(&[&loaded, &returning]);
+        assert_eq!((written, writes), (None, false));
+        assert!(stops.contains(&READ_ONLY.to_string()), "{stops}");
+        assert_eq!(made(&[&loaded]).0, None);
+    }
 }
 
 /// `s_load_dwordx4 s[8:11], s[4:5], s9`: a V# off the table at s4 at an

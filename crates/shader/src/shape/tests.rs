@@ -3,7 +3,7 @@ use crate::emit::{reach, Emitter};
 use crate::{
     fxc_takes, lower, lower_compute, lower_compute_shared, lower_lane, lower_mesh, lower_sized,
     shape_table_entries, tables_in_buffers, COMPUTE_SHARE_LEAST_BYTES, FXC_SHAPE_ENTRIES, LANES,
-    ROW_LANES, SHARE_LEAST_BYTES, STATIC_ARRAY_BYTES, STATIC_SHAPE_BYTES,
+    LANE_SHARE_LEAST_BYTES, ROW_LANES, SHARE_LEAST_BYTES, STATIC_ARRAY_BYTES, STATIC_SHAPE_BYTES,
 };
 use anaconda_rdna::Wave;
 use anaconda_wave::image::FAR_DEPTH;
@@ -335,22 +335,33 @@ fn shares(text: &str) -> bool {
     text.contains("shape_args[")
 }
 
-/// The first count whose [`many_instances`] holds
-/// [`COMPUTE_SHARE_LEAST_BYTES`] of cases: about 1.5 KB each.
-fn past_sharing() -> u32 {
+/// The first count whose [`many_instances`] holds `least` bytes of cases of
+/// `lanes` lanes: about 1.5 KB each.
+fn count_of_bytes(lanes: usize, least: usize) -> u32 {
     let case_bytes = |count| -> usize {
-        cases(compute_emitter(&many_instances(count)))
+        cases(Emitter::new(&many_instances(count), lanes))
             .iter()
             .map(|(_, text)| text.len())
             .sum()
     };
-    (1..)
-        .find(|count| case_bytes(*count) >= COMPUTE_SHARE_LEAST_BYTES)
-        .unwrap()
+    let (mut under, mut past) = (1, 1 << 10);
+    while past - under > 1 {
+        let middle = (under + past) / 2;
+        match case_bytes(middle) >= least {
+            true => past = middle,
+            false => under = middle,
+        }
+    }
+    past
+}
+
+/// [`count_of_bytes`] from which whole waves share functions.
+fn past_sharing() -> u32 {
+    count_of_bytes(LANES, COMPUTE_SHARE_LEAST_BYTES)
 }
 
 #[test]
-fn whole_waves_share_functions_from_their_own_bound_and_a_lane_does_not() {
+fn whole_waves_and_a_draws_lane_share_functions_each_from_a_bound_of_its_own() {
     let past = past_sharing();
     // A compute program's waves and a mesh pass's: the same cases here.
     for lowering in [lower_compute, lower] {
@@ -362,8 +373,10 @@ fn whole_waves_share_functions_from_their_own_bound_and_a_lane_does_not() {
     // So are waves of 32 lanes, which hold fewer lanes and are as whole.
     let narrow = lower_sized(&many_instances(past), Wave::Wave32, 1);
     assert!(shares(&narrow.program));
-    // A draw entry's registers are FXC's indexed temporaries.
-    assert!(!shares(&lower_lane(&many_instances(past), 1).program));
+    // A draw entry's registers are indexed temporaries once it shares.
+    let past = count_of_bytes(1, LANE_SHARE_LEAST_BYTES);
+    assert!(shares(&lower_lane(&many_instances(past), 1).program));
+    assert!(!shares(&lower_lane(&many_instances(past - 1), 1).program));
 }
 
 /// The bytes of the constant arrays `hlsl` declares, by their element

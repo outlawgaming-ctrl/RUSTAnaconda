@@ -58,7 +58,7 @@ use anaconda_shader::container::{
     ComputeEntry, ComputeNotMade, DrawEntry, InputLayout, StepLimits, VertexInputs,
 };
 use anaconda_shader::input::{
-    format_shape, highest_component, plan, Fetch, InputRecord, InputRefusal,
+    format_shape, highest_component, plan, Fetch, FetchedSlot, InputRecord, InputRefusal,
 };
 use anaconda_shader::{rectangle, triangle, ColourFormat, DrawError, GeometryStop};
 use sha2::{Digest, Sha256};
@@ -1165,27 +1165,31 @@ fn elements(layout: Option<&(usize, InputLayout)>) -> Option<&[InputElement]> {
     }
 }
 
-/// What the vertex entry's `fetch` reads, for the GPU side; none for an
-/// entry that does not fetch: no fetch, or its plan or scan refused.
-fn fetch_facts(fetch: Option<&Result<Fetch, InputRefusal>>) -> Option<FetchFacts> {
+/// What the vertex entry's `fetch` reads of each slot, for the GPU side;
+/// none for an entry that does not fetch: no fetch, or its plan or scan
+/// refused.
+fn fetch_facts(fetch: Option<&Result<Fetch, InputRefusal>>) -> Vec<FetchFacts> {
     let Some(Ok(fetch)) = fetch else {
-        return None;
+        return Vec::new();
     };
-    let inputs = fetch.inputs.iter().map(|input| {
-        let (components, bytes) = format_shape(input.format).expect("a planned format reads");
-        FetchInput {
-            semantic: input.semantic.clone(),
-            offset: input.offset,
-            components,
-            component_bytes: bytes / components,
+    let facts = fetch.slots.iter().map(|&FetchedSlot { slot, reads }| {
+        let inputs = fetch.inputs.iter().filter(|input| input.slot == slot);
+        let inputs = inputs.map(|input| {
+            let (components, bytes) = format_shape(input.format).expect("a planned format reads");
+            FetchInput {
+                semantic: input.semantic.clone(),
+                offset: input.offset,
+                components,
+                component_bytes: bytes / components,
+            }
+        });
+        FetchFacts {
+            slot,
+            reads,
+            inputs: inputs.collect(),
         }
     });
-    Some(FetchFacts {
-        // The plan reads one slot (F7).
-        slot: fetch.inputs.first().map_or(0, |input| input.slot),
-        reads: fetch.reads,
-        inputs: inputs.collect(),
-    })
+    facts.collect()
 }
 
 /// `fetch`, planned from `record`, as the draw line says it.
@@ -1204,9 +1208,8 @@ fn fetch_said(record: &InputRecord, fetch: &Fetch) -> String {
             format!("{semantic} -> register {register} -> v{first}-v{last}")
         })
         .collect();
-    if let Some(first) = fetch.inputs.first() {
-        said.push(format!("slot {} reads {} bytes", first.slot, fetch.reads));
-    }
+    let slots = fetch.slots.iter();
+    said.extend(slots.map(|s| format!("slot {} reads {} bytes", s.slot, s.reads)));
     said.join("; ")
 }
 
@@ -1301,7 +1304,7 @@ fn draw_pipeline<'a>(
     geometry: Option<&'a Arc<ShaderText>>,
     state: &'a State,
     carried: &'a Carried,
-    fetch: Option<&'a FetchFacts>,
+    fetch: &'a [FetchFacts],
     stop_names: &'a [Vec<String>; 2],
 ) -> DrawPipeline<'a> {
     let (vertex, pixel, launch) = entries;
@@ -1334,7 +1337,7 @@ fn draw_pipeline<'a>(
             &vertex.table_slots,
             pixel.as_ref().map_or(&[], |p| &p.table_slots),
         ],
-        written: vertex.written.as_ref().and_then(|site| site.as_ref().ok()),
+        written: [Some(vertex), pixel.as_ref()].map(|entry| entry?.written.as_ref()?.as_ref().ok()),
         mesh: vertex
             .mesh
             .as_ref()
@@ -1404,7 +1407,7 @@ fn make_described(
         geometry.as_ref(),
         &state,
         &carried,
-        fetch.as_ref(),
+        &fetch,
         &stop_names,
     ))
 }
@@ -1502,9 +1505,9 @@ fn colour_missing(blend: &Blend, targets: usize, unwritten: &[u8]) -> Option<&'s
 }
 
 /// Why a pipeline of which [`stores_twice`] is true is not made.
-const STORES_TWICE: &str = "a pixel on a rectangle's diagonal would write its images twice";
+const STORES_TWICE: &str = "a pixel on a rectangle's diagonal would store twice";
 
-/// Whether a pixel of `entries` that writes an image may run twice for one
+/// Whether a pixel of `entries` that stores may run twice for one
 /// rectangle, of which the host draws two triangles: on their shared edge,
 /// where both cover some of its samples, or any of it for a conservative
 /// rasterizer, or both draw the edge itself, in wireframe. With none of these
@@ -1515,7 +1518,9 @@ fn stores_twice(entries: &Entries, state: &State, rasterizer: &Rasterizer) -> bo
         && (rasterizer.conservative != 0
             || rasterizer.fill_mode != OPAQUE.rasterizer.fill_mode
             || state.samples > 1)
-        && pixel.is_some_and(|pixel| pixel.images.iter().any(|image| image.stored))
+        && pixel.is_some_and(|pixel| {
+            pixel.images.iter().any(|image| image.stored) || matches!(pixel.written, Some(Ok(_)))
+        })
 }
 
 /// `carried` with no write to the render targets the pixel entry leaves
@@ -3164,7 +3169,7 @@ pub(crate) mod tests {
             geometry.as_ref(),
             &triangles,
             &carried,
-            None,
+            &[],
             &no_names,
         );
         assert!(pipeline.interpolates);
@@ -3173,9 +3178,9 @@ pub(crate) mod tests {
         let mut narrow = entry(None);
         narrow.wave = anaconda_shader::Wave::Wave32;
         let narrow = entries(Held::new(entry(None)), Some(Held::new(narrow)));
-        let pipeline = draw_pipeline(&narrow, None, &triangles, &carried, None, &no_names);
+        let pipeline = draw_pipeline(&narrow, None, &triangles, &carried, &[], &no_names);
         assert!(pipeline.interpolates);
-        let pipeline = draw_pipeline(&flat, None, &triangles, &carried, None, &no_names);
+        let pipeline = draw_pipeline(&flat, None, &triangles, &carried, &[], &no_names);
         assert!(!pipeline.interpolates);
         // One that runs its pixel's whole quad, whatever it reads, is launched
         // with an EXEC that is assumed.
@@ -3185,7 +3190,7 @@ pub(crate) mod tests {
         let mut alone = entry(None);
         alone.stops = quad.stops().to_vec();
         let quad = entries(Held::new(entry(None)), Some(Held::new(alone)));
-        let pipeline = draw_pipeline(&quad, None, &triangles, &carried, None, &no_names);
+        let pipeline = draw_pipeline(&quad, None, &triangles, &carried, &[], &no_names);
         assert!(pipeline.interpolates);
         assert_eq!(pipeline.images, [&[]; 2]);
         // It carries where each entry loads its images' T#s.
@@ -3194,27 +3199,28 @@ pub(crate) mod tests {
         reading.images = vec![read.clone()];
         sampling.images = vec![sampled.clone()];
         let sampling = entries(Held::new(reading), Some(Held::new(sampling)));
-        let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None, &no_names);
+        let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, &[], &no_names);
         assert_eq!(pipeline.images, [&[read], &[sampled]]);
-        // And where its vertices' V# has its base from, when it has a place.
-        let launch = anaconda_shader::LaneLaunch {
-            stores: true,
-            wide: true,
-            ..Default::default()
-        };
-        // buffer_store_dword v0, v0, s[0:3], 0 idxen
-        let stores = [0xe070_2000, 0x8000_0000, 0xbf81_0000];
-        let stores = anaconda_shader::lower_lane_with(&stores, 1, launch);
-        let site = stores.written().expect("a store");
-        assert!(site.is_ok());
-        for written in [None, Some(site), Some(&Err("no place".to_string()))] {
-            let written = written.cloned();
-            let mut storing = entry(None);
-            storing.written = written.clone();
-            let storing = entries(Held::new(storing), Some(Held::new(entry(None))));
-            let pipeline = draw_pipeline(&storing, None, &triangles, &carried, None, &no_names);
-            assert_eq!(pipeline.written.cloned(), written.and_then(Result::ok));
-            assert_eq!(pipeline.wide(), pipeline.written.is_some());
+        // And where the V# each stage stores by has its base from, when it has
+        // a place.
+        let (site, lost) = (Ok(buffer_site()), Err("no place".to_string()));
+        for (vertex, pixel) in [
+            (None, None),
+            (Some(&site), None),
+            (None, Some(&site)),
+            (Some(&lost), Some(&lost)),
+        ] {
+            let storing = [vertex, pixel].map(|written| {
+                let mut storing = entry(None);
+                storing.written = written.cloned();
+                Held::new(storing)
+            });
+            let [first, second] = storing;
+            let storing = entries(first, Some(second));
+            let pipeline = draw_pipeline(&storing, None, &triangles, &carried, &[], &no_names);
+            let places = [vertex, pixel].map(|written| written?.as_ref().ok());
+            assert_eq!(pipeline.written, places);
+            assert_eq!(pipeline.wide(), places != [None; 2]);
         }
     }
 
@@ -3247,11 +3253,11 @@ pub(crate) mod tests {
         state
     }
 
-    /// What this proves: a rectangle list whose pixels write an image is
-    /// refused where the host's two triangles may run one pixel twice, and
-    /// only there.
+    /// What this proves: a rectangle list whose pixels write an image or a
+    /// buffer is refused where the host's two triangles may run one pixel
+    /// twice, and only there.
     #[test]
-    fn a_rectangle_that_would_write_an_image_twice_is_refused() {
+    fn a_rectangle_whose_pixels_would_store_twice_is_refused() {
         // D3D12's conservative rasterization on and fill modes, and the sample
         // description record's tag.
         const ON: u32 = 1;
@@ -3262,10 +3268,16 @@ pub(crate) mod tests {
             images: vec![image(0x40, stored)],
             ..handing_on("pixel", None)
         };
+        let to_buffer = |written| DrawEntry {
+            written: Some(written),
+            ..handing_on("pixel", None)
+        };
         let of = |pixel: Option<DrawEntry>| {
             entries(Held::new(handing_on("entry", None)), pixel.map(Held::new))
         };
         let (writes, reads) = (of(Some(pixel(true))), of(Some(pixel(false))));
+        let fills = of(Some(to_buffer(Ok(buffer_site()))));
+        let stops = of(Some(to_buffer(Err("not followed".to_string()))));
         for (entries, topology, conservative, fill_mode, samples, want) in [
             (&writes, TOPOLOGY_RECTANGLE, ON, SOLID, 1, true),
             (&writes, TOPOLOGY_RECTANGLE, 0, WIREFRAME, 1, true),
@@ -3273,6 +3285,9 @@ pub(crate) mod tests {
             (&writes, TOPOLOGY_RECTANGLE, 0, SOLID, 1, false),
             (&writes, TOPOLOGY_TRIANGLE, ON, WIREFRAME, 4, false),
             (&reads, TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
+            (&fills, TOPOLOGY_RECTANGLE, 0, SOLID, 4, true),
+            (&fills, TOPOLOGY_RECTANGLE, 0, SOLID, 1, false),
+            (&stops, TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
             (&of(None), TOPOLOGY_RECTANGLE, ON, WIREFRAME, 4, false),
         ] {
             let state = State {
@@ -3593,6 +3608,15 @@ pub(crate) mod tests {
             texels: anaconda_memory::list::shader_view::Texels::Either,
             sampled: false,
             levels: false,
+        }
+    }
+
+    /// A buffer whose V# holds a base of 0.
+    fn buffer_site() -> anaconda_shader::BufferSite {
+        let none = anaconda_shader::ImageSite::through(0, false, 0);
+        anaconda_shader::BufferSite {
+            steps: none.steps,
+            base: [none.load.register; 2],
         }
     }
 
@@ -4081,8 +4105,8 @@ pub(crate) mod tests {
             carried: Ok(carried),
         };
         let no_names = Default::default();
-        let a = draw_pipeline(&entries, None, &state, &carried, None, &no_names);
-        let b = draw_pipeline(&entries, None, &state, &carried, None, &no_names);
+        let a = draw_pipeline(&entries, None, &state, &carried, &[], &no_names);
+        let b = draw_pipeline(&entries, None, &state, &carried, &[], &no_names);
         assert!(Arc::ptr_eq(a.vertex, b.vertex) && Arc::ptr_eq(a.vertex, &held.text));
         assert!(Arc::ptr_eq(
             a.mesh.unwrap().waves,
@@ -4263,7 +4287,7 @@ pub(crate) mod tests {
         fn said(inputs: &Inputs, layout: Option<&(usize, InputLayout)>) -> Option<String> {
             inputs_said(planned(inputs, layout).as_ref(), layout)
         }
-        fn facts(inputs: &Inputs, layout: Option<&(usize, InputLayout)>) -> Option<FetchFacts> {
+        fn facts(inputs: &Inputs, layout: Option<&(usize, InputLayout)>) -> Vec<FetchFacts> {
             let fetch = planned(inputs, layout).map(|p| p.map(|(_, fetch)| fetch));
             fetch_facts(fetch.as_ref())
         }
@@ -4282,7 +4306,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             facts(&inputs, Some(&(3, Ok(elements.clone())))),
-            Some(FetchFacts {
+            [FetchFacts {
                 slot: 0,
                 reads: 24,
                 inputs: vec![
@@ -4290,10 +4314,35 @@ pub(crate) mod tests {
                     input("COLOR0", 12, 4, 1),
                     input("TEXCOORD0", 16, 2, 4),
                 ],
-            })
+            }]
         );
-        assert_eq!(facts(&inputs, None), None, "a refused plan");
-        assert_eq!(facts(&Ok(None), None), None, "no fetch");
+        assert_eq!(facts(&inputs, None), [], "a refused plan");
+        assert_eq!(facts(&Ok(None), None), [], "no fetch");
+        // Inputs in two buffers, the second's between the first's.
+        let mut apart = elements.clone();
+        (apart[1].slot, apart[1].offset) = (3, 4);
+        let apart = (5, Ok(apart));
+        assert_eq!(
+            said(&inputs, Some(&apart)).unwrap(),
+            "vertex inputs: layout 5; POSITION0 -> register 0 -> v4-v6; \
+             COLOR0 -> register 1 -> v8-v11; TEXCOORD0 -> register 2 -> v12-v13; \
+             slot 0 reads 24 bytes; slot 3 reads 8 bytes"
+        );
+        assert_eq!(
+            facts(&inputs, Some(&apart)),
+            [
+                FetchFacts {
+                    slot: 0,
+                    reads: 24,
+                    inputs: vec![input("POSITION0", 0, 3, 4), input("TEXCOORD0", 16, 2, 4)],
+                },
+                FetchFacts {
+                    slot: 3,
+                    reads: 8,
+                    inputs: vec![input("COLOR0", 4, 4, 1)],
+                },
+            ]
+        );
         let mut unread = elements;
         unread[1].format = UNREAD_FORMAT;
         assert_eq!(

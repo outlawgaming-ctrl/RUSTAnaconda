@@ -13,7 +13,7 @@ mod store;
 mod vertex_store;
 
 use super::image::table;
-use super::{colour_targets, compile, turn, uploaded};
+use super::{colour_targets, compile, turn, uploaded, STALE};
 use crate::corpus::image::{
     sampled_image, sampled_t, sampled_texels, IMAGE_SIZE, LAST_LEVEL, TITLE_SAMPLER, T_OFFSET,
 };
@@ -419,11 +419,11 @@ fn shape_pipeline<'a>(
         stop_slots: [0; 3],
         stop_names: [&[], &[]],
         learns: [None; 2],
-        fetch: None,
+        fetch: &[],
         interpolates: false,
         images: [&[], &[]],
         table_slots: [&[], &[]],
-        written: None,
+        written: [None; 2],
         mesh: None,
     }
 }
@@ -2036,7 +2036,7 @@ fn block(vs: &Lowered, (wave, regions): (&Wave64, &[Memory]), low: usize) -> Vec
     let headers: Vec<_> = regions.iter().map(Region::of).collect();
     match headers[..] {
         [region] => vs.layout.launch(wave, [region, Region::NONE], None),
-        _ => vs.layout.wide_launch(wave, &headers, low, None, 0),
+        _ => vs.layout.wide_launch(wave, &headers, low, &[], 0),
     }
 }
 

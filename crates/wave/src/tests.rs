@@ -41,6 +41,7 @@ use anaconda_rdna::{decode_wave, Encoding, ErrorKind, Instruction, Modifiers, Wa
 use std::cmp::Ordering::{self, Equal, Greater, Less};
 
 mod narrow;
+mod pixel_store;
 
 /// One instruction: its text and its words.
 pub(crate) type Line = (&'static str, &'static [u32]);
@@ -7917,11 +7918,20 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
         }
         let before = snapshot(&wave);
         let result = run(&mut wave, &[NOP, line, ENDPGM]);
+        // A modifier's or an operand's has the words, as its text may leave
+        // out the bit it is refused for.
+        let instruction = match want {
+            Refusal::Modifier(_) | Refusal::Operand => {
+                let words: Vec<_> = line.1.iter().map(|w| format!("{w:#010x}")).collect();
+                format!("{} ({})", line.0, words.join(" "))
+            }
+            _ => line.0.to_string(),
+        };
         assert_eq!(
             result,
             Err(Error::Refused {
                 offset: 1,
-                instruction: line.0.to_string(),
+                instruction,
                 refusal: want,
             }),
             "{}",
@@ -8377,6 +8387,14 @@ const GLOBAL_X1_PAIR_BACK: Line = (
     "global_load_dword v4, v[1:2], off offset:-2048",
     &[0xdc308800, 0x047d0001],
 );
+const GLOBAL_WORD: Line = (
+    "global_load_ushort v4, v1, s[2:3]",
+    &[0xdc288000, 0x04020001],
+);
+const GLOBAL_WORD_PAIR_BACK: Line = (
+    "global_load_ushort v4, v[1:2], off offset:-2",
+    &[0xdc288ffe, 0x047d0001],
+);
 /// Writes the registers its address is in.
 const GLOBAL_X4_OVER_ADDRESS: Line = (
     "global_load_dwordx4 v[1:4], v[1:2], off",
@@ -8451,6 +8469,40 @@ fn a_global_load_without_an_sgpr_pair_reads_at_each_lanes_own_address() {
     }
 }
 
+/// What this proves (docs/shader-draw-form.md §12.4 step 142): each lane
+/// reads the half of a dword its address names, zero-extended, at both kinds
+/// of address.
+#[test]
+fn a_global_load_of_16_bits_reads_the_half_its_address_names() {
+    let dword = |n: u32| (0x8000 | n) << u16::BITS | 0x9000 | n;
+    let filled = |mut wave: Wave64| {
+        let dwords = (0..).zip(&mut wave.memory.dwords);
+        dwords.for_each(|(n, to)| *to = dword(n));
+        wave
+    };
+    for (line, wave) in [
+        (
+            GLOBAL_WORD,
+            global_wave(MEMORY_BASE, |lane| 2 * lane as u32),
+        ),
+        (
+            GLOBAL_WORD_PAIR_BACK,
+            global_pair_wave(|lane| MEMORY_BASE + 2 * lane as u64 + 2),
+        ),
+    ] {
+        let mut wave = filled(wave);
+        run(&mut wave, &[line, ENDPGM]).unwrap();
+        for lane in 0..LANES {
+            let half = u16::BITS * (lane as u32 % 2);
+            let want = match SOME_LANES >> lane & 1 {
+                1 => dword(lane as u32 / 2) >> half & u32::from(u16::MAX),
+                _ => UNTOUCHED,
+            };
+            assert_eq!(wave.vgpr(4, lane), want, "{}, lane {lane}", line.0);
+        }
+    }
+}
+
 #[test]
 fn a_global_load_of_a_dword_not_given_writes_nothing() {
     let last = MEMORY_BASE + 4 * u64::from(MEMORY_DWORDS) - 4;
@@ -8464,6 +8516,17 @@ fn a_global_load_of_a_dword_not_given_writes_nothing() {
             global_wave(MEMORY_BASE, |lane| if lane == 63 { 4 } else { 8 }),
         ),
         ("unaligned", GLOBAL_X1, global_wave(MEMORY_BASE, only(2))),
+        ("odd", GLOBAL_WORD, global_wave(MEMORY_BASE, only(1))),
+        (
+            "odd in the high half",
+            GLOBAL_WORD,
+            global_wave(MEMORY_BASE, only(3)),
+        ),
+        (
+            "16 bits past the end",
+            GLOBAL_WORD,
+            global_wave(last, only(4)),
+        ),
         // 4 GiB less 4 up, not 4 bytes back.
         (
             "up",
@@ -8531,8 +8594,8 @@ fn global_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "global_load_ushort v4, v1, s[2:3]",
-                &[0xdc288000, 0x04020001],
+                "global_load_sshort v4, v1, s[2:3]",
+                &[0xdc2c8000, 0x04020001],
             ),
             Refusal::Opcode,
         ),
@@ -8568,7 +8631,13 @@ fn global_forms_not_modelled_are_refused_whatever_the_wave_holds() {
         wave.exec = 0;
         assert_eq!(refusal(run(&mut wave, &[line, ENDPGM])), want, "{}", line.0);
     }
-    for line in [GLOBAL_X1, GLOBAL_X2_PAIR, GLOBAL_X3, GLOBAL_X4_16] {
+    for line in [
+        GLOBAL_WORD,
+        GLOBAL_X1,
+        GLOBAL_X2_PAIR,
+        GLOBAL_X3,
+        GLOBAL_X4_16,
+    ] {
         assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
     }
 }
@@ -11726,7 +11795,12 @@ fn a_vertexs_wave_stores_dwords_as_a_writable_one_does_and_writes_no_other_way()
         }
         let mut alone = as_vertex(&wave).alone(5);
         run(&mut alone, &[line, ENDPGM]).unwrap();
-        assert_eq!(Wave64::vertex_refusal(&decoded(line)), None, "{}", line.0);
+        assert_eq!(
+            Wave64::storing_refusal(&decoded(line), false),
+            None,
+            "{}",
+            line.0
+        );
     }
     for line in [ATOMIC_ADD, ATOMIC_ADD_IDX_NO_RETURN, STORE_FORMAT_X] {
         let mut vertex = as_vertex(&indexed_store_wave(RECORD, 1, |_| 0));
@@ -11737,13 +11811,19 @@ fn a_vertexs_wave_stores_dwords_as_a_writable_one_does_and_writes_no_other_way()
             assert_eq!(why, VERTEX_WRITE, "{}", line.0);
         }
         assert_eq!(vertex.memory.dwords, memory_with([]), "{}", line.0);
-        assert_eq!(Wave64::vertex_refusal(&decoded(line)), Some(VERTEX_WRITE));
+        assert_eq!(
+            Wave64::storing_refusal(&decoded(line), false),
+            Some(VERTEX_WRITE)
+        );
         assert_eq!(Wave64::refusal(&decoded(line)), Some(READ_ONLY));
     }
     // What is no write is refused as in every other wave.
     for line in [BARRIER, MOV_V1_7, SWIZZLE_NO_FORM] {
         let inst = decoded(line);
-        assert_eq!(Wave64::vertex_refusal(&inst), Wave64::refusal(&inst));
+        assert_eq!(
+            Wave64::storing_refusal(&inst, false),
+            Wave64::refusal(&inst)
+        );
     }
 }
 

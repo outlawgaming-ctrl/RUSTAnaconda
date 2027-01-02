@@ -656,7 +656,7 @@ uint2 normalised(uint c, uint limit)
 
 // The single float of half float `raw`, exact: a subnormal one is
 // normalised, and a NaN is quiet with its sign and payload
-// (anaconda_wave::vector::widened). typed_channel refuses a NaN.
+// (anaconda_wave::vector::widened).
 uint widened_half(uint raw)
 {
     uint exponent = (raw >> HALF_FRACTION_BITS) & HALF_EXPONENT;

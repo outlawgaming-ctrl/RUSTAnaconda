@@ -1349,7 +1349,7 @@ mod tests {
             .iter()
             .filter_map(|&(format, buffer)| Some((buffer, shader_view::image_format(format)?)));
         let both: Vec<_> = both.collect();
-        assert_eq!(both.len(), 14);
+        assert_eq!(both.len(), 15);
         assert!(both.iter().all(|(buffer, image)| buffer == image));
     }
 

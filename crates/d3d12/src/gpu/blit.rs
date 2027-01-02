@@ -73,6 +73,18 @@ pub fn transition(
     before: D3D12_RESOURCE_STATES,
     after: D3D12_RESOURCE_STATES,
 ) -> D3D12_RESOURCE_BARRIER {
+    let all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    transition_of(resource, all, before, after)
+}
+
+/// A transition barrier for the subresource numbered `subresource` of
+/// `resource`.
+pub fn transition_of(
+    resource: &ID3D12Resource,
+    subresource: u32,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -80,7 +92,7 @@ pub fn transition(
             Transition: ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
                 // A borrowed pointer: not released when the barrier drops.
                 pResource: unsafe { std::mem::transmute_copy(resource) },
-                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                Subresource: subresource,
                 StateBefore: before,
                 StateAfter: after,
             }),
@@ -103,31 +115,43 @@ unsafe fn copy_rows(
     list.ResourceBarrier(&[transition(texture, D3D12_RESOURCE_STATE_COPY_DEST, after)]);
 }
 
-/// Records a copy of the rows at `placed` in `buffer` over mip level `level`
-/// of `texture`, which is in the copy destination state.
+/// Where a copy reads or writes all of `texture`'s `subresource`.
+///
+/// # Safety
+/// `texture` outlives the location, which borrows its pointer.
+pub unsafe fn subresource_location(
+    texture: &ID3D12Resource,
+    subresource: u32,
+) -> D3D12_TEXTURE_COPY_LOCATION {
+    D3D12_TEXTURE_COPY_LOCATION {
+        pResource: std::mem::transmute_copy(texture),
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+            SubresourceIndex: subresource,
+        },
+    }
+}
+
+/// Records a copy of the rows at `placed` in `buffer` over the subresource
+/// numbered `subresource` of `texture`, which is in the copy destination
+/// state.
 ///
 /// # Safety
 /// The list is open, and both resources live until the GPU has run it.
 pub unsafe fn copy_level(
     list: &ID3D12GraphicsCommandList,
     (buffer, placed): (&ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
-    (texture, level): (&ID3D12Resource, u32),
+    (texture, subresource): (&ID3D12Resource, u32),
 ) {
     let from = D3D12_TEXTURE_COPY_LOCATION {
-        // Borrowed pointers: not released when the locations drop.
+        // A borrowed pointer: not released when the location drops.
         pResource: std::mem::transmute_copy(buffer),
         Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
         Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
             PlacedFootprint: placed,
         },
     };
-    let to = D3D12_TEXTURE_COPY_LOCATION {
-        pResource: std::mem::transmute_copy(texture),
-        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            SubresourceIndex: level,
-        },
-    };
+    let to = subresource_location(texture, subresource);
     list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
 }
 

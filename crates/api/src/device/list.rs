@@ -9,16 +9,18 @@
 //! counted until a later PR), and slot 61's one-command indirect dispatch
 //! or draw, whose shapes runs 182 and 334 logged, and slot 26's barrier on
 //! every resource, whose call sites were read for §12.4 step 71, and slots
-//! 28, 29 and 30's queries, whose calls run 334 logged (§12.4 step 126). Each handler checks every
-//! argument and records one [`Command`], or nothing where no replay would
-//! read one; payloads passed by pointer are copied through [`title_bytes`]
-//! at call time. A failed check,
+//! 28, 29 and 30's queries, whose calls run 334 logged (§12.4 step 126), and
+//! slots 85 and 86's copies into a texture, whose calls it logged too (step
+//! 128). Each handler checks every argument and records one [`Command`], or
+//! nothing where no replay would read one; payloads passed by pointer are
+//! copied through [`title_bytes`] at call time. A failed check,
 //! or recording off (`ANACONDA_DRAW_REPLAY`, through
 //! [`GpuMemory::replays_lists`](anaconda_memory::GpuMemory::replays_lists)),
 //! goes to `unserved` as before: counted, `E_NOTIMPL`. Every call marks the
 //! trace either way, so its counts stay whole. An unserved call, a served
 //! slot's failed check included, also marks the list's recording, and
-//! replay refuses every draw, clear and dispatch after it (§9.9 step 11);
+//! replay refuses every draw, clear, dispatch and texture copy after it (§9.9
+//! step 11);
 //! an unserved query call marks nothing, as the draws are right without it.
 //!
 //! Slot 12's and slot 13's draws and slot 14's dispatches are recorded as
@@ -33,7 +35,8 @@
 //! replayed in order; each one the host does not apply counts
 //! `Hatch::BarrierNotApplied` at the execute, and each in a recording reset
 //! before any execute took it, at the reset. So does each result of a
-//! resolve no execute took, as `Hatch::QueryResultUnknown`.
+//! resolve no execute took, as `Hatch::QueryResultUnknown`, and each texture
+//! copy, as `Hatch::CopySkipped`.
 //! The first draws of each pipeline description are dumped with the state
 //! bound before them (§9.9 step 6, [`recorded::dump`]).
 
@@ -52,7 +55,7 @@ use super::{
 };
 use super::{CommandSignature, COMMAND_SIGNATURE_KIND, DISPATCH_MESH, EXECUTE_INDIRECT};
 use super::{QueryHeap, BEGIN_QUERY, END_QUERY, QUERY_HEAP_KIND, RESOLVE_QUERY_DATA};
-use super::{WrittenBy, BARRIER, RESOURCE_BARRIER};
+use super::{WrittenBy, BARRIER, COPY_RESOURCE, COPY_TEXTURE_REGION, RESOURCE_BARRIER};
 use super::{
     CLEAR_BRACKET, OM_SET_STENCIL_REF, SET_DEPTH_BOUNDS, SET_PIPELINE_BIT, SET_SAMPLE_MASK,
     SET_STATE_BYTES,
@@ -60,16 +63,19 @@ use super::{
 use crate::shaders::{title_bytes, title_writable};
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_memory::list::barrier::{
-    buffer_gpu_written, buffer_resource, unordered_on_all, BarrierGroup, BufferEntry,
+    buffer_gpu_written, buffer_resource, unordered_on_all, BarrierGroup, BufferEntry, PartCounts,
     TextureBarrier, BUFFER_BARRIERS_MAX, BUFFER_BARRIER_BYTES, BUFFER_ENTRY_BYTES, BUFFER_GROUP,
     GROUPS_MAX, GROUP_BYTES, RESOURCE_BARRIER_BYTES, TEXTURE_BARRIERS_MAX, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
-use anaconda_memory::list::copy::{Buffer, BufferCopy};
+use anaconda_memory::list::copy::{
+    location_resource, Buffer, BufferCopy, Copied, TextureCopy, LOCATION_BYTES,
+};
 use anaconda_memory::list::dump::Dumps;
 use anaconda_memory::list::indirect::Argument;
 use anaconda_memory::list::query;
-use anaconda_memory::list::resolve::StopsRead;
+use anaconda_memory::list::resolve::{resource_description, StopsRead};
+use anaconda_memory::list::shader_view::Viewed;
 use anaconda_memory::list::target::{TargetView, ENTRY_BYTES};
 use anaconda_memory::list::view::DESCRIPTOR_BYTES;
 use anaconda_memory::list::{
@@ -113,6 +119,10 @@ pub(super) struct Recorded {
     /// The buffer copies (slot 15) the recording held when an execute last
     /// took it, since the last reset: the execute made them.
     executed_copies: u64,
+    /// The texture copies (slots 85 and 86) the recording held when an
+    /// execute last took it, since the last reset: the execute counted
+    /// them.
+    executed_texture_copies: u64,
     /// The query results (slot 30) the recording held when an execute last
     /// took it, since the last reset: the execute wrote them.
     executed_results: u64,
@@ -129,6 +139,7 @@ impl Recorded {
         self.executed_writes = self.recording.writes().count() as u64;
         self.executed_barriers = self.recording.barriers();
         self.executed_copies = self.recording.copies().count() as u64;
+        self.executed_texture_copies = self.recording.texture_copies() as u64;
         self.executed_results = self.results();
     }
 
@@ -188,6 +199,7 @@ impl List {
         let mut recorded = self.recording();
         let writes = recorded.writes().count() as u64;
         let copies = recorded.copies().count() as u64;
+        let texture_copies = recorded.texture_copies() as u64;
         let dropped = Dropped {
             work: recorded.work().saturating_sub(recorded.executed),
             writes: writes.saturating_sub(recorded.executed_writes),
@@ -195,6 +207,7 @@ impl List {
                 .barriers()
                 .saturating_sub(recorded.executed_barriers),
             copies: copies.saturating_sub(recorded.executed_copies),
+            texture_copies: texture_copies.saturating_sub(recorded.executed_texture_copies),
             results: recorded.results().saturating_sub(recorded.executed_results),
         };
         recorded.clear();
@@ -202,6 +215,7 @@ impl List {
         recorded.executed_writes = 0;
         recorded.executed_barriers = 0;
         recorded.executed_copies = 0;
+        recorded.executed_texture_copies = 0;
         recorded.executed_results = 0;
         recorded.unserved_topology = None;
         dropped
@@ -219,6 +233,8 @@ struct Dropped {
     barriers: u64,
     /// Buffer copies (slot 15).
     copies: u64,
+    /// Texture copies (slots 85 and 86).
+    texture_copies: u64,
     /// Query results (slot 30).
     results: u64,
 }
@@ -236,7 +252,8 @@ pub(super) fn clear(this: *const List) {
 }
 
 /// Resets the list `this` and counts in `hatches` the work, the value
-/// writes, the barrier records and the query results no execute took.
+/// writes, the barrier records, the copies and the query results no execute
+/// took.
 pub(super) fn cleared(hatches: &HatchTally, this: *const List) {
     // SAFETY: a list this module made, alive for the process.
     let dropped = unsafe { &*this }.reset_dropped();
@@ -244,6 +261,7 @@ pub(super) fn cleared(hatches: &HatchTally, this: *const List) {
     count(hatches, Hatch::GraphicsNotServed, dropped.writes);
     count_unapplied(hatches, dropped.barriers);
     count(hatches, Hatch::BufferCopyOnCpu, dropped.copies);
+    count(hatches, Hatch::CopySkipped, dropped.texture_copies);
     count(hatches, Hatch::QueryResultUnknown, dropped.results);
 }
 
@@ -324,10 +342,12 @@ pub(super) fn count(hatches: &HatchTally, hatch: Hatch, n: u64) {
 /// Counts what the stops of settled lists say (`GpuMemory::finish_work`):
 /// each reason reached as `Hatch::ShaderStopped`, each stage at the step
 /// limit as `Hatch::GpuStepLimitHit` (docs/shader-draw-form.md §12.4 step
-/// 61).
+/// 61), each query result they leave not known as
+/// `Hatch::QueryResultUnknown` (step 136).
 pub(super) fn count_stops(hatches: &HatchTally, stops: StopsRead) {
     count(hatches, Hatch::ShaderStopped, stops.reached);
     count(hatches, Hatch::GpuStepLimitHit, stops.step_limits_hit);
+    count(hatches, Hatch::QueryResultUnknown, stops.query_results);
 }
 
 /// Whether the run's GPU wants the lists recorded.
@@ -1170,9 +1190,7 @@ fn descriptor_entry(handle: u64) -> Vec<u8> {
         let (desc, address) = rest.split_at_mut(resource.desc.len());
         view.copy_from_slice(&descriptor);
         desc.copy_from_slice(&resource.desc);
-        // Only a resource over title memory has an address a T# names.
-        let title = if resource.title { resource.address } else { 0 };
-        address.copy_from_slice(&title.to_le_bytes());
+        address.copy_from_slice(&resource.title_address().to_le_bytes());
     }
     entry
 }
@@ -1449,6 +1467,59 @@ fn buffer_copied(on: bool, this: *const List, words: Words) -> u32 {
         }
         Some(Command::CopyBuffer(copy))
     })
+}
+
+handler!(
+    /// Slot 86 (PC slot 17), `CopyResource(dst, src)`. Run 334 logged 8
+    /// calls, all at frame 4224. Recorded when both are live and the
+    /// destination is a texture; replay makes it on the host's textures or
+    /// refuses it by name, and the list is not marked either way, as the
+    /// copy sets no state (docs/shader-draw-form.md §12.4 step 128). Nothing
+    /// says later that what a copy into a buffer wrote is missing, so that
+    /// one is not served.
+    copy_resource,
+    resource_copied
+);
+
+fn resource_copied(on: bool, this: *const List, words: Words) -> u32 {
+    record(on, this, COPY_RESOURCE, words, |r| {
+        texture_copy(r, Copied::Whole, [words[0], words[1]].map(|w| w as u64))
+    })
+}
+
+handler!(
+    /// Slot 85 (PC slot 16), `CopyTextureRegion(*const dst location, u32 x,
+    /// y, z, *const src location, *const box)`. Run 334 logged 8 calls, each
+    /// of one whole subresource onto the same of another texture. Recorded as
+    /// slot 86 is; one of a part is refused by replay.
+    copy_texture_region,
+    region_copied
+);
+
+fn region_copied(on: bool, this: *const List, words: Words) -> u32 {
+    record(on, this, COPY_TEXTURE_REGION, words, |r| {
+        let location = |at: usize| title_bytes(at as u64, LOCATION_BYTES as u64);
+        let (dst, src) = (location(words[0])?, location(words[4])?);
+        let at = [1, 2, 3].map(|i| words[i] as u32);
+        let copied = Copied::region(&dst, at, &src, words[5] != 0);
+        texture_copy(r, copied, [&dst, &src].map(|l| location_resource(l)))
+    })
+}
+
+/// The copy of `copied` between the resources `ids`, the destination first,
+/// what each is kept in `recording`'s arena.
+fn texture_copy(recording: &mut Recording, copied: Copied, ids: [u64; 2]) -> Option<Command> {
+    let of = |id| {
+        let resource = host_resource(id)?;
+        Some(Viewed {
+            resource: id,
+            address: resource.title_address(),
+            desc: resource.desc,
+        })
+    };
+    let textures = TextureCopy::recorded(&of(ids[0])?, &of(ids[1])?)?;
+    let textures = recording.copy(&textures).ok()?;
+    Some(Command::CopyTexture { copied, textures })
 }
 
 /// The query heap `words` name first, for a query of the type they name
@@ -1771,11 +1842,8 @@ pub(super) const VALUE_BYTES: u64 = 4;
 
 handler!(
     /// Slot 146, `Barrier(u32 group count, *const D3D12_BARRIER_GROUP)`
-    /// (§9.2): the one form run 86 logged, one texture group of 1 to
-    /// [`TEXTURE_BARRIERS_MAX`] records, each with flags 0, every
-    /// subresource and a resource this module made. Run 88 read the record
-    /// shape at both call sites: one group per call, texture records 0x40
-    /// apart with flags 0 and every subresource, the result never tested.
+    /// (§9.2). Run 88 read the record shape at both call sites: one group
+    /// per call, texture records 0x40 apart, the result never tested.
     /// Run 157 logged calls of two groups. A call of 1 to [`GROUPS_MAX`]
     /// groups is served: a buffer group as one `Command::BufferBarrier`,
     /// applied as nothing (`buffer_barriers`), a texture group as one
@@ -1839,7 +1907,9 @@ fn barriers(on: bool, this: *const List, words: Words) -> u32 {
 
 /// The records of a texture `group`, copied now (the title reuses its
 /// records buffer for every call), when each is in the taken form on a
-/// resource object this module made.
+/// resource object this module made. Each copy holds its texture's counts,
+/// of which replay knows only the address (docs/shader-draw-form.md §12.4
+/// step 125).
 fn texture_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
     let bytes = counted(
         group.count,
@@ -1847,11 +1917,14 @@ fn texture_barriers(group: BarrierGroup) -> Option<Vec<u8>> {
         TEXTURE_BARRIER_BYTES,
         group.records,
     )?;
+    let mut copied = Vec::with_capacity(bytes.len());
     for record in bytes.chunks_exact(TEXTURE_BARRIER_BYTES) {
         let barrier = TextureBarrier::of_record(record)?;
-        host_object(barrier.resource, RESOURCE_KIND).then_some(())?;
+        let resource = host_resource(barrier.resource)?;
+        let counts = Some(PartCounts::of(&resource_description(&resource.desc))?);
+        copied.extend(TextureBarrier { counts, ..barrier }.to_record());
     }
-    Some(bytes)
+    Some(copied)
 }
 
 /// The [`BufferEntry`] bytes of a buffer `group`'s records, when each
@@ -3633,6 +3706,8 @@ mod tests {
             SET_GRAPHICS_ROOT_VIEW,
             WRITE_VALUE,
             COPY_BUFFER_REGION,
+            COPY_TEXTURE_REGION,
+            COPY_RESOURCE,
             BARRIER,
             RESOURCE_BARRIER,
             EXECUTE_INDIRECT,
@@ -3705,6 +3780,8 @@ mod tests {
         assert_eq!(slot(WRITE_VALUE), write_value as *const ());
         assert_eq!(slot(WRITE_TIMESTAMP), write_timestamp as *const ());
         assert_eq!(slot(WAIT_MEMORY), wait_memory as *const ());
+        assert_eq!(slot(COPY_TEXTURE_REGION), copy_texture_region as *const ());
+        assert_eq!(slot(COPY_RESOURCE), copy_resource as *const ());
         assert_eq!(slot(BARRIER), barrier as *const ());
         assert_eq!(slot(RESOURCE_BARRIER), resource_barrier as *const ());
         assert_eq!(slot(OM_SET_STENCIL_REF), set_stencil_ref as *const ());
@@ -4014,7 +4091,8 @@ mod tests {
     }
 
     /// One texture barrier record in the PC layout on `resource`, flags 0,
-    /// every subresource, from layout 6 to 2.
+    /// every subresource, from layout 6 to 2, with the counts of a
+    /// [`barrier_resource`] as the api copies it.
     fn barrier_record(resource: u64) -> Vec<u8> {
         let barrier = TextureBarrier {
             resource,
@@ -4022,6 +4100,7 @@ mod tests {
             access: [0x80, 0x8],
             layout: [6, 2],
             range: anaconda_memory::list::barrier::ALL_SUBRESOURCES,
+            counts: PartCounts::of(&resource_description(&[0; _])),
         };
         barrier.to_record().to_vec()
     }
@@ -4074,6 +4153,111 @@ mod tests {
             assert_eq!(copy(l, words), E_NOTIMPL, "{why}");
             assert_eq!(marked(l).1, Some(COPY_BUFFER_REGION), "{why}");
         }
+    }
+
+    /// The texture copies `l` recorded.
+    fn texture_copies(l: *const List) -> Vec<TextureCopy> {
+        let copies = commands(l).into_iter().map(|command| match command {
+            Command::CopyTexture { copied, textures } => {
+                TextureCopy::of(&bytes(l, textures), copied).unwrap()
+            }
+            other => panic!("{other:?}"),
+        });
+        copies.collect()
+    }
+
+    /// A `D3D12_TEXTURE_COPY_LOCATION` of subresource `index` of `resource`.
+    fn location(resource: usize, index: u32) -> Vec<u8> {
+        let mut location = (resource as u64).to_le_bytes().to_vec();
+        // The dword after the type is padding the title leaves stale.
+        location.extend(u32_bytes(&[0, 0xcccc_cccc, index]));
+        location
+    }
+
+    #[test]
+    fn a_copy_into_a_texture_is_recorded_with_what_both_are() {
+        let desc = |mips| texture_desc(COLOR_FORMAT, 1, mips);
+        let dst = resource_over(desc(3), 0x12_0000, true);
+        // A committed one: its memory is not where a T# names it.
+        let src = resource_over(desc(1), 0x34_0000, false);
+        let viewed = |resource: usize, address, mips| Viewed {
+            resource: resource as u64,
+            address,
+            desc: desc(mips).try_into().unwrap(),
+        };
+        let copy = |copied| TextureCopy {
+            dst: viewed(dst, 0x12_0000, 3),
+            src: viewed(src, 0, 1),
+            copied,
+        };
+        let l = list();
+        // The words after the second are leftovers.
+        assert_eq!(resource_copied(true, l, w(&[dst, src, 0x1234])), S_OK);
+        let (to, from) = (location(dst, 2), location(src, 0));
+        let region = |at: [usize; 3], boxed: usize| {
+            let [x, y, z] = at;
+            // The z's high half is old stack.
+            let words = [address(&to[0]), x, y, z | 7 << 32, address(&from[0]), boxed];
+            region_copied(true, l, w(&words))
+        };
+        assert_eq!(region([0; 3], 0), S_OK);
+        assert_eq!(region([0, 0, 1], 0), S_OK);
+        assert_eq!(region([0; 3], 0x1234), S_OK);
+        let one = Copied::One { dst: 2, src: 0 };
+        assert_eq!(
+            texture_copies(l),
+            [Copied::Whole, one, Copied::Part, Copied::Part].map(copy)
+        );
+        assert_eq!(marked(l), (0, None));
+    }
+
+    #[test]
+    fn a_copy_that_is_not_into_a_live_texture_marks_its_list() {
+        let texture = resource(texture_desc(COLOR_FORMAT, 1, 1));
+        let buffer = resource(buffer_desc(0x100));
+        for (ids, why) in [
+            ([buffer, texture], "into a buffer"),
+            ([0x1234, texture], "into no resource"),
+            ([texture, 0x1234], "from no resource"),
+        ] {
+            let l = list();
+            assert_eq!(resource_copied(true, l, w(&ids)), E_NOTIMPL, "{why}");
+            assert_eq!(marked(l).1, Some(COPY_RESOURCE), "{why}");
+            let [to, from] = ids.map(|id| location(id, 0));
+            let words = [address(&to[0]), 0, 0, 0, address(&from[0]), 0];
+            let l = list();
+            assert_eq!(region_copied(true, l, w(&words)), E_NOTIMPL, "{why}");
+            assert_eq!(marked(l).1, Some(COPY_TEXTURE_REGION), "{why}");
+        }
+        // No location.
+        let l = list();
+        assert_eq!(region_copied(true, l, w(&[0])), E_NOTIMPL);
+        assert!(commands(l).is_empty());
+        // One from a buffer is replay's to refuse.
+        let l = list();
+        assert_eq!(resource_copied(true, l, w(&[texture, buffer])), S_OK);
+        assert_eq!(marked(l), (0, None));
+    }
+
+    #[test]
+    fn a_reset_counts_the_texture_copies_no_execute_took() {
+        let texture = || resource(texture_desc(COLOR_FORMAT, 1, 1));
+        let (dst, src) = (texture(), texture());
+        let l = list();
+        let copied = || assert_eq!(resource_copied(true, l, w(&[dst, src])), S_OK);
+        let hatches = HatchTally::new();
+        copied();
+        // SAFETY: a list made by `list`.
+        unsafe { &*l }.recording().mark_executed();
+        copied();
+        copied();
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::CopySkipped), 2);
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::CopySkipped), 2, "nothing twice");
+        copied();
+        cleared(&hatches, l);
+        assert_eq!(hatches.get(Hatch::CopySkipped), 3);
     }
 
     #[test]
@@ -4400,8 +4584,7 @@ mod tests {
             .collect();
         let capped = group(TEXTURE_GROUP, TEXTURE_BARRIERS_MAX, most.as_ptr() as usize);
         assert_eq!(barriers(true, l, w(&[1, capped.as_ptr() as usize])), S_OK);
-        // A record on one subresource (run 96) is recorded as read; replay
-        // does not apply it.
+        // A record on one subresource (run 96) is recorded as read.
         let mut part = barrier_record(barrier_resource());
         part[anaconda_memory::list::barrier::SUBRESOURCES_AT] = 0;
         let one = group(TEXTURE_GROUP, 1, part.as_ptr() as usize);
@@ -4411,6 +4594,30 @@ mod tests {
         };
         assert_eq!(bytes(l, span), part);
         assert_eq!(marked(l), (0, None));
+    }
+
+    #[test]
+    fn a_texture_barrier_is_recorded_with_the_counts_of_its_texture() {
+        let texture = resource(texture_desc(COLOR_FORMAT, 6, 3)) as u64;
+        let record = TextureBarrier::of_record(&barrier_record(texture)).unwrap();
+        let counted = TextureBarrier {
+            counts: PartCounts::of(&resource_description(
+                &texture_desc(COLOR_FORMAT, 6, 3).try_into().unwrap(),
+            )),
+            ..record
+        };
+        // The title's padding, whatever it holds.
+        for padding in [0, 0xcc] {
+            let mut title = record.to_record();
+            title[TEXTURE_BARRIER_BYTES - 4..].fill(padding);
+            let l = list();
+            let one = group(TEXTURE_GROUP, 1, title.as_ptr() as usize);
+            assert_eq!(barriers(true, l, w(&[1, one.as_ptr() as usize])), S_OK);
+            let [Command::Barrier(span)] = commands(l)[..] else {
+                panic!("{:?}", commands(l));
+            };
+            assert_eq!(bytes(l, span), counted.to_record(), "{padding:#x}");
+        }
     }
 
     #[test]

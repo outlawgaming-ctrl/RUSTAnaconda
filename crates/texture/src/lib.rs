@@ -9,12 +9,13 @@
 //! elements, [`Layout`] names the order it asked for, [`Tiling`] copies
 //! tiled elements out as rows, [`Rows`] says where each subresource lies in
 //! those rows, and [`Tiles`] which 64 KiB tiles each level of a tiled
-//! texture takes. [`Order`] puts them together: where one level of a
-//! description lies in the console's memory, and its copy out as rows.
+//! texture takes. [`Order`] puts them together: where one level of one slice
+//! of a description lies in the console's memory, and its copy out as rows.
 //!
 //! Of the console's own modes [`Order`] knows mode 10 (64 KiB blocks), for
-//! elements of 1, 2, 8 and 16 bytes, and mode 0 (rows) where its padding
-//! makes no difference. It refuses the rest by name.
+//! elements of 1, 2, 4, 8 and 16 bytes, and mode 0 (rows), which it takes as
+//! the packed rows the host's texture computer tells the title to write, not
+//! as the console would pad them. It refuses the rest by name.
 
 mod description;
 pub mod format;

@@ -368,7 +368,7 @@ impl TitleMemory {
     }
 
     /// A second buffer over all of [`Self::buffer`]'s bytes, in the common
-    /// state between draws: what a draw's vertices store through
+    /// state between draws: what a draw stores through
     /// (docs/shader-draw-form.md §12.4 step 130) while the draw reads the
     /// region through the first, as one resource cannot be in the unordered
     /// access state and a read state. Refused when it cannot be placed.
@@ -379,7 +379,7 @@ impl TitleMemory {
         // SAFETY: a live buffer.
         let flags = unsafe { self.buffer.GetDesc() }.Flags;
         let common = D3D12_RESOURCE_STATE_COMMON;
-        let over = "a region a draw's vertices store to";
+        let over = "a region a draw stores to";
         let made = place_buffer(device, &self.heap, self.size, flags, common, over)?;
         Ok(self.writer.get_or_init(|| made).clone())
     }
@@ -1262,7 +1262,7 @@ impl Held {
         self.regions.get(&base)?.writes_refused()
     }
 
-    /// The buffer a draw's vertices store to the open region at `base`
+    /// The buffer a draw stores to the open region at `base`
     /// through ([`TitleMemory::writer`]), or why there is none.
     pub(crate) fn writer(
         &self,

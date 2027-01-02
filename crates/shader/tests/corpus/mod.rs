@@ -8,14 +8,15 @@
 pub mod compute;
 pub mod image;
 pub mod mesh;
+pub mod pixel_store;
 pub mod quad;
 
 use anaconda_measure::{Hatch, HatchTally};
 use anaconda_rdna::{decode_wave, Instruction, Wave};
 use anaconda_shader::{
-    give_images, lower, lower_compute_sized, lower_fetching, lower_lane, lower_lane_fetching,
-    lower_lane_with, lower_sized, memory_image, LaneLaunch, Lowered, Region, Stop,
-    COMPUTE_REGIONS_FIRST,
+    give_images, give_written, lower, lower_compute_sized, lower_fetching, lower_lane,
+    lower_lane_fetching, lower_lane_with, lower_sized, memory_image, LaneLaunch, Lowered, Region,
+    Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
 };
 use anaconda_wave::fetch::{Buffer, Fetch, Fetching, Format, Input, FLOAT_BYTES};
 use anaconda_wave::input::Param;
@@ -1298,6 +1299,36 @@ pub const FLOWS: &[&[u32]] = &[
         0x0400_0400,
         ENDPGM,
     ],
+    // The last dword in a bound of 16 bytes, which a lane loads, and the one
+    // past it, which a raw descriptor does not give; a record's out-of-range
+    // dword would read 0.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_0390, // s_mov_b32 s2, 16
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0xe030_000c, // buffer_load_dword v2, off, s[0:3], 0 offset:12
+        0x8000_0200,
+        0xe030_0010, // buffer_load_dword v3, off, s[0:3], 0 offset:16
+        0x8000_0300,
+        ENDPGM,
+    ],
+    // The same of a store, which a record would drop past the bound.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_0390, // s_mov_b32 s2, 16
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0xe070_000c, // buffer_store_dword v4, off, s[0:3], 0 offset:12
+        0x8000_0400,
+        0xe070_0010, // buffer_store_dword v5, off, s[0:3], 0 offset:16
+        0x8000_0500,
+        ENDPGM,
+    ],
     // Byte offsets through a host view's structured record (stride 16,
     // OOB_SELECT 1, compute replay plan D): without idxen the index is 0,
     // so with one record every load reads at its offset, past the stride
@@ -1563,8 +1594,8 @@ pub const FLOWS: &[&[u32]] = &[
         0x0000_01fc,
         0xea46_1000, // tbuffer_store_format_d16_xyz v[6:7], v2, s[0:3], 0 format:[BUF_FMT_32_32_32_UINT] offen
         0x8020_0602,
-        0xe8b4_1000, // tbuffer_store_format_d16_x v8, v1, s[0:3], 4 format:[BUF_FMT_32_FLOAT] offen
-        0x8420_0801,
+        0xe8b4_1004, // tbuffer_store_format_d16_x v8, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen offset:4
+        0x8020_0801,
         0x3612_12ff, // v_and_b32 v9, 0xbfffbfff, v9
         0xbfff_bfff,
         0xe8ed_1200, // tbuffer_store_format_d16_xy v9, v2, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen offset:512
@@ -1612,6 +1643,22 @@ pub const FLOWS: &[&[u32]] = &[
         0x027d_0002,
         0xdc30_8000, // global_load_dword v4, v0, s[2:3]
         0x0402_0000,
+        ENDPGM,
+    ],
+    // And of 16 bits: at v_and_b32 v1, 0x1fe, v0, either half of a dword;
+    // then at v0, past the memory or odd in most worlds.
+    &[
+        0xbe82_03ff, // s_mov_b32 s2, 0xffffff00
+        0xffff_ff00,
+        0xbe83_0381, // s_mov_b32 s3, 1
+        0x3602_00ff, // v_and_b32 v1, 0x1fe, v0
+        0x0000_01fe,
+        0xdc28_8000, // global_load_ushort v4, v1, s[2:3]
+        0x0402_0001,
+        0xdc28_8202, // global_load_ushort v5, v1, s[2:3] offset:514
+        0x0502_0001,
+        0xdc28_8000, // global_load_ushort v6, v0, s[2:3]
+        0x0602_0000,
         ENDPGM,
     ],
     // A typed store refused by its descriptor: buffer_store_format_x v4,
@@ -1854,7 +1901,8 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0401,
         ENDPGM,
     ],
-    // 2_10_10_10_UINT with the same selects, whose 1 is 1.
+    // 2_10_10_10_UINT, or, where s4 is odd, _SINT, with the same selects,
+    // whose 1 is 1.
     &[
         0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
         0xffff_ff00,
@@ -1863,10 +1911,126 @@ pub const FLOWS: &[&[u32]] = &[
         0xbe82_03c1, // s_mov_b32 s2, -1
         0xbe83_03ff, // s_mov_b32 s3, 0x1103614f
         0x1103_614f,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8c04, // s_lshl_b32 s4, s4, 12
+        0x8803_0403, // s_or_b32 s3, s3, s4
         0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
         0x0000_03fc,
         0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
         0x8000_0401,
+        ENDPGM,
+    ],
+    // 16_16_16_16_UINT at the first dword given or, where s4 is odd, at the one
+    // before it: the refusal of its first two channels (NOT_GIVEN) stands,
+    // though the others are given.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x8080_0400, // s_sub_u32 s0, s0, s4
+        0xea2b_0000, // tbuffer_load_format_xyzw v[4:7], off, s[0:3], 0 format:[BUF_FMT_16_16_16_16_UINT]
+        0x8000_0400,
+        ENDPGM,
+    ],
+    // 8_UINT at byte 16 or, where s4 is odd, at 4 GiB, -16 and 16, where none is
+    // given (NOT_GIVEN).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8505_80d0, // s_cselect_b32 s5, -16, 0
+        0x7e02_0205, // v_mov_b32 v1, s5
+        0xe828_1010, // tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_8_UINT] offen offset:16
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 16_16_16_16_UINT in the second half of a record of 16 bytes (OOB_SELECT 0)
+    // or, where s4 is odd, from its last dword on, past its end
+    // (ELEMENT_STRADDLES).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_03c0, // s_mov_b32 s2, 64
+        0xbe83_03ff, // s_mov_b32 s3, 0x1014fac
+        0x0101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x3602_00bf, // v_and_b32 v1, 63, v0
+        0x7e04_0204, // v_mov_b32 v2, s4
+        0xea2b_3008, // tbuffer_load_format_xyzw v[4:7], v[1:2], s[0:3], 0 format:[BUF_FMT_16_16_16_16_UINT] idxen offen offset:8
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // Through a bound of 0x102 bytes (OOB_SELECT 3): 16_UINT with an index
+    // past it gives 0; then 16_16_UINT without one, of the last whole element
+    // within it or, where s4 is odd, the one 5 bytes on: past the bound
+    // (NOT_GIVEN, though its memory is given) before it is UNALIGNED.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_03ff, // s_mov_b32 s2, 0x102
+        0x0000_0102,
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x9304_8504, // s_mul_i32 s4, s4, 5
+        0x7e02_0204, // v_mov_b32 v1, s4
+        0xe858_2104, // tbuffer_load_format_x v6, v1, s[0:3], 0 format:[BUF_FMT_16_UINT] idxen offset:260
+        0x8000_0601,
+        0xe8d9_10fc, // tbuffer_load_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_UINT] offen offset:252
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // The same 16_16_UINT with an index: where s4 is odd it starts within the
+    // bound and ends past it (ELEMENT_STRADDLES) before it is UNALIGNED.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_03ff, // s_mov_b32 s2, 0x102
+        0x0000_0102,
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x9304_8504, // s_mul_i32 s4, s4, 5
+        0x7e04_0204, // v_mov_b32 v2, s4
+        0xe8d9_30fc, // tbuffer_load_format_xy v[4:5], v[1:2], s[0:3], 0 format:[BUF_FMT_16_16_UINT] idxen offen offset:252
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 32_UINT at byte 4 GiB, -16 and 16, of record 0: out of range, so 0, by a
+    // stride of 16 (OOB_SELECT 0) and then by a bound of 64 bytes (OOB_SELECT 3).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_03c0, // s_mov_b32 s2, 64
+        0xbe83_03ff, // s_mov_b32 s3, 0x1014fac
+        0x0101_4fac,
+        0x7e02_0280, // v_mov_b32 v1, 0
+        0x7e04_02d0, // v_mov_b32 v2, -16
+        0xe8a0_3010, // tbuffer_load_format_x v4, v[1:2], s[0:3], 0 format:[BUF_FMT_32_UINT] idxen offen offset:16
+        0x8000_0401,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0xe8a0_3010, // tbuffer_load_format_x v5, v[1:2], s[0:3], 0 format:[BUF_FMT_32_UINT] idxen offen offset:16
+        0x8000_0501,
         ENDPGM,
     ],
     // The instruction's formats of the same channels, in order.
@@ -2563,6 +2727,51 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0401,
         ENDPGM,
     ],
+    // -2.0 and -0.0 stored by 16_16_FLOAT, then 16_16_16_16_FLOAT loaded from
+    // there or, where s4 is odd, from the last dword given, a NaN then: the NaN
+    // (HALF_NAN) comes before the last two channels, at none (NOT_GIVEN).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8505_80ff, // s_cselect_b32 s5, 0x7e00, 0
+        0x0000_7e00,
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x7e02_0204, // v_mov_b32 v1, s4
+        0x7e08_02f5, // v_mov_b32 v4, -2.0
+        0x7e0a_02ff, // v_mov_b32 v5, 0x80000000
+        0x8000_0000,
+        0x7e0c_0205, // v_mov_b32 v6, s5
+        0xe8ed_13f8, // tbuffer_store_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen offset:1016
+        0x8000_0401,
+        0xe070_03fc, // buffer_store_dword v6, off, s[0:3], 0 offset:1020
+        0x8000_0600,
+        0xea3b_13f8, // tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_FLOAT] offen offset:1016
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 32_UINT stored at the last whole element within a bound of 0x102 bytes
+    // (OOB_SELECT 3) or, where s4 is odd, at the one after, which the SGPR
+    // offset alone moves past the bound (SOFFSET_RANGE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_03ff, // s_mov_b32 s2, 0x102
+        0x0000_0102,
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0xe8a4_00fc, // tbuffer_store_format_x v4, off, s[0:3], s4 format:[BUF_FMT_32_UINT] offset:252
+        0x0400_0400,
+        ENDPGM,
+    ],
     // A packed element out of range stores nothing, whatever it is given: v4 to
     // v7 as they are through 2_10_10_10_UINT and a stride of 16, of no records.
     &[
@@ -3133,35 +3342,42 @@ pub trait RunWriting: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<
 impl<F: FnMut(&Lowered, &[u32], &[u32], &[u32]) -> (Vec<u32>, Vec<u32>)> RunWriting for F {}
 
 /// Runs each of `programs` lowered as a compute program of waves of size
-/// `wave` ([`lower_compute_sized`]) on each writable world, each world
-/// alone with its own copy of the memory, and compares the wave as
-/// [`check_all`] does and the memory dword for dword with the
-/// interpreter's.
+/// `wave` ([`lower_compute_sized`]) on each writable world, as
+/// [`check_written`] does.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn check_writing(programs: &[Vec<u32>], wave: Wave, mut run: impl RunWriting) {
-    let memory = memory();
-    let image = memory_image(&memory);
-    let region = Region::of(&memory);
     for program in programs {
-        let program = program.clone();
-        let lowered = lower_compute_sized(&program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
-        for (index, world) in writable_worlds(wave).into_iter().enumerate() {
-            let mut written = Vec::new();
-            let mut alone =
-                |lowered: &Lowered, before: &[u32], image: &[u32], launch: &[u32], _| {
-                    let (states, memory) = run(lowered, before, image, launch);
-                    written = memory;
-                    states
-                };
-            let world = std::slice::from_ref(&world);
-            check(&lowered, &program, world, &image, region, None, &mut alone);
-            let mut expected = world[0].clone();
-            let _ = interpreted(&mut expected, &program, None);
-            assert_eq!(
-                written, expected.memory.dwords,
-                "{program:#x?}, world {index}: memory"
-            );
-        }
+        let lowered = lower_compute_sized(program, wave, COMPUTE_REGIONS_FIRST, STEP_LIMIT);
+        let name = format!("{program:#x?}");
+        check_written(&lowered, program, writable_worlds(wave), &name, &mut run);
+    }
+}
+
+/// Runs `lowered` on each of `worlds` alone with its own copy of the memory,
+/// and compares the wave as [`check_all`] does and the memory dword for dword
+/// with the interpreter's after `program`, called `name`.
+fn check_written(
+    lowered: &Lowered,
+    program: &[u32],
+    worlds: Vec<Wave64>,
+    name: &str,
+    run: &mut impl RunWriting,
+) {
+    let memory = memory();
+    let (image, region) = (memory_image(&memory), Region::of(&memory));
+    for (index, world) in worlds.into_iter().enumerate() {
+        let mut written = Vec::new();
+        let mut alone = |lowered: &Lowered, before: &[u32], image: &[u32], launch: &[u32], _| {
+            let (states, memory) = run(lowered, before, image, launch);
+            written = memory;
+            states
+        };
+        let given = std::slice::from_ref(&world);
+        check(lowered, program, given, &image, region, None, &mut alone);
+        let mut expected = world;
+        let _ = interpreted(&mut expected, program, None);
+        let want = expected.memory.dwords;
+        assert_eq!(written, want, "{name}, world {index}: memory");
     }
 }
 
@@ -3187,16 +3403,21 @@ const VERTICES: u32 = 8;
 /// Vertices of the second buffer inside the memory: those past are not
 /// given.
 const GIVEN_VERTICES: u64 = 2;
+/// The stride of a second buffer: of it, the colour alone, at [`COLOUR1`].
+const STRIDE1: u32 = 12;
+const COLOUR1: u32 = 8;
 
 /// The fetches: every component used, and some unused; the bytes normalised
 /// and the last input floats in the first, the bytes unsigned and the last
-/// input half floats in the second.
+/// input half floats in the second; and the first with its colour in a second
+/// buffer.
 pub fn fetches() -> Vec<Fetch> {
     let input = |first_vgpr, used, format, offset| Input {
         first_vgpr,
         used,
         format,
         offset,
+        buffer: 0,
     };
     let fetch = |position, colour, coordinate, coordinates| Fetch {
         inputs: vec![
@@ -3207,16 +3428,39 @@ pub fn fetches() -> Vec<Fetch> {
         vertex_id: true,
         instance_id: false,
     };
-    // Two fetches only: each is compiled and run on WARP for every
-    // program, buffer and form, which is most of the Windows CI time.
+    // Few fetches: each is compiled and run on WARP for every program,
+    // buffer and form, which is most of the Windows CI time.
+    let floats = Format::Float32 { components: 2 };
+    let of_one = fetch(0b111, Format::Unorm8x4, 0b11, floats);
+    let mut of_two = of_one.clone();
+    (of_two.inputs[1].offset, of_two.inputs[1].buffer) = (COLOUR1, 1);
     vec![
-        fetch(
-            0b111,
-            Format::Unorm8x4,
-            0b11,
-            Format::Float32 { components: 2 },
-        ),
+        of_one,
         fetch(0b101, Format::Uint8x4, 0b1101, Format::Float16x4),
+        of_two,
+    ]
+}
+
+/// What each run of `fetch` reads: one of [`buffers`], and for a fetch of two
+/// the first beside another that has as many vertices, one that has fewer and
+/// one that is not all given, and a shorter one beside the whole second.
+fn fetched(fetch: &Fetch) -> Vec<Vec<Buffer>> {
+    let [across, past] = buffers();
+    if fetch.buffers() == 1 {
+        return vec![vec![across], vec![past]];
+    }
+    let of =
+        |at: u64, vertices, stride| Buffer::checked(at, vertices * stride, stride, stride).unwrap();
+    let memory = memory();
+    let end = memory.base + memory.dwords.len() as u64 * DWORD_BYTES;
+    let given = |vertices| of(memory.base, vertices, STRIDE1);
+    let part = of(end - GIVEN_VERTICES * u64::from(STRIDE1), VERTICES, STRIDE1);
+    let short = of(across.address(), VERTICES - 1, STRIDE);
+    vec![
+        vec![across, given(VERTICES)],
+        vec![across, given(VERTICES - 1)],
+        vec![across, part],
+        vec![short, given(VERTICES)],
     ]
 }
 
@@ -3250,20 +3494,20 @@ fn fetch_worlds() -> Vec<Wave64> {
 }
 
 /// The interpreter's run of `program` on `wave`, with `fetching` when the
-/// wave is given a fetch: the buffer and each lane's v0 as its vertex
+/// wave is given a fetch: the buffers and each lane's v0 as its vertex
 /// index.
 pub fn interpreted(
     wave: &mut Wave64,
     program: &[u32],
-    fetching: Option<(&Fetch, Buffer)>,
+    fetching: Option<(&Fetch, &[Buffer])>,
 ) -> Result<u64, Error> {
-    let Some((fetch, buffer)) = fetching else {
+    let Some((fetch, buffers)) = fetching else {
         return wave.run(program, u64::from(STEP_LIMIT));
     };
     let vertex_indices = std::array::from_fn(|lane| wave.vgpr(VERTEX_INDEX, lane));
     let fetching = Fetching {
         fetch,
-        buffer,
+        buffers,
         vertex_indices,
     };
     let code = Code::new(program, Vec::new(), Some(fetching)).unwrap();
@@ -3271,16 +3515,16 @@ pub fn interpreted(
 }
 
 /// How the interpreter ends each fetching program with each fetch and
-/// buffer on each fetching world, whole: at the end, or the refusal it
+/// its buffers on each fetching world, whole: at the end, or the refusal it
 /// stops for. What the check compares the shader with.
 pub fn fetch_outcomes() -> Vec<Result<(), Refusal>> {
     let mut outcomes = Vec::new();
     for program in FETCH_PROGRAMS {
         for fetch in &fetches() {
-            for buffer in buffers() {
+            for buffers in fetched(fetch) {
                 for mut wave in fetch_worlds() {
                     outcomes.push(
-                        match interpreted(&mut wave, program, Some((fetch, buffer))) {
+                        match interpreted(&mut wave, program, Some((fetch, &buffers))) {
                             Ok(_) => Ok(()),
                             Err(Error::Refused { refusal, .. }) => Err(refusal),
                             Err(other) => panic!("{other}"),
@@ -3540,7 +3784,7 @@ pub fn check_narrow(programs: &[Vec<u32>], mut run: impl Run) {
     }
 }
 
-/// Runs every fetching program with every fetch and buffer on every
+/// Runs every fetching program with every fetch and its buffers on every
 /// fetching world, on the interpreter and as a lowered shader, and
 /// compares them as [`check_all`] does: the lowered fetch must be
 /// bit-equal to the interpreter's (vertex fetch 6b).
@@ -3565,8 +3809,8 @@ pub fn check_fetching(mut run: impl Run) {
     let region = Region::of(&memory);
     for program in FETCH_PROGRAMS {
         for fetch in &fetches() {
-            for buffer in buffers() {
-                let fetching = Some((fetch, buffer));
+            for buffers in fetched(fetch) {
+                let fetching = Some((fetch, &buffers[..]));
                 let wave_form = lower_fetching(program, STEP_LIMIT, fetch);
                 check(
                     &wave_form, program, &whole, &image, region, fetching, &mut run,
@@ -3581,8 +3825,9 @@ pub fn check_fetching(mut run: impl Run) {
 }
 
 /// Runs `program`, lowered as `lowered`, on `worlds` both ways and
-/// compares them; with `fetching`, its fetch from that buffer. The worlds
-/// are given the first's images.
+/// compares them; with `fetching`, its fetch from those buffers. The worlds
+/// are given the first's images, and wide ones, which store or fetch from
+/// several, their memory to write.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn check(
     lowered: &Lowered,
@@ -3590,7 +3835,7 @@ fn check(
     worlds: &[Wave64],
     image: &[u32],
     region: Region,
-    fetching: Option<(&Fetch, Buffer)>,
+    fetching: Option<(&Fetch, &[Buffer])>,
     run: &mut impl Run,
 ) {
     let before: Vec<u32> = worlds
@@ -3598,11 +3843,15 @@ fn check(
         .flat_map(|world| lowered.layout.store(world))
         .collect();
     // The compute entry reads only the block's tail: the region's header,
-    // the buffer's and the images'.
-    let buffer = fetching.map(|(_, buffer)| buffer);
+    // the buffers' and the images'.
+    let buffers = fetching.map_or(&[][..], |(_, buffers)| buffers);
     let regions = [region, Region::NONE];
-    let layout = &lowered.layout;
-    let mut launch = layout.launch(&Wave64::new(), regions, buffer.as_ref());
+    let (layout, head) = (&lowered.layout, Wave64::new());
+    let mut launch = layout.launch(&head, regions, buffers.first());
+    if lowered.memory_regions() == COMPUTE_REGIONS {
+        launch = layout.wide_launch(&head, &[region], 1, buffers, 0);
+        give_written(&mut launch, 0);
+    }
     let images = image::named(lowered, &worlds[0]);
     let images: Vec<_> = images.iter().map(|image| image.map(|i| i.t)).collect();
     give_images(&mut launch, 1, &images, &[]);

@@ -728,6 +728,16 @@ pub enum Command {
     /// binds nothing and is not draw work: the queue makes it on the CPU
     /// at the execute ([`Recording::copies`]), replay skips it.
     CopyBuffer(copy::BufferCopy),
+    /// Slot 86, `CopyResource(dst, src)`, and slot 85,
+    /// `CopyTextureRegion(dst location, u32 x, y, z, src location, box)`,
+    /// into a texture (docs/shader-draw-form.md §12.4 step 128). `textures`
+    /// holds the two resources as [`copy::TextureCopy::recorded`] keeps
+    /// them. It binds nothing and is not draw work: replay hands it to the
+    /// host in command order.
+    CopyTexture {
+        copied: copy::Copied,
+        textures: Span,
+    },
     /// Slot 72, `(u64 address, 0, 0, stack 1)`: a timestamp written to the
     /// 8 bytes at `address` (run 177's call site: the title's timestamp
     /// query path, which has no query heap). It binds nothing and is not
@@ -789,7 +799,8 @@ impl std::error::Error for ArenaFull {}
 pub struct Recording {
     commands: Vec<Command>,
     arena: Vec<u8>,
-    mark: Option<Mark>,
+    /// Each slot's first call that was not recorded, in call order.
+    marks: Vec<Mark>,
     /// Where the last execute found each indirect dispatch's group
     /// counts, by command index, in order.
     arguments: Vec<(usize, indirect::Argument)>,
@@ -801,10 +812,10 @@ pub struct Recording {
     programs: BTreeMap<usize, ProgramSlots>,
 }
 
-/// The first list call that was not recorded (§9.9 step 11): an unserved
-/// slot, or a served slot whose check failed. It lasts to the list's
-/// reset, because the call may have set state any later draw or clear
-/// depends on.
+/// The first call at a list slot that was not recorded (§9.9 step 11): an
+/// unserved slot, or a served slot whose check failed. It lasts to the
+/// list's reset, because the call may have set state any later draw or
+/// clear depends on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mark {
     /// The list method's slot.
@@ -836,16 +847,27 @@ impl Recording {
     }
 
     /// Marks the recording: list method `slot` was called and not
-    /// recorded. Only the first mark is kept; every command after it is
-    /// after a mark either way.
+    /// recorded. Only each slot's first mark is kept; every command after
+    /// it is after a mark either way.
     pub fn mark(&mut self, slot: usize) {
-        let at = self.commands.len();
-        self.mark.get_or_insert(Mark { slot, at });
+        if self.marks.iter().all(|m| m.slot != slot) {
+            let at = self.commands.len();
+            self.marks.push(Mark { slot, at });
+        }
     }
 
-    /// The slot of the mark that comes before command `index`, if any.
+    /// The slot of the first mark that comes before command `index`, if
+    /// any.
     pub fn marked_before(&self, index: usize) -> Option<usize> {
-        self.mark.filter(|m| m.at <= index).map(|m| m.slot)
+        self.marks_before(index).next()
+    }
+
+    /// Every slot with a mark before command `index`, in call order: the
+    /// calls that each have to be served before that command is made
+    /// (docs/shader-draw-form.md §12.4 step 129).
+    pub fn marks_before(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        let before = self.marks.iter().take_while(move |m| m.at <= index);
+        before.map(|m| m.slot)
     }
 
     /// Copies `bytes` into the arena, or refuses the whole copy when it
@@ -950,6 +972,13 @@ impl Recording {
         })
     }
 
+    /// How many texture copies (slots 85 and 86) were recorded, whether or
+    /// not they come after the mark.
+    pub fn texture_copies(&self) -> usize {
+        let copies = |c: &&Command| matches!(c, Command::CopyTexture { .. });
+        self.commands.iter().filter(copies).count()
+    }
+
     /// The query resolves (slot 30), in call order, whether or not they
     /// come after the mark: a resolve reads no bound state.
     pub fn resolves(&self) -> impl Iterator<Item = query::Resolve> + '_ {
@@ -1027,7 +1056,7 @@ impl Recording {
     pub fn clear(&mut self) {
         self.commands.clear();
         self.arena.clear();
-        self.mark = None;
+        self.marks.clear();
         self.arguments.clear();
         self.programs.clear();
     }
@@ -1247,6 +1276,7 @@ impl Bound {
             | Command::Barrier(_)
             | Command::BufferBarrier { .. }
             | Command::CopyBuffer(_)
+            | Command::CopyTexture { .. }
             | Command::Timestamp { .. }
             | Command::Signal { .. }
             | Command::BeginQuery(_)
@@ -1418,7 +1448,7 @@ pub fn u32_at(bytes: &[u8], at: usize) -> u32 {
 /// What the tests of this module's children share.
 #[cfg(test)]
 mod fixtures {
-    use super::{Command, ComputeForm, ComputePipeline};
+    use super::{Command, ComputeForm, ComputePipeline, Pipeline};
 
     /// A bind of compute program `program`, which has an entry.
     pub fn compute(program: usize) -> Command {
@@ -1427,6 +1457,20 @@ mod fixtures {
             form: ComputeForm::Waves,
             writes: crate::list::ProgramWrites::Unknown,
             view_heap: false,
+        })
+    }
+
+    /// The mesh pipeline of description `description`, of the
+    /// `topology_type`.
+    pub fn mesh_pipeline(description: usize, topology_type: u32) -> Command {
+        Command::Pipeline(Pipeline {
+            description,
+            state_carried: true,
+            topology_type,
+            plan_changed: None,
+            mesh: true,
+            depth_unnamed: false,
+            rectangle_cull_ignored: false,
         })
     }
 
@@ -1643,6 +1687,24 @@ mod tests {
         r.clear();
         assert_eq!(r.argument(3), None, "the reset drops the find");
         assert_eq!(r.indirects().count(), 0);
+    }
+
+    #[test]
+    fn a_recording_keeps_the_first_mark_of_each_slot_in_call_order() {
+        let mut r = Recording::new();
+        r.push(Command::NoPipeline);
+        r.mark(61);
+        r.push(Command::NoPipeline);
+        r.mark(61);
+        r.mark(28);
+        r.push(Command::NoPipeline);
+        let before = |index| r.marks_before(index).collect::<Vec<_>>();
+        assert_eq!(before(0), []);
+        assert_eq!((before(1), r.marked_before(1)), (vec![61], Some(61)));
+        assert_eq!(before(2), [61, 28], "61's first mark, then 28's");
+        assert_eq!(r.marked_before(2), Some(61), "the first");
+        r.clear();
+        assert_eq!(r.marks_before(usize::MAX).count(), 0);
     }
 
     #[test]

@@ -295,10 +295,11 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   No Mesa code or file is copied into this repository.
 - Use: for the texture view formats of
   `crates/memory/src/list/shader_view.rs` (docs/shader-draw-form.md §12.4
-  steps 83 and 89), read at the tag `mesa-24.0.0` on 2027-01-01: the values
-  of the `GFX10_FORMAT_*` it names (`gfx10-rsrc.json`), and which of them
-  D3D's packed 11-11-10 float is (`src/amd/common/gfx10_format_table.py`). No
-  Mesa code or file is copied into this repository.
+  steps 83, 89 and 139), read at the tag `mesa-24.0.0` on 2027-01-01, and for
+  step 139 on `main` on 2027-01-02: the values of the `GFX10_FORMAT_*` it
+  names (`gfx10-rsrc.json`), and which of them D3D's packed 11-11-10 float is
+  (`src/amd/common/gfx10_format_table.py`). No Mesa code or file is copied
+  into this repository.
 - Use: for the packed and scaled typed buffer formats of
   `crates/wave/src/memory.rs` (docs/shader-draw-form.md §12.4 step 119), read
   at the tag `mesa-24.0.0` on 2027-01-02 through the mirror
@@ -394,11 +395,12 @@ Licence texts are kept in [`third_party/licenses/`](third_party/licenses/).
   64 KiB block in `ADDR_SW_64KB_D` and where the levels in a mip tail start
   (`order.rs`, docs/shader-draw-form.md §12.4 step 89), and the block's
   shape, the tail's largest level and the order of a chain's blocks
-  (`tiles.rs`); and what `order.rs` refuses for: that a linear row is padded
-  to 256 bytes, that a level's side is rounded up, and that the chip's
-  variants order 4-byte elements in two ways. The tables and rules are
-  written anew from what those files say; no Mesa or AMD code or file is
-  copied into this repository.
+  (`tiles.rs`); what `order.rs` refuses for: that a level's side is rounded
+  up; that the chip's variants order 4-byte elements in two ways, and which
+  chips have which (step 140); and what it says the console would do with
+  rows: pad each to 256 bytes and put the smallest level first (step 139).
+  The tables and rules are written anew from what those files say; no Mesa or
+  AMD code or file is copied into this repository.
 
 ## AMD rectangle facing sources (reference only)
 

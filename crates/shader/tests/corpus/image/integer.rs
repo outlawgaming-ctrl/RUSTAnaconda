@@ -3,7 +3,9 @@
 
 use super::address::{addressed, of_levels, NO_IMAGE};
 use super::*;
-use anaconda_wave::image::{FORMAT_32_UINT, INTEGER_FORMATS, TEXTURE_FORM};
+use anaconda_wave::image::{
+    FORMAT_32_UINT, FORMAT_8_8_8_8_UINT, INTEGER_FORMATS, STORED_FORMATS, TEXTURE_FORM,
+};
 use anaconda_wave::store::ATOMIC_RETURN;
 
 /// The accesses, each of the coordinates in v0, v1 and v2 that its shape has,
@@ -232,18 +234,27 @@ const NUMBERS: [u32; 13] = [
 ];
 
 /// The image of `shape` in the integer format `format`, of `levels` levels: a
-/// texel [`NUMBERS`]' in turn, as many of it as the format holds.
+/// texel [`NUMBERS`]' in turn, as many of it as the format holds, and others of
+/// them in a second to a fourth channel where it has those.
 fn whole_image(shape: Shape, format: u32, levels: u32) -> Image {
     let image = shaped_image(shape, levels);
+    let (channels, dst_sel) = match format {
+        FORMAT_8_8_8_8_UINT => (CHANNELS, [0, 1, 2, 3].map(|c| SEL_X + c)),
+        _ => (1, [SEL_X, SEL_0, SEL_0, SEL_1]),
+    };
     let t = Texture {
         format,
-        dst_sel: [SEL_X, SEL_0, SEL_0, SEL_1],
+        dst_sel,
         ..Texture::of(image.t)
     };
-    let most = [u8::MAX.into(), u16::MAX.into(), u32::MAX];
+    let most = [u8::MAX.into(), u16::MAX.into(), u32::MAX, u8::MAX.into()];
     let most = INTEGER_FORMATS.into_iter().zip(most);
     let (_, most) = most.into_iter().find(|(of, _)| *of == format).unwrap();
-    let texels = (0..image.texels.len()).map(|n| [NUMBERS[n * 5 % 13].min(most), 0, 0, 0]);
+    let number = |n: usize, c: usize| match c < channels {
+        true => NUMBERS[(n * 5 + c * 3) % 13].min(most),
+        false => 0,
+    };
+    let texels = (0..image.texels.len()).map(|n| std::array::from_fn(|c| number(n, c)));
     Image {
         t: t.words(),
         texels: texels.collect(),
@@ -252,18 +263,21 @@ fn whole_image(shape: Shape, format: u32, levels: u32) -> Image {
 }
 
 /// The runs [`check_integers`] makes: each access of [`ACCESSED`] on an image
-/// of each format, with lanes that meet at a texel, lanes past each edge, no
-/// image, and no lane; a load of three levels too.
+/// of each format, one that writes of each a store runs to, with lanes that
+/// meet at a texel, lanes past each edge, no image, and no lane; a load of three
+/// levels too.
 pub(super) fn runs() -> Vec<(Vec<u32>, String, Wave64)> {
     let mut runs = Vec::new();
     for (shape, access) in &ACCESSED {
-        let levels = match access.name.contains("load") {
+        let reads = access.name.contains("load");
+        let levels = match reads {
             true => &[1, 3][..],
             false => &[1],
         };
-        for (format, &levels) in
-            (INTEGER_FORMATS.into_iter()).flat_map(|f| levels.iter().map(move |l| (f, l)))
-        {
+        let formats = INTEGER_FORMATS
+            .into_iter()
+            .filter(|format| reads || STORED_FORMATS.iter().any(|(stored, _)| stored == format));
+        for (format, &levels) in formats.flat_map(|f| levels.iter().map(move |l| (f, l))) {
             let image = whole_image(*shape, format, levels);
             let t = Texture::of(image.t);
             let [width, height, depth] = t.level_size();

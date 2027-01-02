@@ -325,7 +325,8 @@ fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
     // A vertex's wave that stores to buffers writes no image either.
     read_only.stores = true;
     assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
-    for refusal in [Wave64::refusal, Wave64::vertex_refusal] {
+    let storing = |inst: &_| Wave64::storing_refusal(inst, false);
+    for refusal in [Wave64::refusal, storing] {
         assert_eq!(refusal(&decoded(STORE)), Some(store::READ_ONLY));
     }
     assert_eq!(Wave64::writable_refusal(&decoded(STORE)), None);
@@ -404,16 +405,16 @@ fn a_store_keeps_the_channels_its_format_holds() {
         assert_eq!(named.check_op(ImageOp::Store, Shape::Plane), Err(why));
         assert!(wave.images == before);
     }
-    let (floats, integers) = STORED_FORMATS.split_at(STORED_FORMATS.len() - INTEGER_FORMATS.len());
+    // All but the last, of four channels.
+    let one_channel = &INTEGER_FORMATS[..INTEGER_FORMATS.len() - 1];
+    let (floats, integers) = STORED_FORMATS.split_at(STORED_FORMATS.len() - one_channel.len());
     for (format, _) in floats {
         assert!(KNOWN_FORMATS.contains(format), "{format}");
     }
-    assert!(integers
-        .iter()
-        .map(|(format, _)| *format)
-        .eq(INTEGER_FORMATS));
-    // The known formats no store runs to: 8_8_8_8_SRGB and the blocks.
-    let read_only = [130, 169, 170, 173, 174, 175, 176, 177, 178, 181, 182];
+    assert!(integers.iter().map(|(format, _)| format).eq(one_channel));
+    // The known formats no store runs to: 8_8_8_8_SRGB, 5_9_9_9_FLOAT and the
+    // blocks.
+    let read_only = [130, 132, 169, 170, 173, 174, 175, 176, 177, 178, 181, 182];
     assert_eq!(KNOWN_FORMATS.len(), floats.len() + read_only.len());
     for format in read_only {
         let t = Texture { format, ..t };

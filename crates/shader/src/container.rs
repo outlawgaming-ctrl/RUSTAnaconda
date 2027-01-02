@@ -54,6 +54,7 @@ use anaconda_wave::export::ColourFormat;
 use anaconda_wave::launch::QUAD_NOT_READ;
 use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::{Error, VGPRS};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 use std::ops::Range;
 
@@ -453,9 +454,9 @@ impl Evidence {
         self.launch_sgprs().is_ok_and(named)
     }
 
-    /// [`Evidence::lane_launch`] of a vertex's lane that stores, whose entry is
-    /// wide whatever its rows name.
-    fn storing_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
+    /// [`Evidence::lane_launch`] of a vertex's lane, or a pixel's, whose
+    /// entry is wide whatever its rows name.
+    fn wide_lane_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
         match self.table_slots() {
             Ok(slots) => (self.launch_sgprs(), slots),
             Err(why) => (Err(why), Vec::new()),
@@ -1019,8 +1020,9 @@ pub struct DrawEntry {
     /// entry is always wide; a vertex or pixel entry is
     /// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)) when its rows name
     /// the table of a root parameter other than 0 or the view heap (step
-    /// 104), and holds none here when they do not; or when it stores
-    /// ([`DrawEntry::written`]), whatever they name.
+    /// 104), and holds none here when they do not; or whatever they name, when
+    /// it stores ([`DrawEntry::written`]) or fetches from several vertex
+    /// buffers ([`Fetch::slots`]).
     pub table_slots: Vec<(u8, u16)>,
     /// What a pixel entry takes from a setup geometry entry
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
@@ -1040,12 +1042,12 @@ pub struct DrawEntry {
     /// The images the entry names ([`Lowered::images`]); a mesh shader's
     /// compute entry reads them, not its assembly entry.
     pub images: Vec<ImageUse>,
-    /// The buffer a vertex entry stores to ([`Lowered::written`],
-    /// docs/shader-draw-form.md §12.4 step 130): the entry is then wide, and
-    /// its launch block ends with the region that holds the buffer
-    /// ([`crate::give_written`]). Or why an entry whose program has a store
-    /// of whole dwords stops there; `None` for one with none: a typed store,
-    /// an atomic and an image write are named by the entry's stops alone.
+    /// The buffer a vertex or pixel entry stores to ([`Lowered::written`],
+    /// docs/shader-draw-form.md §12.4 steps 130 and 138): the entry is then
+    /// wide, and its launch block names the region that holds the buffer after
+    /// its regions ([`crate::give_written`]). Or why an entry whose program has a buffer
+    /// write its stage runs stops there; `None` for one with none, whose
+    /// others are named by the entry's stops alone.
     pub written: Option<Result<BufferSite, String>>,
     /// For an entry that learns from its stops ([`Lowered::learns`]), the
     /// slots of its `stops` buffer that count a load from memory not given
@@ -1190,23 +1192,14 @@ pub fn vertex_entry(
             let lower =
                 |launch| vertex_lowering(&shader.program, &inputs, layout, limits.vertex, launch);
             let (lowered, fetch) = lower(launch);
-            let read_only = |stop: &Stop| {
-                let Stop::Program(Error::Refused { refusal, .. }) = stop else {
-                    return false;
-                };
-                *refusal == READ_ONLY
+            let lane = match &fetch {
+                Some(Ok(fetch)) if fetch.slots.len() > 1 => evidence.wide_lane_launch(),
+                _ => lane,
             };
-            if !lowered.stops().iter().any(read_only) {
+            if !stops_to_write(&lowered) {
                 return Ok(((lane, fetch, None), lowered));
             }
-            // A store stops every lane of a wave lowered to read alone.
-            // Lowered again to store, the program is given more regions, so
-            // that form is taken only when the host can say which it writes.
-            let (storing, storing_fetch) = lower(LaneLaunch {
-                wide: true,
-                stores: true,
-                ..launch
-            });
+            let (storing, storing_fetch) = lower(storing(launch));
             let written = match (storing.written().cloned(), &storing_fetch) {
                 (None, Some(Err(why))) => {
                     Some(Err(format!("its fetch is refused: {}", why.name())))
@@ -1214,7 +1207,10 @@ pub fn vertex_entry(
                 (written, _) => written,
             };
             Ok(match written {
-                Some(Ok(_)) => ((evidence.storing_launch(), storing_fetch, written), storing),
+                Some(Ok(_)) => (
+                    (evidence.wide_lane_launch(), storing_fetch, written),
+                    storing,
+                ),
                 _ => ((lane, fetch, written), lowered),
             })
         });
@@ -1234,6 +1230,27 @@ pub fn vertex_entry(
     (vertex, handed_on)
 }
 
+/// Whether a buffer write stops `lowered`, whose waves only read.
+fn stops_to_write(lowered: &Lowered) -> bool {
+    lowered.stops().iter().any(|stop| {
+        let Stop::Program(Error::Refused { refusal, .. }) = stop else {
+            return false;
+        };
+        *refusal == READ_ONLY
+    })
+}
+
+/// `launch` of a wave that may store. A program lowered so is given more
+/// regions, so that form is taken only for one that writes, and only when the
+/// host can say which region it writes ([`Lowered::written`]).
+fn storing(launch: LaneLaunch) -> LaneLaunch {
+    LaneLaunch {
+        wide: true,
+        stores: true,
+        ..launch
+    }
+}
+
 /// The most dwords of state ([`Layout::wave_dwords`](crate::Layout::wave_dwords))
 /// a pixel entry holds for its quad's lanes. Each is one of the 4,096
 /// temporary registers Direct3D gives a stage, which the code's own share:
@@ -1247,7 +1264,8 @@ const QUAD_STATE_MOST: usize = 2048;
 /// [`PixelLaunch`] gives them: with its lane's quad, as helper lanes
 /// (docs/shader-draw-form.md §11.2) or held (§11.7). A vertex's has none.
 /// The wave is of the size its record marks ([`Evidence::marked_wave`]), and
-/// wide by its rows ([`DrawEntry::table_slots`]).
+/// wide by its rows ([`DrawEntry::table_slots`]) or for what it stores
+/// ([`DrawEntry::written`]).
 pub const PIXEL_LAUNCH: LaneLaunch = LaneLaunch {
     wave: Wave::Wave64,
     pixel_quads: true,
@@ -1292,15 +1310,24 @@ pub fn pixel_entry(
                 vgprs: shader.evidence.vgprs_given(),
                 ..PIXEL_LAUNCH
             };
-            let lane = crate::lower_lane_with(&program, limits.pixel, launch);
-            let quad = lane
-                .needs_quad()
-                .then(|| crate::lower_quad(&program, limits.pixel, launch))
-                .filter(|quad| quad.layout.wave_dwords() <= QUAD_STATE_MOST);
-            let lowered = quad.unwrap_or(lane);
-            Ok((launched, lowered, unwritten, launch.wave))
+            let lower = |launch| {
+                let lane = crate::lower_lane_with(&program, limits.pixel, launch);
+                let quad = lane
+                    .needs_quad()
+                    .then(|| crate::lower_quad(&program, limits.pixel, launch))
+                    .filter(|quad| quad.layout.wave_dwords() <= QUAD_STATE_MOST);
+                quad.unwrap_or(lane)
+            };
+            let lowered = lower(launch);
+            let stored = stops_to_write(&lowered).then(|| lower(storing(launch)));
+            let written = stored.as_ref().and_then(|stored| stored.written().cloned());
+            let (launched, lowered) = match (stored, &written) {
+                (Some(stored), Some(Ok(_))) => (shader.evidence.wide_lane_launch(), stored),
+                _ => (launched, lowered),
+            };
+            Ok(((launched, written), lowered, unwritten, launch.wave))
         });
-    pixel.and_then(|(lane, lowered, unwritten, wave)| {
+    pixel.and_then(|((lane, written), lowered, unwritten, wave)| {
         let linkage = Linkage {
             parameters: (0..PARAMETERS_OUT as u8).collect(),
             handed_on,
@@ -1327,6 +1354,7 @@ pub fn pixel_entry(
         made.map(|made| DrawEntry {
             setup,
             wave,
+            written,
             unwritten,
             ..made
         })
@@ -2056,15 +2084,33 @@ pub(crate) fn vertex_lowering(
 }
 
 /// `stops` by name ([`crate::stop_name`]) and count, or that the program runs
-/// whole.
+/// whole. A name refused for how its instruction is written has the first
+/// such instruction, with its words (docs/shader-draw-form.md §12.4 step
+/// 129).
 fn stops_said(stops: &[Stop]) -> String {
     let counts = crate::stops_by_name(stops);
     if counts.is_empty() {
         return "runs whole".to_string();
     }
+    let mut written = BTreeMap::new();
+    for stop in stops {
+        if let Stop::Program(Error::Refused {
+            instruction,
+            refusal,
+            ..
+        }) = stop
+        {
+            if refusal.of_the_form() {
+                written.entry(crate::stop_name(stop)).or_insert(instruction);
+            }
+        }
+    }
     let mut line = "stops at:".to_string();
     for (name, count) in counts {
         let _ = write!(line, " {name} x{count}");
+        if let Some(first) = written.get(&name) {
+            let _ = write!(line, " [{first}]");
+        }
     }
     line
 }
@@ -2140,8 +2186,8 @@ fn fetch_said(fetch: &Option<Result<Fetch, InputRefusal>>) -> String {
     }
 }
 
-/// What a vertex entry stores to, as [`draw_line`] says it: nothing when its
-/// program has no store of whole dwords.
+/// What a vertex or pixel entry stores to, as [`draw_line`] says it: nothing
+/// when its program has no buffer write its stage runs.
 fn written_said(written: &Option<Result<BufferSite, String>>) -> String {
     match written {
         None => String::new(),

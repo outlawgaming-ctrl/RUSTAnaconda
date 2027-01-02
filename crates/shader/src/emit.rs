@@ -21,26 +21,26 @@
 //! only (`lane_exec()`), and what a helper lane would hand on stops by
 //! name after those two (docs/shader-draw-form.md §11.2). A pixel's wave of
 //! its whole quad (§11.7) holds the helpers as lanes of its own: nothing
-//! but an image write stops for them, a move inside the quad runs
+//! but an image or a buffer write stops for them, a move inside the quad runs
 //! (`anaconda_wave::launch::stays_in_quad`), and an image sample's footprint
 //! is the difference of the quad's own coordinates. Each of the quad's
-//! pixels runs the whole wave, so each writes its own lane's texels alone
-//! (`QUAD_STORES`).
+//! pixels runs the whole wave, so each writes its own lane's texels and
+//! dwords alone (`QUAD_STORES`).
 //!
 //! A vertex program lowered with a fetch ([`Emitter::fetching`], design
 //! vertex-fetch.md F5, vertex fetch 6b) has its `s_swappc_b64` at dword 0
 //! lowered as the interpreter runs it with a `Fetch`: a generated
 //! `fetch()` reads each lane's inputs from the launch block's vertex
-//! buffer and writes them, then the call's link goes to its pair, and the
+//! buffers and writes them, then the call's link goes to its pair, and the
 //! wave goes on to dword 1. Every other call still stops with
 //! [`NO_CALLEE`].
 
+use crate::compute::{memory_merge, region_branches};
 use crate::container::VERTEX_INDEX;
 use crate::sample::{image_name, integers_name, narrowed_text, ImageFacts, DESCRIPTOR_NOT_TRACED};
 use crate::state::{
-    done_bit, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC, ALLOC_SENT, EXEC,
-    EXPORTS_DONE, LAUNCH_BUFFER, LAUNCH_BUFFER_STRIDE, LAUNCH_BUFFER_VERTICES, M0, PRIM_MASK, SCC,
-    VCC,
+    done_bit, launch_buffer, ExportFlags, ExportSlot, Layout, Slot, Status, Stop, ALLOC,
+    ALLOC_SENT, BUFFER_STRIDE, BUFFER_VERTICES, EXEC, EXPORTS_DONE, M0, PRIM_MASK, SCC, VCC,
 };
 use crate::{Cost, COMPUTE_REGIONS_FIRST, FLOAT_SOURCES};
 use anaconda_rdna::table::{Field, LiteralClass};
@@ -119,7 +119,7 @@ const TOWARD_ZERO: &str = "ld(HALF_TOWARD_ZERO) != 0u";
 /// What a lane pattern holds where a lane has no source.
 pub(crate) const NO_LANE: u32 = u32::MAX;
 
-/// Where `mem_place`, `buffer_place` and `indexed_place` (prelude.hlsl)
+/// Where `mem_place` (regions.hlsl) and `lane_place` (prelude_rest.hlsl)
 /// put a written dword, as their y: no region gives it, the first region,
 /// the second, out of range and not written, out of range and straddling
 /// `num_records` bytes, or the third region (a compute program's only).
@@ -138,7 +138,7 @@ pub(crate) const PLACES: [(&str, usize); 6] = [
 const REGION_PLACES: [&str; 3] = ["PLACE_FIRST", "PLACE_SECOND", "PLACE_THIRD"];
 
 /// The `PLACE_` constant a write to region `n` is given (`mem_place`,
-/// prelude.hlsl): [`REGION_PLACES`]' for the first three, then
+/// regions.hlsl): [`REGION_PLACES`]' for the first three, then
 /// `PLACE_REGIONn` ([`later_places`]).
 pub(crate) fn region_place(n: usize) -> String {
     REGION_PLACES
@@ -162,11 +162,17 @@ pub(crate) fn later_places(regions: usize) -> impl Iterator<Item = (String, usiz
         .map(|n| (region_place(n), PLACES.len() + n - REGION_PLACES.len()))
 }
 
-/// Each of the first `regions` memory regions a write may name, by its
-/// place and its buffer, in the order `mem_place` (prelude.hlsl) gives
-/// them: a compute program's (`compute::written_memory`).
-pub(crate) fn written_regions(regions: usize) -> impl Iterator<Item = (String, String)> {
-    (0..regions).map(|n| (region_place(n), region_buffer(n)))
+/// Each memory region a write may name, by its place and its buffer, in the
+/// order `mem_place` (regions.hlsl) gives them: the first `regions` of a
+/// compute program's (`compute::written_memory`), and of a draw's entry that
+/// `stores` the one it may write (`mesh::stored_memory`).
+pub(crate) fn written_regions(regions: usize, stores: bool) -> Vec<(String, String)> {
+    match stores {
+        true => vec![(region_place(0), "stores_to".to_string())],
+        false => (0..regions)
+            .map(|n| (region_place(n), region_buffer(n)))
+            .collect(),
+    }
 }
 
 /// The refusals an indexed lane load's descriptor brings, numbered from 1
@@ -175,7 +181,7 @@ pub(crate) fn written_regions(regions: usize) -> impl Iterator<Item = (String, S
 pub(crate) const INDEXED_REFUSALS: [Refusal; 4] = [DESCRIPTOR, SWIZZLED, ADD_TID, OOB_MODE];
 
 /// The refusals of one lane of a typed load or store, numbered from 1 in
-/// this order: `typed_lane` (prelude.hlsl) and `typed_store` (store.hlsl)
+/// this order: `typed_lane` (typed.hlsl) and `typed_store` (store.hlsl)
 /// return these numbers as the named constants [`typed_constants`]
 /// defines. A load gives the first [`TYPED_LOAD_REFUSALS`]; a store all
 /// but the half-float NaN and the select of 1, and lists all seven so
@@ -191,19 +197,16 @@ const TYPED_LANE_REFUSALS: [(Refusal, &str); 7] = [
 ];
 /// How many of [`TYPED_LANE_REFUSALS`] a typed load gives.
 const TYPED_LOAD_REFUSALS: usize = 5;
-/// A typed store's helpers, added to a program's tables once.
+/// The helpers of every typed load and store, added to a program's tables
+/// once, after the constants they read ([`typed_constants`]).
+const TYPED: &str = include_str!("typed.hlsl");
+/// A typed store's helpers, added once to the tables of a compute program with
+/// writable memory or of a pixel that stores.
 const TYPED_STORE: &str = include_str!("store.hlsl");
 /// The helpers of the typed `d16` forms, added to a program's tables once.
 const D16: &str = include_str!("d16.hlsl");
 /// The arithmetic of doubles, added to a program's tables once.
 const DOUBLE: &str = include_str!("double.hlsl");
-/// The helpers of the typed loads and stores that may meet a packed or a
-/// scaled format ([`may_meet_packed`]), added to a program's tables once.
-pub(crate) const PACKED: &str = include_str!("packed.hlsl");
-/// What a typed store needs past [`PACKED`], added once.
-const PACKED_STORE: &str = include_str!("packed_store.hlsl");
-/// The locals a lane's `typed_store` fills and `typed_write` writes.
-const STORE_FOUND: &str = "uint2 places[4];\nuint values[4];\nuint masks[4];";
 /// A typed format's number formats, numbered from 1 in this order in its
 /// facts ([`typed_facts`]).
 const TYPED_NUMBERS: [(Number, &str); 7] = [
@@ -215,47 +218,25 @@ const TYPED_NUMBERS: [(Number, &str); 7] = [
     (Number::Uscaled, "TYPED_USCALED"),
     (Number::Sscaled, "TYPED_SSCALED"),
 ];
-/// How many of [`TYPED_NUMBERS`] the prelude reads itself.
-const TYPED_PLAIN_NUMBERS: u32 = 5;
 /// A typed format's facts' fields: the log2 of its channel bytes in the
-/// low bits (of a packed one's 4), then its channels, then its number; then,
-/// of a packed or a scaled format alone, the bits of each channel.
+/// low bits (of a packed one's 4), then its channels, then its number, then
+/// the bits of each channel, 32 at the most.
 const TYPED_SIZE_LOG: u32 = 3;
 const TYPED_CHANNELS_SHIFT: u32 = 2;
 const TYPED_NUMBER_SHIFT: u32 = 5;
 const TYPED_BITS_SHIFT: u32 = 8;
-const TYPED_BITS_WIDTH: u32 = 5;
+const TYPED_BITS_WIDTH: u32 = 6;
 /// Entries of the facts table: every value of the 7-bit format field.
 const TYPED_FACTS_ENTRIES: u32 = 1 << 7;
 
-/// Whether the prelude alone does not read typed format `typed`: it is
-/// packed or scaled, so [`PACKED`] makes its channels.
-fn needs_packed(typed: Typed) -> bool {
-    u32::from(typed.bits[0]) != u32::from(typed.bytes) * u8::BITS
-        || matches!(typed.number, Number::Uscaled | Number::Sscaled)
-}
-
-/// Whether a typed load or store whose format comes `from` there may meet a
-/// format that needs [`PACKED`]: a descriptor's is not known here.
-fn may_meet_packed(from: TypedFrom) -> bool {
-    match from {
-        TypedFrom::Descriptor => true,
-        TypedFrom::Instruction(typed) => needs_packed(typed),
-    }
-}
-
-/// The facts prelude.hlsl reads of typed format `typed`, and packed.hlsl of
-/// one that needs it: never 0.
+/// The facts typed.hlsl reads of typed format `typed`: never 0.
 pub(crate) fn typed_facts(typed: Typed) -> u32 {
     let number = (1..)
         .zip(TYPED_NUMBERS)
         .find(|(_, (n, _))| *n == typed.number)
         .map_or(0, |(i, _)| i);
-    let bits = match needs_packed(typed) {
-        true => typed.bits,
-        false => [0; 4],
-    };
-    let bits = bits
+    let bits = typed
+        .bits
         .iter()
         .rev()
         .fold(0, |all, bits| all << TYPED_BITS_WIDTH | u32::from(*bits));
@@ -265,43 +246,27 @@ pub(crate) fn typed_facts(typed: Typed) -> u32 {
         | bits << TYPED_BITS_SHIFT
 }
 
-/// The constants prelude.hlsl's typed loads read: the facts' fields, the
+/// The constants typed.hlsl reads: the facts' fields, the
 /// number formats, the lane codes, and `TYPED_FACTS`, each format
-/// number's facts (0 for one not read). With `packed`, a program's that
-/// holds [`PACKED`], also what that reads and the facts of the formats that
-/// need it: no other program reads those, and its text is as it was.
-pub(crate) fn typed_constants(packed: bool) -> String {
+/// number's facts (0 for one not read).
+pub(crate) fn typed_constants() -> String {
     let mut text = String::new();
     let fields = [
         ("TYPED_SIZE_LOG", TYPED_SIZE_LOG),
         ("TYPED_CHANNELS_SHIFT", TYPED_CHANNELS_SHIFT),
         ("TYPED_NUMBER_SHIFT", TYPED_NUMBER_SHIFT),
-    ];
-    let read = |typed: &Typed| packed || !needs_packed(*typed);
-    let facts = |format| {
-        let typed = TYPED_FORMATS.iter().find(|(n, _)| *n == format);
-        typed
-            .filter(|(_, typed)| read(typed))
-            .map_or(0, |(_, typed)| typed_facts(*typed))
-    };
-    let of_packed = [
         ("TYPED_BITS_SHIFT", TYPED_BITS_SHIFT),
         ("TYPED_BITS_WIDTH", TYPED_BITS_WIDTH),
-        // What a packed element is moved as: its dword. One number names the
-        // format for images and for buffers.
-        ("TYPED_DWORD", facts(FORMAT_32_UINT)),
     ];
-    let numbered = (1..).zip(TYPED_NUMBERS.map(|(_, name)| name));
-    let (plain, scaled): (Vec<_>, Vec<_>) = numbered.partition(|(n, _)| *n <= TYPED_PLAIN_NUMBERS);
+    let facts = |format| {
+        let typed = TYPED_FORMATS.iter().find(|(n, _)| *n == format);
+        typed.map_or(0, |(_, typed)| typed_facts(*typed))
+    };
+    let numbers = (1..).zip(TYPED_NUMBERS.map(|(_, name)| name));
     let codes = (1..).zip(TYPED_LANE_REFUSALS.map(|(_, name)| name));
-    let of_packed = scaled
-        .into_iter()
-        .map(|(n, name)| (name, n))
-        .chain(of_packed);
     for (name, value) in fields
         .into_iter()
-        .chain(plain.into_iter().chain(codes).map(|(n, name)| (name, n)))
-        .chain(of_packed.filter(|_| packed))
+        .chain(numbers.chain(codes).map(|(n, name)| (name, n)))
     {
         text += &format!("static const uint {name} = {value}u;\n");
     }
@@ -359,21 +324,26 @@ struct Record {
 }
 
 impl Record {
-    /// The HLSL of the descriptor's lines, its refusal (from 1, or 0)
-    /// and an access: `record`, through the record's helpers, with
-    /// `idxen`; without it `raw` through a raw shape (`base`,
-    /// `descriptor_base`'s) and `record` through any other descriptor.
-    fn or_raw(&self, raw: &str, record: String) -> (String, String, String) {
+    /// The HLSL of the descriptor's line, `base`: with `idxen` none (z 0),
+    /// without it a raw shape's (`descriptor_base`) or none; and of its
+    /// refusal (from 1, or 0).
+    fn descriptor(&self) -> (String, String) {
         let first = self.first;
         let why = format!("indexed_refusal({first}u)");
         if self.indexed {
-            return (String::new(), why, record);
+            return ("uint4 base = uint4(0u, 0u, 0u, 0u);\n".to_string(), why);
         }
         (
             format!("uint4 base = descriptor_base({first}u);\n"),
             format!("(base.z != 0u ? 0u : {why})"),
-            format!("(base.z != 0u ? {raw} : {record})"),
         )
+    }
+
+    /// The HLSL of one of prelude_rest.hlsl's `lane_` helpers, `helper`, of
+    /// the dword at `at`: of `base` where that is a buffer, else of the
+    /// record.
+    fn of(&self, helper: &str, at: &str) -> String {
+        format!("{helper}(base, {}u, {}, {at})", self.first, self.index)
     }
 }
 
@@ -567,9 +537,10 @@ pub(crate) struct Emitter<'a> {
     /// Whether the waves are given writable memory (`Wave64::writable`, a
     /// compute program's): stores and atomics are lowered, not stopped.
     pub(crate) writable: bool,
-    /// Whether the waves are a vertex's that may write one of the regions
-    /// they read (`Wave64::stores`, `crate::LaneLaunch::stores`): buffer
-    /// stores are lowered, and no atomic.
+    /// Whether the waves are a vertex's or a pixel's that may write one of the
+    /// regions they read (`Wave64::stores`, `crate::LaneLaunch::stores`): of a
+    /// vertex's the stores of whole dwords are lowered, of a pixel's each
+    /// write but an atomic that returns.
     pub(crate) stores: bool,
     /// Whether the waves, if given more regions than
     /// [`COMPUTE_REGIONS_FIRST`], read commits that earlier stops named after
@@ -589,7 +560,7 @@ pub(crate) struct Emitter<'a> {
     /// Whether a gather was lowered with that value.
     pub(crate) gathers: bool,
     /// Whether cases alike in all but their literals share a function
-    /// whatever the program's size (`crate::SHARE_LEAST_BYTES`,
+    /// whatever the program's size (`crate::LANE_SHARE_LEAST_BYTES`,
     /// `crate::COMPUTE_SHARE_LEAST_BYTES`).
     pub(crate) share_always: bool,
     /// Whether shape tables past `crate::STATIC_SHAPE_BYTES` are read from
@@ -692,23 +663,25 @@ impl<'a> Emitter<'a> {
     }
 
     /// As [`Emitter::new`], for a vertex program whose call at dword 0 is
-    /// `fetch` ([`Emitter::fetched`]).
+    /// `fetch` ([`Emitter::fetched`]): [`wide`](Emitter::wide) when that reads
+    /// several buffers, as each may need a region of its own.
     pub(crate) fn fetching(program: &'a [u32], launched: usize, fetch: &'a fetch::Fetch) -> Self {
         Emitter {
             fetching: Some(fetch),
-            ..Emitter::new(program, launched)
+            ..Emitter::new(program, launched).wide(fetch.buffers() > 1)
         }
     }
 
     /// This emitter, when `wide` for waves given
     /// [`COMPUTE_REGIONS`](crate::COMPUTE_REGIONS) memory regions to read
-    /// and none to write, but for the one a vertex's may (`stores`): a mesh
-    /// shader's (docs/shader-draw-form.md §12.4
-    /// step 86), and a vertex's or pixel's whose launch names a table after
-    /// the first (step 93) or the view heap (step 104). Its cases share
-    /// functions however small the program: a case that loads tests eight
-    /// regions, so a function for each instruction comes to twice the code it
-    /// had with two.
+    /// and none to write, but for the one a vertex's or pixel's may (`stores`):
+    /// a mesh shader's (docs/shader-draw-form.md §12.4 step 86), a vertex's or
+    /// pixel's whose launch names a table after the first (step 93) or the view
+    /// heap (step 104), and a vertex's that fetches from several buffers (step
+    /// 141). Its cases share
+    /// functions however small the program, since eight regions' tests written
+    /// out at each load came to twice the code of two. They are one loop now
+    /// (step 137); whether such an entry still needs it is not measured.
     pub(crate) fn wide(self, wide: bool) -> Self {
         match wide {
             true => Emitter {
@@ -816,7 +789,8 @@ impl<'a> Emitter<'a> {
         next: usize,
         successors: &mut Vec<usize>,
     ) -> String {
-        let refused = |refusal| refused(at, inst, refusal);
+        let program = self.program;
+        let refused = |refusal| refused(program, at, inst, refusal);
         // The interpreter runs a fetch in place of the call before it asks
         // anything else of the instruction (`Wave64::step`).
         let fetch = self.fetching.filter(|_| at == 0);
@@ -837,10 +811,10 @@ impl<'a> Emitter<'a> {
             Wave64::group_refusal(inst)
         } else if self.writable {
             Wave64::writable_refusal(inst)
+        } else if self.stores {
+            Wave64::storing_refusal(inst, self.pixel_quads)
         } else if self.pixel_quads {
             Wave64::pixel_refusal(inst)
-        } else if self.stores {
-            Wave64::vertex_refusal(inst)
         } else {
             Wave64::refusal(inst)
         };
@@ -879,7 +853,7 @@ impl<'a> Emitter<'a> {
             Encoding::Smem => self.scalar_load(inst, name),
             Encoding::Mubuf | Encoding::Mtbuf => match LaneWrite::of(inst, name) {
                 // A write the refusal above let through: the wave's memory
-                // is writable, or one region of a vertex's.
+                // is writable, or one region of a vertex's or a pixel's.
                 Ok(write) => Some(self.lane_write(inst, &write)),
                 Err(_) => self.lane_load(inst, name),
             },
@@ -929,7 +903,7 @@ impl<'a> Emitter<'a> {
         let advance = format!("go = {next}u;\n");
         let mut tail = String::new();
         for (number, refusal) in (1..).zip(body.refusals) {
-            let stop = self.stop(refused(at, inst, refusal));
+            let stop = self.stop(refused(self.program, at, inst, refusal));
             tail += &format!("if (refused == {number}u)\n{{\n{stop}}}\nelse ");
         }
         tail += &format!("\n{{\n{}{advance}}}\n", body.commit);
@@ -975,7 +949,7 @@ impl<'a> Emitter<'a> {
 
     /// The vertex fetch (design vertex-fetch.md F5) in place of the call
     /// `inst` at dword 0, as `anaconda_wave::fetch` runs it: each active
-    /// lane's inputs are read from the launch block's vertex buffer
+    /// lane's inputs are read from the launch block's vertex buffers
     /// ([`fetch_function`]), then written, then the call's link
     /// (`jump::link`) goes to its destination pair, as a linked call's
     /// would, and the wave goes on to `next`. Not a stop that holds for
@@ -994,7 +968,7 @@ impl<'a> Emitter<'a> {
             Ok(destination) => destination,
             Err(refusal) => {
                 self.stops_always(at, inst, next, successors);
-                return self.stop(refused(at, inst, refusal));
+                return self.stop(refused(self.program, at, inst, refusal));
             }
         };
         let token = link(0, next);
@@ -1061,7 +1035,7 @@ impl<'a> Emitter<'a> {
             }
             Ok(Control::Alloc) => {
                 successors.push(next);
-                let second = self.stop(refused(at, inst, SECOND_ALLOC));
+                let second = self.stop(refused(self.program, at, inst, SECOND_ALLOC));
                 return format!("if (ld({ALLOC_SENT}u) != 0u)\n{{\n{second}}}\nelse\n{{\nst({ALLOC}u, ld({M0}u));\nst({ALLOC_SENT}u, 1u);\ngo = {next}u;\n}}\n");
             }
             Ok(Control::Branch { when, dwords }) => (when, dwords),
@@ -1184,10 +1158,8 @@ impl<'a> Emitter<'a> {
         // The descriptor's checks are numbered as the refusals they give.
         let refusals = [&INDEXED_REFUSALS[..], &[NOT_GIVEN, SELECTS_ONE, STRADDLES]].concat();
         let record = self.record(first, load.index_vgpr);
-        let (descriptor, why, read) = record.or_raw(
-            "buffer_dword(base, at)",
-            format!("indexed_dword({first}u, {}, at, i)", record.index),
-        );
+        let (descriptor, why) = record.descriptor();
+        let read = record.of("lane_dword", "at, i");
         let number = |refusal| refusal_number(&refusals, refusal);
         let (not_given, selects_one, straddles) =
             (number(NOT_GIVEN), number(SELECTS_ONE), number(STRADDLES));
@@ -1213,8 +1185,8 @@ impl<'a> Emitter<'a> {
     }
 
     /// A GLOBAL load (`anaconda_wave::memory::GlobalLoad`): each active
-    /// lane's dwords at its 64-bit address, read before any is written. A
-    /// wave with no lane active reads nothing.
+    /// lane's dwords, or 16 bits, at its 64-bit address, read before any is
+    /// written. A wave with no lane active reads nothing.
     fn global_load(&mut self, inst: &Instruction, name: &str) -> Option<Body> {
         let load = GlobalLoad::of(inst, name).ok()?;
         self.cost.lane_loops += 1;
@@ -1225,8 +1197,25 @@ impl<'a> Emitter<'a> {
         };
         // The signed offset's two dwords, added as one 64-bit number.
         let (low, high) = (load.offset as u32, (load.offset >> u32::BITS) as u32);
+        // Of 16 bits: half of the dword that holds them, and an odd address
+        // stays one. The half is counted, 0 or 1: with a shift of
+        // `(offset.x & 2u) * 8u` the software adapter lavapipe always gave
+        // the low one.
+        let (dword, half) = match load.word {
+            true => (
+                format!(
+                    "uint high = offset.x / {WORD_BYTES}u % 2u;\noffset.x -= high * {WORD_BYTES}u;\n"
+                ),
+                format!(
+                    "lane_loaded[lane] = lane_loaded[lane] >> (high * {}u) & {:#x}u;\n",
+                    u16::BITS,
+                    u16::MAX
+                ),
+            ),
+            false => Default::default(),
+        };
         let lane = format!(
-            "uint2 offset = add_pair({start}, {low}u) + uint2(0u, {high}u);\n{}",
+            "uint2 offset = add_pair({start}, {low}u) + uint2(0u, {high}u);\n{dword}{}{half}",
             dwords_loaded(load.dwords, "mem_dword(at)", "1u")
         );
         Some(Body {
@@ -1249,8 +1238,26 @@ impl<'a> Emitter<'a> {
         written.collect()
     }
 
-    /// A store or atomic in a wave given writable memory, or a store of
-    /// whole dwords in a vertex's that stores (`anaconda_wave::store`): with a lane active, the descriptor's
+    /// A store or atomic in a wave given writable memory, or in a vertex's or
+    /// a pixel's that stores (`anaconda_wave::store`). In a pixel's wave of its
+    /// quad it stops first while a lane is active that the host does not
+    /// cover ([`HELPER_STORE`]), and is then the pixel's own lane's, as an
+    /// image write is ([`Emitter::image_access`]).
+    fn lane_write(&mut self, inst: &Instruction, write: &LaneWrite) -> Body {
+        self.cost.lane_loops += 1;
+        self.approximate.push(inst.info.name);
+        let mut body = match write.op {
+            WriteOp::Typed(from) => self.typed_store(write, from),
+            WriteOp::Store | WriteOp::Atomic(_) => self.dword_write(write),
+        };
+        if self.holds_quads() {
+            body.compute += &helper_stop(&mut body.refusals);
+            body.commit.insert_str(0, OWN_LANES_ALONE);
+        }
+        body
+    }
+
+    /// A store of whole dwords or an atomic: with a lane active, the descriptor's
     /// refusals, then each active lane's dwords, lowest lane first, placed
     /// as a load places them; the first that no region gives
     /// ([`NOT_GIVEN`]), that straddles ([`STRADDLES`]), or that is out of
@@ -1262,12 +1269,7 @@ impl<'a> Emitter<'a> {
     // shortcut: counted for every write, not only where two lanes meet at
     // a dword as the interpreter counts it; count in the state when a
     // compute program's ShaderApproximate count needs to tell them apart.
-    fn lane_write(&mut self, inst: &Instruction, write: &LaneWrite) -> Body {
-        self.cost.lane_loops += 1;
-        self.approximate.push(inst.info.name);
-        if let WriteOp::Typed(from) = write.op {
-            return self.typed_store(write, from);
-        }
+    fn dword_write(&mut self, write: &LaneWrite) -> Body {
         let place = write.place;
         let first = place.descriptor;
         let offset = match place.offset_vgpr {
@@ -1276,19 +1278,12 @@ impl<'a> Emitter<'a> {
         };
         let mut refusals = [&INDEXED_REFUSALS[..], &[NOT_GIVEN, STRADDLES]].concat();
         let record = self.record(first, place.index_vgpr);
-        let index = &record.index;
-        let (descriptor, why, placed) = record.or_raw(
-            "buffer_place(base, at)",
-            format!("indexed_place({first}u, {index}, at)"),
-        );
+        let (descriptor, why) = record.descriptor();
+        let placed = record.of("lane_place", "at");
         // Whether dword `i`'s range is the same without the SGPR offset
         // (`memory::soffset_place`): its range code at `unshifted`.
-        let (_, _, unshifted_range) = record.or_raw(
-            "buffer_holds(base, at, DWORD_BYTES) == buffer_holds(base, unshifted, DWORD_BYTES)",
-            format!(
-                "indexed_at({first}u, {index}, at).z == indexed_at({first}u, {index}, unshifted).z"
-            ),
-        );
+        let [range, unshifted] = ["at", "unshifted"].map(|at| record.of("lane_at", at) + ".z");
+        let unshifted_range = format!("{range} == {unshifted}");
         if write.returns {
             refusals.push(ATOMIC_RETURN);
         }
@@ -1332,7 +1327,7 @@ impl<'a> Emitter<'a> {
         );
         let data = self.layout.vgpr(place.data);
         let lane = match write.op {
-            // A typed store is lowered above, by `typed_store`.
+            // A typed store is lowered by `typed_store`.
             WriteOp::Store | WriteOp::Typed(_) => {
                 // The data VGPRs' slots, chosen by `i` from constants: a
                 // register's slots are not in order.
@@ -1375,19 +1370,22 @@ impl<'a> Emitter<'a> {
     /// refusals, the format's, [`STORE_CHANNELS`] and [`STORE_SELECT`],
     /// then each active lane's element, lowest lane first
     /// (store.hlsl's `typed_store`, added to the tables once), before any
-    /// is written; then the lanes write in ascending order.
+    /// is written; then the lanes write in ascending order. One loop goes
+    /// over the lanes twice, as a compiler writes the function out at each
+    /// call. So it writes in `compute`: a compute program's wave is launched
+    /// whole, so no refusal comes after the body's own. A pixel's that stores
+    /// (`Emitter::stores`) is not, and writes in `commit`.
     fn typed_store(&mut self, write: &LaneWrite, from: TypedFrom) -> Body {
+        self.add_once(&(typed_constants() + TYPED));
+        if self.stores {
+            self.add_once(&memory_merge(&written_regions(self.regions, true)));
+        }
         self.add_once(TYPED_STORE);
         if write.d16 {
             self.add_once(D16);
         }
-        let typed_store = if may_meet_packed(from) {
-            self.add_once(PACKED);
-            self.add_once(PACKED_STORE);
-            "packed_typed_store"
-        } else {
-            "typed_store"
-        };
+        let whole = self.layout.lanes() == self.wave.lanes();
+        assert!(whole || self.stores, "launched whole");
         let place = write.place;
         let first = place.descriptor;
         let TypedPlace {
@@ -1436,32 +1434,31 @@ impl<'a> Emitter<'a> {
         let soffset = place
             .soffset
             .map_or("0u".to_string(), |sgpr| format!("ld({sgpr}u)"));
-        let call = || {
-            format!(
-                "{typed_store}({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), places, values, masks)",
+        let each_lane = |writing: &str| {
+            each_unrefused_lane(&format!(
+                "uint got = typed_store({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), {soffset}, uint4({data}), {writing});\nrefused = got != 0u ? {select_refused}u + got : 0u;\n",
                 place.offset
-            )
+            ))
         };
-        let lane = format!(
-            "{STORE_FOUND}\nuint got = {};\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
-            call()
-        );
+        let (check, commit) = match self.stores {
+            true => (each_lane("false"), each_lane("true")),
+            false => (
+                format!(
+                    "[loop] for (uint turn = 0u; turn < 2u; turn++)\n{}",
+                    each_lane("turn == 1u")
+                ),
+                String::new(),
+            ),
+        };
         let exec = self.exec();
         let compute = format!(
-            "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint count = typed_channels(facts);\nbool in_order = {in_order};\nuint descriptor = {descriptor};\nuint why = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : count > {}u ? {channels_refused}u : in_order ? 0u : {select_refused}u;\nif (why != 0u)\n{{\nrefused = why;\n}}\nelse\n{}",
+            "uint2 exec = {exec};\nuint word3 = ld({}u);\nuint facts = {facts};\nuint count = typed_channels(facts);\nbool in_order = {in_order};\nuint descriptor = {descriptor};\nrefused = !nonzero(exec) ? 0u : descriptor != 0u ? descriptor : facts == 0u ? {format_refused}u : count > {}u ? {channels_refused}u : in_order ? 0u : {select_refused}u;\n{check}",
             first + 3,
             write.values,
-            each_active_lane(&lane)
         );
         Body {
             compute,
-            commit: each_active_lane(&format!(
-                // Its result tested though every lane passed the checks:
-                // with it unused, FXC refused this loop (X3531, can't
-                // unroll loops marked with loop attribute).
-                "{STORE_FOUND}\nuint got = {};\nif (got == 0u)\n{{\ntyped_write(places, values, masks);\n}}\n",
-                call()
-            )),
+            commit,
             refusals,
         }
     }
@@ -1477,7 +1474,7 @@ impl<'a> Emitter<'a> {
     /// names and gives the dword as it was, added to the program's tables
     /// the first time an instruction needs it. It writes through
     /// `RWByteAddressBuffer`'s atomics, whose signed minimum and maximum
-    /// are the forms given an `int` (lib.rs, WRITTEN_MEMORY).
+    /// are the forms given an `int` (`compute::written_memory`).
     fn atomic_function(&mut self, atomic: Atomic) -> String {
         let (method, value, signed) = interlocked(atomic);
         let name = format!("memory_{}", format!("{atomic:?}").to_lowercase());
@@ -1492,12 +1489,10 @@ impl<'a> Emitter<'a> {
         };
         let out = if signed { "signed_old" } else { "old" };
         let mut text = format!("\n{declaration}\n{{\n{old}");
-        for (n, (region, buffer)) in written_regions(self.regions).enumerate() {
-            let other = if n == 0 { "" } else { "else " };
-            text += &format!(
-                "{other}if (place.y == {region})\n{{\n{buffer}.{method}(place.x * DWORD_BYTES, {value}, {out});\n}}\n"
-            );
-        }
+        let written = written_regions(self.regions, self.stores);
+        text += &region_branches(&written, false, |buffer| {
+            format!("{buffer}.{method}(place.x * DWORD_BYTES, {value}, {out});\n")
+        });
         text += &format!("return {given};\n}}\n");
         self.tables += &text;
         name
@@ -1561,7 +1556,7 @@ impl<'a> Emitter<'a> {
 
     /// A typed MUBUF or MTBUF load (`Wave64::typed_read`): with a lane
     /// active, the descriptor's refusals, then the format's and its
-    /// selects', then each lane's element (prelude.hlsl's `typed_lane`),
+    /// selects', then each lane's element (typed.hlsl's `typed_lane`),
     /// read before any is written. A `d16` form's results are made 16 bits
     /// by d16.hlsl's `typed_narrowed` and packed; how the console rounds
     /// them is taken (`anaconda_wave::memory`), so it is counted approximate.
@@ -1570,13 +1565,10 @@ impl<'a> Emitter<'a> {
     // program's ShaderApproximate count needs to tell them apart.
     fn typed_load(&mut self, inst: &Instruction, load: &LaneLoad, from: TypedFrom) -> Body {
         self.cost.lane_loops += 1;
+        self.add_once(&(typed_constants() + TYPED));
         if load.d16 {
             self.approximate.push(inst.info.name);
             self.add_once(D16);
-        }
-        let packed = may_meet_packed(from);
-        if packed {
-            self.add_once(PACKED);
         }
         let first = load.descriptor;
         let TypedPlace {
@@ -1591,7 +1583,6 @@ impl<'a> Emitter<'a> {
         if load.d16 && from == TypedFrom::Descriptor {
             facts = format!("d16_loaded({facts})");
         }
-        let typed_lane = if packed { "packed_lane" } else { "typed_lane" };
         refusals.extend([FORMAT, SELECT]);
         let (format_refused, select_refused) = (refusals.len() - 1, refusals.len());
         let lane_refusals = TYPED_LANE_REFUSALS.map(|(refusal, _)| refusal);
@@ -1607,7 +1598,7 @@ impl<'a> Emitter<'a> {
             .collect::<Vec<_>>()
             .join(", ");
         let mut lane = format!(
-            "uint4 typed_dwords;\nuint got = {typed_lane}({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
+            "uint4 typed_dwords;\nuint got = typed_lane({first}u, facts, {indexed}, {index}, add_pair(uint2({offset}, 0u), {}u), selects, selects_one, typed_dwords);\nif (got != 0u && refused == 0u)\n{{\nrefused = {select_refused}u + got;\n}}\n",
             load.offset
         );
         if load.d16 {
@@ -1716,8 +1707,7 @@ impl<'a> Emitter<'a> {
         let mut before = String::new();
         let by_quad = access.op.writes() && self.holds_quads();
         if by_quad {
-            refusals.push(HELPER_STORE);
-            before = "if ((exec.x & ~covered) != 0u)\n{\nrefused = 1u;\n}\n".to_string();
+            before = helper_stop(&mut refusals);
         }
         if let Some(sampler) = access.sampler {
             refusals.push(SAMPLER_FORM);
@@ -1977,7 +1967,7 @@ impl<'a> Emitter<'a> {
             _ => {}
         }
         if by_quad {
-            commit.insert_str(0, "exec.x &= own_lanes;\n");
+            commit.insert_str(0, OWN_LANES_ALONE);
         }
         Some(Body {
             compute: format!("uint2 exec = {exec};\nif (nonzero(exec))\n{{\n{before}}}\n"),
@@ -2935,7 +2925,7 @@ uint source = ((lane - position) ^ {other_row}) + select;
             );
         }
         self.barriers
-            .push((next, refused(at, inst, SHARED_BARRIER)));
+            .push((next, refused(self.program, at, inst, SHARED_BARRIER)));
         format!("go = {next}u;\nstop = AT_BARRIER;\n")
     }
 
@@ -3220,13 +3210,9 @@ lds_written[index / LDS_MARKED] |= lds_words(index * DWORD_BYTES, DWORD_BYTES);
     )
 }
 
-/// The stop of `inst`, at dword `at`, refused for `refusal`.
-fn refused(at: usize, inst: &Instruction, refusal: Refusal) -> Stop {
-    Stop::Program(Error::Refused {
-        offset: at,
-        instruction: inst.to_string(),
-        refusal,
-    })
+/// The stop of `inst`, at dword `at` of `program`, refused for `refusal`.
+fn refused(program: &[u32], at: usize, inst: &Instruction, refusal: Refusal) -> Stop {
+    Stop::Program(Error::refused(program, at, inst, refusal))
 }
 
 /// What the lowered fetch refuses, in the interpreter's order for a lane:
@@ -3235,7 +3221,7 @@ fn refused(at: usize, inst: &Instruction, refusal: Refusal) -> Stop {
 /// `LANE_NOT_LAUNCHED` after these, which the check tests before any lane.
 const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 
-/// The HLSL of the fetch, as (tables, compute, commit): the buffer
+/// The HLSL of the fetch, as (tables, compute, commit): each buffer
 /// header's constants, the `UNORM8` table when a normalised byte is read
 /// and `fetch_dword` over `mem_dword` (prelude.hlsl), emitted only with
 /// a fetch, so a program lowered without one is not changed; then the
@@ -3249,7 +3235,9 @@ const FETCH_REFUSALS: [Refusal; 2] = [FETCH_RANGE, NOT_GIVEN];
 /// through `UNORM8`, the bit patterns of [`unorm8_table`], so no float
 /// arithmetic runs in HLSL, an unsigned byte masked out as it is, and a
 /// half float through `widened_half`. The VGPRs it names are placed in
-/// `layout`.
+/// `layout`. Each buffer has its own constants and loops, a later one's named
+/// by its number and the first's plainly, so that the text of a fetch from one
+/// buffer is the same as before there could be more.
 fn fetch_function(
     layout: &mut Layout,
     fetch: &fetch::Fetch,
@@ -3257,12 +3245,97 @@ fn fetch_function(
     exec: &str,
 ) -> (String, String, String) {
     let index = layout.vgpr(VERTEX_INDEX);
+    let parts: Vec<_> = (0..fetch.buffers())
+        .map(|n| fetch_part(layout, fetch, n))
+        .collect();
+    let joined = |text: fn(&FetchPart) -> &str| parts.iter().map(text).collect::<String>();
+    let table = if parts.iter().any(|part| part.unorm) {
+        let bits: Vec<String> = unorm8_table().iter().map(|b| format!("{b:#x}u")).collect();
+        format!(
+            "static const uint UNORM8[{UNORM8_VALUES}] = {{ {} }};\n",
+            bits.join(", ")
+        )
+    } else {
+        String::new()
+    };
+    let not_launched = if partial {
+        let number = FETCH_REFUSALS.len() + 1;
+        format!("outside_launched() ? {number}u : 0u")
+    } else {
+        "0u".to_string()
+    };
+    let tables = format!(
+        "{}{table}{}
+// The dword `bytes` past `base`, as mem_dword gives it: not given where
+// the sum wraps past the top of the address space, as the interpreter's
+// checked sums are not.
+uint2 fetch_dword(uint2 base, uint bytes)
+{{
+uint2 address = add_pair(base, bytes);
+return mem_dword_in(address, address.y >= base.y);
+}}
+",
+        joined(|part| &part.places),
+        joined(|part| &part.constants),
+    );
+    // Inline in the case, each lane loop in its own block, as every other
+    // lane instruction is. The check reads every dword; the commit, run
+    // only when nothing refused, reads each component's dword again.
+    let past: Vec<String> = (0..parts.len())
+        .map(|n| format!("n >= vertices{}", buffer_suffix(n)))
+        .collect();
+    let check = format!(
+        "if (refused == 0u)\n{{\nuint n = ld({index}u + lane);\nif ({})\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\n{}}}\n}}\n",
+        past.join(" || "),
+        joined(|part| &part.check)
+    );
+    let compute = format!(
+        "uint2 exec = {exec};\n{}refused = {not_launched};\n{}",
+        joined(|part| &part.header),
+        each_active_lane(&check)
+    );
+    // Each buffer's base and stride are compute's: the commit is a block in
+    // the same case.
+    let writes = parts.iter().filter_map(|part| part.commit.as_ref());
+    let commit = writes.map(|lane| each_active_lane(lane)).collect();
+    (tables, compute, commit)
+}
+
+/// What the names of buffer `n`'s HLSL end with.
+fn buffer_suffix(n: usize) -> String {
+    if n == 0 {
+        String::new()
+    } else {
+        n.to_string()
+    }
+}
+
+/// The HLSL of one buffer of a fetch ([`fetch_function`]).
+struct FetchPart {
+    /// Where its header lies in the launch block.
+    places: String,
+    /// Its inputs' constants.
+    constants: String,
+    /// The locals its header gives.
+    header: String,
+    /// A lane's reads of every dword its inputs need.
+    check: String,
+    /// A lane's writes, `None` when no component is used.
+    commit: Option<String>,
+    /// Whether one is a normalised byte.
+    unorm: bool,
+}
+
+/// The part of `fetch` that reads its buffer `buffer`.
+fn fetch_part(layout: &mut Layout, fetch: &fetch::Fetch, buffer: usize) -> FetchPart {
+    let of = buffer_suffix(buffer);
     // Every dword a vertex is read for, by its offset, for the check; and
     // every component written, as (dword offset, VGPR, shift, kind) with
     // kind 0 a float, 1 a normalised byte, 2 an unsigned byte, 3 a half
     // float.
     let (mut offsets, mut writes) = (Vec::new(), Vec::new());
-    for input in &fetch.inputs {
+    let inputs = fetch.inputs.iter();
+    for input in inputs.filter(|input| usize::from(input.buffer) == buffer) {
         for c in input.used_components() {
             let to = layout.vgpr(input.first_vgpr + c);
             let (at, shift, kind) = match input.format {
@@ -3280,16 +3353,6 @@ fn fetch_function(
             writes.push((at, to, shift, kind));
         }
     }
-    let unorm = writes.iter().any(|w| w.3 == 1);
-    let table = if unorm {
-        let bits: Vec<String> = unorm8_table().iter().map(|b| format!("{b:#x}u")).collect();
-        format!(
-            "static const uint UNORM8[{UNORM8_VALUES}] = {{ {} }};\n",
-            bits.join(", ")
-        )
-    } else {
-        String::new()
-    };
     let list = |values: Vec<u32>| {
         let listed: Vec<String> = values.iter().map(|v| format!("{v}u")).collect();
         listed.join(", ")
@@ -3298,7 +3361,7 @@ fn fetch_function(
     let mut constants = String::new();
     if dwords != 0 {
         constants += &format!(
-            "static const uint FETCH_OFFSETS[{dwords}] = {{ {} }};\n",
+            "static const uint FETCH_OFFSETS{of}[{dwords}] = {{ {} }};\n",
             list(offsets)
         );
     }
@@ -3314,7 +3377,7 @@ fn fetch_function(
                 .map(|w| [w.0, w.1 as u32, w.2, w.3][field])
                 .collect();
             constants += &format!(
-                "static const uint {name}[{components}] = {{ {} }};\n",
+                "static const uint {name}{of}[{components}] = {{ {} }};\n",
                 list(values)
             );
         }
@@ -3327,71 +3390,61 @@ fn fetch_function(
         String::new()
     } else {
         format!(
-            "[loop] for (uint d = 0u; d < {dwords}u; d++)\n{{\nif (fetch_dword(vertex_base, at_vertex + FETCH_OFFSETS[d]).y == 0u)\n{{\nrefused = 2u;\n}}\n}}\n"
+            "[loop] for (uint d{of} = 0u; d{of} < {dwords}u; d{of}++)\n{{\nif (fetch_dword(vertex_base{of}, at_vertex{of} + FETCH_OFFSETS{of}[d{of}]).y == 0u)\n{{\nrefused = 2u;\n}}\n}}\n"
         )
     };
-    let not_launched = if partial {
-        let number = FETCH_REFUSALS.len() + 1;
-        format!("outside_launched() ? {number}u : 0u")
-    } else {
-        "0u".to_string()
-    };
-    let tables = format!(
-        "static const uint LAUNCH_BUFFER = {LAUNCH_BUFFER}u;
-static const uint LAUNCH_BUFFER_STRIDE = {LAUNCH_BUFFER_STRIDE}u;
-static const uint LAUNCH_BUFFER_VERTICES = {LAUNCH_BUFFER_VERTICES}u;
-{table}{constants}
-// The dword `bytes` past `base`, as mem_dword gives it: not given where
-// the sum wraps past the top of the address space, as the interpreter's
-// checked sums are not.
-uint2 fetch_dword(uint2 base, uint bytes)
-{{
-uint2 address = add_pair(base, bytes);
-return address.y < base.y ? uint2(0u, 0u) : mem_dword(address);
-}}
-"
-    );
-    // Inline in the case, each lane loop in its own block, as every other
-    // lane instruction is. The check reads every dword; the commit, run
-    // only when nothing refused, reads each component's dword again.
-    let check = format!(
-        "if (refused == 0u)\n{{\nuint n = ld({index}u + lane);\nif (n >= vertices)\n{{\nrefused = 1u;\n}}\nelse\n{{\n// Below vertices, size / stride: a vertex's bytes count in 32 bits.\nuint at_vertex = n * stride;\n{read}}}\n}}\n"
-    );
-    let compute = format!(
-        "uint2 exec = {exec};
-uint2 vertex_base = uint2(launch[LAUNCH_BUFFER], launch[LAUNCH_BUFFER + 1u]);
-uint stride = launch[LAUNCH_BUFFER_STRIDE];
-uint vertices = launch[LAUNCH_BUFFER_VERTICES];
-refused = {not_launched};
-{}",
-        each_active_lane(&check)
-    );
+    let at = launch_buffer(buffer);
+    let (stride, vertices) = (at + BUFFER_STRIDE, at + BUFFER_VERTICES);
     // A kind past 0 is named only when an input is of it, the last unasked.
     let mut value = "word".to_string();
-    let mut asked = "FETCH_KIND[k] == 0u ? word : ".to_string();
+    let mut asked = format!("FETCH_KIND{of}[k] == 0u ? word : ");
     for (kind, read) in [
-        (1, "UNORM8[byte]"),
-        (2, "byte"),
-        (3, "widened_half(word >> FETCH_SHIFT[k])"),
+        (1, "UNORM8[byte]".to_string()),
+        (2, "byte".to_string()),
+        (3, format!("widened_half(word >> FETCH_SHIFT{of}[k])")),
     ] {
         if writes.iter().any(|w| w.3 == kind) {
             value = format!("{asked}{read}");
-            asked += &format!("FETCH_KIND[k] == {kind}u ? {read} : ");
+            asked += &format!("FETCH_KIND{of}[k] == {kind}u ? {read} : ");
         }
     }
-    let commit = if components == 0 {
-        String::new()
-    } else {
-        let byte = u8::MAX;
-        let lane = format!(
-            "uint at_vertex = ld({index}u + lane) * stride;\n[loop] for (uint k = 0u; k < {components}u; k++)\n{{\nuint word = fetch_dword(vertex_base, at_vertex + FETCH_AT[k]).x;\nuint byte = (word >> FETCH_SHIFT[k]) & {byte}u;\nst(FETCH_TO[k] + lane, {value});\n}}\n"
-        );
-        // vertex_base and stride are compute's: the commit is a block in
-        // the same case.
-        each_active_lane(&lane)
-    };
-    (tables, compute, commit)
+    let byte = u8::MAX;
+    let index = layout.vgpr(VERTEX_INDEX);
+    FetchPart {
+        places: format!(
+            "static const uint LAUNCH_BUFFER{of} = {at}u;
+static const uint LAUNCH_BUFFER{of}_STRIDE = {stride}u;
+static const uint LAUNCH_BUFFER{of}_VERTICES = {vertices}u;
+"
+        ),
+        constants,
+        header: format!(
+            "uint2 vertex_base{of} = uint2(launch[LAUNCH_BUFFER{of}], launch[LAUNCH_BUFFER{of} + 1u]);
+uint stride{of} = launch[LAUNCH_BUFFER{of}_STRIDE];
+uint vertices{of} = launch[LAUNCH_BUFFER{of}_VERTICES];
+"
+        ),
+        check: format!("uint at_vertex{of} = n * stride{of};\n{read}"),
+        commit: (components != 0).then(|| {
+            format!(
+                "uint at_vertex = ld({index}u + lane) * stride{of};\n[loop] for (uint k = 0u; k < {components}u; k++)\n{{\nuint word = fetch_dword(vertex_base{of}, at_vertex + FETCH_AT{of}[k]).x;\nuint byte = (word >> FETCH_SHIFT{of}[k]) & {byte}u;\nst(FETCH_TO{of}[k] + lane, {value});\n}}\n"
+            )
+        }),
+        unorm: writes.iter().any(|w| w.3 == 1),
+    }
 }
+
+/// The test that stops a write of a pixel's wave of its quad, by the last of
+/// `refusals`, added here: a lane is active that the host does not cover.
+fn helper_stop(refusals: &mut Vec<Refusal>) -> String {
+    refusals.push(HELPER_STORE);
+    let number = refusals.len();
+    format!("if ((exec.x & ~covered) != 0u)\n{{\nrefused = {number}u;\n}}\n")
+}
+
+/// What leaves such a write to the pixel's own lane: each of the quad's
+/// pixels runs the whole wave.
+const OWN_LANES_ALONE: &str = "exec.x &= own_lanes;\n";
 
 /// What the compare `name` asks: its condition and type.
 fn compared(name: &str) -> Option<&str> {

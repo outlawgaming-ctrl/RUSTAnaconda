@@ -101,7 +101,8 @@
 //! §9.1 and §9.3.1). The address is not checked against any bound; a dword
 //! the wave was not given, or not dword-aligned, is refused
 //! ([`NOT_GIVEN`]), as what an unaligned one reads hangs on a mode the
-//! guide leaves to the driver.
+//! guide leaves to the driver. `global_load_ushort` (step 142) reads 16 bits
+//! so, at a multiple of 2, and zero-extends them.
 //! An address whose high half is 0 is the 32-bit form of one in the memory
 //! given, as it is to every load ([`widened`]), so a null pointer is not
 //! told apart.
@@ -126,6 +127,7 @@
 use crate::access::{first_sgpr, Register};
 use crate::export::half_to_single;
 use crate::float;
+use crate::lds::WORD_BYTES;
 use crate::store::LaneWrite;
 use crate::vector::{self, half_rounded};
 use crate::{Refusal, Wave64, LANES};
@@ -605,7 +607,8 @@ fn nearest(float: f64, max: u32, low: f64) -> u32 {
 /// What it gives a pointer load whose base pair is not a canonical
 /// address: upper 16 bits set or not dword-aligned. How the hardware reads
 /// through one is not established here.
-pub const LOAD_POINTER: Refusal = Refusal::Operand;
+pub const LOAD_POINTER: Refusal =
+    Refusal::Unestablished("a pointer load through a pair that is not a canonical address");
 
 /// SGPRs a buffer descriptor takes.
 const DESCRIPTOR_SGPRS: u8 = 4;
@@ -1150,8 +1153,11 @@ const TYPED_LOADS: [(&str, u8); 8] = [
     ("tbuffer_load_format_xyzw", 4),
 ];
 
-/// The global loads and the dwords each reads.
-const GLOBAL_LOADS: [(&str, u8); 4] = [
+/// The one global load of 16 bits that is run.
+const GLOBAL_LOAD_WORD: &str = "global_load_ushort";
+/// The global loads and the dwords each writes.
+const GLOBAL_LOADS: [(&str, u8); 5] = [
+    (GLOBAL_LOAD_WORD, 1),
     ("global_load_dword", 1),
     ("global_load_dwordx2", 2),
     ("global_load_dwordx3", 3),
@@ -1355,14 +1361,17 @@ impl LanePlace {
     }
 }
 
-/// A `global_load_dword` to `x4`: what each active lane reads and where it
-/// goes.
+/// A `global_load_dword` to `x4` or a `global_load_ushort`: what each active
+/// lane reads and where it goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GlobalLoad {
     /// The first VGPR written.
     pub dst: u8,
     /// Dwords each lane reads, into `dst..dst + dwords`.
     pub dwords: u8,
+    /// Whether the one it reads is 16 bits, zero-extended, at an address that
+    /// is a multiple of 2.
+    pub word: bool,
     /// The first SGPR of the pair holding the address every lane starts
     /// from, if any.
     pub base: Option<usize>,
@@ -1375,8 +1384,9 @@ pub struct GlobalLoad {
 
 impl GlobalLoad {
     /// The load of GLOBAL instruction `inst`, named `name`, or why it is
-    /// not run: other opcodes (stores, atomics, bytes, shorts), the cache
-    /// and LDS modifiers, and a base that is not an SGPR pair.
+    /// not run: other opcodes (stores, atomics, bytes, the other 16-bit
+    /// loads), the cache and LDS modifiers, and a base that is not an SGPR
+    /// pair.
     pub fn of(inst: &Instruction, name: &str) -> Result<GlobalLoad, Refusal> {
         let (_, dwords) = *GLOBAL_LOADS
             .iter()
@@ -1409,6 +1419,7 @@ impl GlobalLoad {
         Ok(GlobalLoad {
             dst: *dst,
             dwords,
+            word: name == GLOBAL_LOAD_WORD,
             base,
             address: *address,
             offset: i64::from(m.offset),
@@ -1441,6 +1452,14 @@ impl Wave64 {
                 None => pair(low, self.vgpr(load.address + 1, lane)),
             }
             .wrapping_add_signed(load.offset);
+            if load.word {
+                // Half of the dword that holds it; an odd address stays one.
+                let high = address & WORD_BYTES;
+                let dword = self.dword(address - high).ok_or(NOT_GIVEN)?;
+                let word = dword >> (high as u32 * u8::BITS) & u32::from(u16::MAX);
+                read.push((load.dst, lane, word));
+                continue;
+            }
             for i in 0..load.dwords {
                 let at = address.wrapping_add(u64::from(i) * DWORD_BYTES);
                 let value = self.dword(at).ok_or(NOT_GIVEN)?;

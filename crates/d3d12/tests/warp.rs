@@ -24,9 +24,10 @@ use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{watch, Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
-use anaconda_memory::list::query::{Query, ReadSamples, Resolve as QueryResolve};
+use anaconda_memory::list::barrier::{PartCounts, Parts};
+use anaconda_memory::list::query::{Query, ReadSamples, Resolve as QueryResolve, Unknown};
 use anaconda_memory::list::replay::{Barrier, Draw, Executed, Unresolved};
-use anaconda_memory::list::resolve::HANG_PIECES_LOGGED;
+use anaconda_memory::list::resolve::{resource_description, StopsRead, HANG_PIECES_LOGGED};
 use anaconda_memory::list::target::fixture as target_fixture;
 use anaconda_memory::list::target::{Target, TargetKind, TargetView};
 use anaconda_memory::list::{
@@ -40,7 +41,8 @@ use anaconda_shader::{
 };
 use anaconda_window::blit::{blit, Image};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
     ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12Fence, ID3D12GraphicsCommandList,
@@ -676,6 +678,11 @@ impl Resolve for Fixed {
             .filter(|_| barrier.resource == TITLE_RESOURCE)
             .map(Held::Made)
     }
+
+    /// The scene's entries stop nowhere: what they write is a marker.
+    fn stopped(&self, _stops: u64) -> bool {
+        false
+    }
 }
 
 /// The recorded pipeline command for the description numbered
@@ -1062,14 +1069,114 @@ fn a_query_counts_the_samples_of_its_draws_across_host_lists() {
     // SAFETY: the fence is live.
     unsafe { gate.Signal(OPEN) }.unwrap();
     heaps.settle();
-    assert_eq!(early, [None], "read before the GPU had run the list");
+    let not_counted = Err(Unknown::NotCounted);
+    assert_eq!(early, [not_counted], "read before the GPU had run the list");
 
     let read = |reads: Vec<ReadSamples>| reads.into_iter().map(|read| read()).collect::<Vec<_>>();
     let points = POINTS.len() as u64;
     let many = HANG_PIECES_LOGGED as u64;
-    let whole = Some(points + many + 1);
-    assert_eq!(read(first), [[whole, Some(many), None, Some(0), None]]);
-    assert_eq!(read(again), [[whole, Some(1)]]);
+    let whole = Ok(points + many + 1);
+    let counted = [whole, Ok(many), not_counted, Ok(0), not_counted];
+    assert_eq!(read(first), [counted]);
+    assert_eq!(read(again), [[whole, Ok(1)]]);
+    drop(heaps);
+}
+
+/// A scene's answers, for a draw whose stop is asked for on one thread while
+/// another settles its execute: each answer takes a moment, and is that it
+/// stopped once [`Resolve::ran`] has freed its `stops` buffers.
+struct Asked {
+    scene: Fixed,
+    /// Whether a stop was asked for, and whether the buffers were freed.
+    seen: Mutex<[bool; 2]>,
+    changed: Condvar,
+}
+
+impl Resolve for Asked {
+    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
+        self.scene.pipeline(description)
+    }
+
+    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        self.scene.render_target(target)
+    }
+
+    fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
+        self.scene.arguments(draw)
+    }
+
+    fn stopped(&self, _stops: u64) -> bool {
+        let mut seen = self.seen.lock().unwrap();
+        seen[0] = true;
+        self.changed.notify_all();
+        let moment = Duration::from_millis(200);
+        let waited = self
+            .changed
+            .wait_timeout_while(seen, moment, |[_, ran]| !*ran);
+        waited.unwrap().0[1]
+    }
+
+    fn ran(&self) -> StopsRead {
+        self.seen.lock().unwrap()[1] = true;
+        self.changed.notify_all();
+        StopsRead::default()
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 136): while the
+/// results of a query are read on one thread, a settle on another frees no
+/// `stops` buffer of its draws.
+#[test]
+fn a_settle_waits_for_a_read_of_its_querys_stops() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let asked = Arc::new(Asked {
+        scene: scene.resolver(),
+        seen: Mutex::new([false; 2]),
+        changed: Condvar::new(),
+    });
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(asked.clone()))
+        .unwrap();
+    let query = Query {
+        heap: 0x5000,
+        index: 0,
+    };
+    let mut list = Recording::new();
+    let mut commands = prologue(&mut list);
+    commands.extend([
+        Command::BeginQuery(query),
+        Command::Draw {
+            vertices: CORNERS,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        },
+        Command::EndQuery(query),
+        Command::ResolveQueries(QueryResolve {
+            first: query,
+            count: 1,
+            buffer: 0x6000,
+            at: 0x8000,
+        }),
+    ]);
+    commands.into_iter().for_each(|command| list.push(command));
+    heaps.execute(&[&list]);
+    let read = heaps.query_results().pop().unwrap();
+    gpu.queue().wait_idle().unwrap();
+    let counts = std::thread::scope(|threads| {
+        let reading = threads.spawn(read);
+        let seen = asked.seen.lock().unwrap();
+        let long = Duration::from_secs(10);
+        let asking = asked
+            .changed
+            .wait_timeout_while(seen, long, |[asked, _]| !*asked);
+        drop(asking.unwrap());
+        heaps.settle();
+        reading.join().unwrap()
+    });
+    assert_eq!(counts, [Ok(1)]);
+    assert_eq!(*asked.seen.lock().unwrap(), [true; 2], "asked and settled");
     drop(heaps);
 }
 
@@ -1301,6 +1408,12 @@ fn an_indexed_draw_uses_the_resolved_index_buffer_or_is_refused_without_one() {
     drop(unnamed);
 }
 
+/// The counts of [`TITLE_RESOURCE`]'s texture: a 2D one of one mip level.
+fn part_counts() -> PartCounts {
+    let desc = target_fixture::texture_desc(RGBA8, 1, 1);
+    PartCounts::of(&resource_description(&desc.try_into().unwrap())).unwrap()
+}
+
 /// One texture barrier record on [`TITLE_RESOURCE`] from layout `before`
 /// to `after`, flags 0, every subresource, in the PC layout.
 fn barrier_record(before: u32, after: u32) -> Vec<u8> {
@@ -1310,6 +1423,7 @@ fn barrier_record(before: u32, after: u32) -> Vec<u8> {
         access: [0, 0],
         layout: [before, after],
         range: anaconda_memory::list::barrier::ALL_SUBRESOURCES,
+        counts: Some(part_counts()),
     };
     barrier.to_record().to_vec()
 }
@@ -1382,11 +1496,10 @@ fn recorded_barriers_are_applied_in_order_around_a_clear() {
 }
 
 /// What this proves: a run's resolver names no resource, so the first
-/// barrier is refused for it and leaves the resource out of step; the
-/// second, which brings the title's layout back to where the host's was
-/// left, is refused for that and puts it back in step; the clear after
-/// them then reaches the resolver, which names no target; and nothing is
-/// submitted.
+/// barrier is refused for it and leaves the resource out of step; so is the
+/// second, though it brings the title's layout back to where it was; the
+/// clear after them, of another resource, reaches the resolver, which names
+/// no target; and nothing is submitted.
 #[test]
 fn a_run_resolver_applies_no_barrier() {
     let (_turn, gpu) = require_gpu!(warp());
@@ -1398,8 +1511,7 @@ fn a_run_resolver_applies_no_barrier() {
         .unwrap();
     let executed = heaps.execute(&[&list]);
     assert_eq!(executed.barriers_made, 0);
-    assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 1);
-    assert_eq!(executed.barriers_refused.of(Unresolved::Barrier), 1);
+    assert_eq!(executed.barriers_refused.of(Unresolved::Resource), 2);
     assert_eq!(executed.barriers_refused.total(), 2, "{executed:?}");
     assert_eq!(executed.clears_refused.of(Unresolved::Targets), 1);
     assert_eq!(executed.clears_refused.total(), 1, "{executed:?}");
@@ -1618,7 +1730,8 @@ fn a_target_goes_into_unordered_access_and_back_where_its_description_allows_it(
         let of = executed.barriers_refused.of(Unresolved::Resource);
         assert_eq!(of, refused, "{flags:#x}: {executed:?}");
         assert_eq!(executed.barriers_refused.total(), refused, "{executed:?}");
-        let held = heaps.resolver().unwrap().state(TITLE_RESOURCE).unwrap();
+        let parts = Parts::all(part_counts());
+        let held = heaps.resolver().unwrap().states(TITLE_RESOURCE, parts)[0].unwrap();
         assert_eq!(held, STATE_TEXTURE_READ & !STATE_DEPTH_READ, "{flags:#x}");
         assert_eq!(
             held & (STATE_COPY_SOURCE | STATE_UNORDERED_ACCESS),

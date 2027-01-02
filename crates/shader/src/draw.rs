@@ -562,9 +562,15 @@ const DRAW_LAUNCH: &str = "
 // (`launch`, declared with `memory`), zero elsewhere, EXEC the one lane.
 void begin()
 {
-for (uint i = 0u; i < WAVE_DWORDS; i++)
+// Two loops: both arms of a ?: are read, and the launch block ends at
+// LAUNCH_DWORDS.
+for (uint i = 0u; i < LAUNCH_DWORDS; i++)
 {
-state[i] = i < LAUNCH_DWORDS ? launch[i] : 0u;
+state[i] = launch[i];
+}
+for (uint j = LAUNCH_DWORDS; j < WAVE_DWORDS; j++)
+{
+state[j] = 0u;
 }
 st(EXEC, 1u);
 st(EXEC + 1u, 0u);
@@ -1378,7 +1384,7 @@ uint4 position = uint4(source({first}u, 0u), source({first}u, 1u), source({first
     /// (docs/shader-draw-form.md §11.7): EXEC is the pixels the host covers
     /// (`SV_Coverage`, which is 0 in the invocation it adds for a pixel it
     /// does not), I and J are each pixel's own, and an attribute, the same
-    /// for the whole primitive, is in every lane. An image write in it is the
+    /// for the whole primitive, is in every lane. A write in it is the
     /// entry's own pixel's, as the host runs the entry for each. Where the host's
     /// derivatives do not give the other pixels' values exactly, the wave is
     /// not run and stops as
@@ -1481,7 +1487,7 @@ uint4 covers = quad_dwords(covered);
         text += "begin();\n";
         if quad {
             text += "st(EXEC, dot(uint4(covers != 0u), uint4(1u, 2u, 4u, 8u)));\n";
-            if self.images.iter().any(|image| image.stored) {
+            if self.stores || self.images.iter().any(|image| image.stored) {
                 text += "own_lanes = 1u << own_lane;\n";
             }
         }
