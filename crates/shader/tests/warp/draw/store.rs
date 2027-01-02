@@ -287,10 +287,9 @@ fn check_case(leaves: &Leaves, (by_quad, end, tested): (bool, End, bool), side: 
     let none = [CLEAR.to_bits(); CHANNELS];
     let drawn = colours.iter().filter(|colour| **colour != none).count() as u32;
     let stopped: u32 = stops.iter().map(|(_, pixels)| pixels).sum();
-    let whole = covered == SIZE * SIZE;
     let (writes, stop) = match end {
         End::Stopped => (covered, 2 * covered),
-        End::HelperActive if !whole => {
+        End::HelperActive => {
             assert!(by_quad && changed(0) > 0 && stopped > 0);
             let DrawStop::Program(Stop::Program(Error::Refused { refusal, .. })) = &stops[0].0
             else {
@@ -306,7 +305,8 @@ fn check_case(leaves: &Leaves, (by_quad, end, tested): (bool, End, bool), side: 
     assert_eq!(drawn, if draws { writes } else { 0 });
 }
 
-/// Every pixel of the target, so every quad whole.
+/// Every pixel of the target, so every quad whole, but on a host that cuts the
+/// triangle at the viewport: WARP covers the quads on the cut in part, twice.
 const WHOLE: f32 = 2.0 * SIZE as f32;
 /// Half of it: each quad on the diagonal holds three covered pixels, and no
 /// centre is on the edge.
@@ -337,11 +337,6 @@ fn pixels_of_quads_covered_in_part_write_images_as_the_interpreter_does() {
 #[test]
 fn wide_pixels_of_quads_covered_in_part_write_images_as_the_interpreter_does() {
     writes_as_interpreted(WIDE, PART, &WRITING);
-}
-
-#[test]
-fn a_quad_with_every_pixel_covered_writes_images_with_its_helpers_active() {
-    writes_as_interpreted(NARROW, WHOLE, &[End::HelperActive]);
 }
 
 #[test]
