@@ -11174,12 +11174,12 @@ compute, and drawn from what the waves exported.
      that hold them; eight loads that share a function were run there by FXC.
      As the corpus grew and FXC takes longer over it, its tests went from 8
      parts to 12 (16 since the join with the steps after this one), and those
-     of the programs that write from 24 to 40. By the
-     compile times measured here, on a machine shared with other work, the
-     longest of them takes no longer than the longest did before; whether each
-     stays inside CI's 300 s is not seen. Those tests are written for WARP and
-     not yet run on it, and nothing here was run on a real card. Not run in the
-     game.
+     of the programs that write from 24 to 40. The tests pass on WARP in
+     Windows CI. Part 7 of the 16 first ran into CI's 300 s there, with no
+     shader compiled before: the new programs had moved two of step 121's into
+     it that summed fourteen pairs of doubles each, and FXC's time grows with
+     the square of the sums in a program. They are now programs of two pairs.
+     Nothing here was run on a real card. Not run in the game.
 
      **To read from the next run:** no stop should say `a typed buffer format
      other than`. `a typed buffer format the vendor's RDNA 2 table does not
