@@ -151,8 +151,10 @@
 //! every channel (§22.4.6, §22.4.15 to §22.4.18 and §7.18.17). A store
 //! through it writes nothing, as Microsoft's `CreateUnorderedAccessView` page
 //! has it, and its size is 0, its levels too (§22.4.14). An atomic through it
-//! is refused, its format not being 32_UINT: the spec has no rule for one. So
-//! is a compare, for its format too, which no program is seen to do.
+//! is refused, its format not being 32_UINT. The spec has no rule for the
+//! value one returns; refusing one that returns none is stricter than that
+//! page, which has its write discarded. So is refusing a compare, for its
+//! format too: the spec gives 0, and no program is seen to do one.
 //!
 //! Assumed gathers: `image_gather4_l` and `image_gather4_l_o` of a 2D image,
 //! channel x only (dmask 0x1), run in a wave given an assumed result

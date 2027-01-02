@@ -86,10 +86,12 @@
 //!   3D or a 2D array) the program declares it as. Its view goes in the
 //!   program's table ([`DrawResolver::image_table`]) and the T#'s words in
 //!   the launch block, so the program uses it only while it still loads
-//!   them. A view the title made at an address, of no resource, is of a
-//!   texture it read from its files: the levels the T# names are loaded
+//!   them. A view the title made at an address, with no resource object, is
+//!   of a texture it read from its files: the levels the T# names are loaded
 //!   from title memory into a host texture ([`LoadedTextures`], §12.4 step
 //!   89), which counts the draw or dispatch `Hatch::TextureLoadAssumed`.
+//!   The T# of a view of no resource ([`null_shape`], §12.4 step 122) names
+//!   no texture: it is given as a null view, and is no placeholder.
 //!   Any of that failing leaves the image not given, logged once a
 //!   description or program with why, and stops only the lanes that reach
 //!   it. A draw or dispatch that reads any image it is given by a sample
@@ -187,7 +189,7 @@ use anaconda_memory::list::table::{tables_said, DESCRIPTOR_DWORDS};
 use anaconda_memory::list::target::{
     Target, TargetKind, TargetView, DSV_TEXTURE2D, DSV_TEXTURE2DARRAY, RTV_TEXTURE2D,
 };
-use anaconda_memory::list::view::{BufferView, DESCRIPTOR_BYTES};
+use anaconda_memory::list::view::{descriptor_bytes, BufferView, DESCRIPTOR_BYTES};
 use anaconda_memory::list::ViewHeap;
 use anaconda_memory::list::{IndexBuffer, PlanChanged};
 use anaconda_memory::sections::{run_sections, Access};
@@ -1306,11 +1308,7 @@ impl DrawResolver {
                     continue;
                 }
             };
-            let mut bytes = [0u8; DESCRIPTOR_BYTES];
-            for (to, dword) in bytes.chunks_exact_mut(4).zip(dwords) {
-                to.copy_from_slice(&dword.to_le_bytes());
-            }
-            match BufferView::from_descriptor(&bytes) {
+            match BufferView::from_descriptor(&descriptor_bytes(dwords)) {
                 Some(view) => buffers.push(HeapBuffer { index, view }),
                 None => not_taken.push(NotTaken::NoHostRecord(index, dwords)),
             }
@@ -2086,16 +2084,17 @@ fn texture_key(target: &Target) -> TextureKey {
 }
 
 /// The resources the title made texture views over and has not released,
-/// and the addresses it made views of no resource at, kept for the run.
+/// and the addresses it made views at with no resource object, kept for the
+/// run.
 #[derive(Debug, Default)]
 struct ViewedTextures {
     /// Each, by its title object.
     resources: HashMap<u64, Viewed>,
     /// The one viewed last at each title address, of a resource or not.
     newest: HashMap<u64, Viewed>,
-    /// How many views of no resource the title made at each address. It
-    /// makes one again once it read other bytes there, so a texture loaded
-    /// before the last of them is out of date.
+    /// How many views with no resource object the title made at each
+    /// address. It makes one again once it read other bytes there, so a
+    /// texture loaded before the last of them is out of date.
     at_address: HashMap<u64, u64>,
 }
 

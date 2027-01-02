@@ -17,7 +17,8 @@
 //! The title does not read the result. A third call site, at load, is not
 //! read: a call from it is served only if it passes every check, and the
 //! first [`trace::LOGGED`] served calls, and each served call of a frame
-//! logged in order, name their callers so a run shows it.
+//! logged in order, name their callers so a run shows it. Views of no
+//! resource have a count of their own ([`NULLS_LOGGED`]).
 //!
 //! The host writes its own 32-byte record into the descriptor. The title
 //! copies descriptors into its root tables itself, so the record reaches
@@ -95,7 +96,7 @@ use anaconda_memory::list::view::{
 };
 use anaconda_native::{with_run, RunContext};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// The most bytes whose pages a buffer view's creation checks readable:
@@ -128,12 +129,24 @@ const SERVED_SLOTS: [usize; 5] = [
     CREATE_UNORDERED_ACCESS_VIEW,
 ];
 
-/// Served calls so far, by slot in [`SERVED_SLOTS`]. A slot's own count in
-/// the trace also holds its unserved calls, which would use up the callers
-/// logged for the first served ones.
+/// Where [`SERVED`] counts the views of no resource, by any slot: the title
+/// makes ten before any other view (run 334), which would use up the lines
+/// of slots 18 and 19.
+const NULLS: usize = SERVED_SLOTS.len();
+
+/// Views of no resource whose line is logged: the ten, and a few more.
+const NULLS_LOGGED: u32 = 16;
+
+/// Served calls so far logged as first ones, by slot in [`SERVED_SLOTS`],
+/// then at [`NULLS`].
+type Served = [AtomicU32; SERVED_SLOTS.len() + 1];
+
+/// [`Served`] of this process. A slot's own count in the trace also holds its
+/// unserved calls, which would use up the callers logged for the first served
+/// ones.
 // shortcut: one count for the process, like the trace's; it goes with the
 // caller line once the third call site is read.
-static SERVED: [AtomicU32; SERVED_SLOTS.len()] = [const { AtomicU32::new(0) }; SERVED_SLOTS.len()];
+static SERVED: Served = [const { AtomicU32::new(0) }; SERVED_SLOTS.len() + 1];
 
 /// The words a device method is passed after `this`, as `method` logs
 /// them.
@@ -337,9 +350,7 @@ fn serve(slot: usize, made: Option<String>, this: *const Object, words: Words) -
         return unserved(DEVICE_KIND, slot, this as usize, words);
     };
     let seen = trace::mark(DEVICE_KIND, slot, this as usize, &words[..3]);
-    let index = SERVED_SLOTS.iter().position(|&s| s == slot);
-    let served_before = index.map_or(0, |i| SERVED[i].fetch_add(1, Ordering::Relaxed));
-    if names_callers(served_before, seen.ordered) {
+    if names_callers(&SERVED, slot, words[0], seen.ordered) {
         eprintln!(
             "[graphics] frame {}: {made} made, callers {}",
             seen.frame,
@@ -349,10 +360,17 @@ fn serve(slot: usize, made: Option<String>, this: *const Object, words: Words) -
     S_OK
 }
 
-/// Whether a served call names its callers: the first served calls, and
-/// each one in a frame logged in order (`ordered`).
-fn names_callers(served_before: u32, ordered: bool) -> bool {
-    served_before < trace::LOGGED || ordered
+/// Whether a served call of device `slot` with the first argument `first`
+/// names its callers: the first ones counted in `served`, and each one in a
+/// frame logged in order (`ordered`).
+fn names_callers(served: &Served, slot: usize, first: usize, ordered: bool) -> bool {
+    // The first argument is the resource or its description, so only a view
+    // of no resource is served with 0.
+    let (at, cap) = match first {
+        0 => (Some(NULLS), NULLS_LOGGED),
+        _ => (SERVED_SLOTS.iter().position(|&s| s == slot), trace::LOGGED),
+    };
+    at.map_or(true, |at| trace::take(&served[at], cap)) || ordered
 }
 
 /// The view `make` makes in `run`, when its GPU has the lists recorded
@@ -2011,10 +2029,25 @@ pub(super) mod tests {
 
     #[test]
     fn the_first_served_calls_and_the_ordered_ones_name_their_callers() {
-        assert!(names_callers(0, false));
-        assert!(names_callers(trace::LOGGED - 1, false));
-        assert!(!names_callers(trace::LOGGED, false));
-        assert!(names_callers(trace::LOGGED, true));
+        let served = Served::default();
+        let named = |slot, first, ordered| names_callers(&served, slot, first, ordered);
+        // Run 334's ten views of no resource, by slots 18 and 19, but the
+        // refused cube's, take none of the slots' own lines.
+        let nulls = [
+            (CREATE_SHADER_RESOURCE_VIEW, 4),
+            (CREATE_UNORDERED_ACCESS_VIEW, 5),
+        ];
+        for (slot, made) in nulls {
+            assert!((0..made).all(|_| named(slot, 0, false)), "{slot}");
+        }
+        for slot in SERVED_SLOTS {
+            assert!((0..trace::LOGGED).all(|_| named(slot, 1, false)), "{slot}");
+            assert!(!named(slot, 1, false), "{slot}");
+            assert!(named(slot, 1, true), "{slot}");
+        }
+        let left = NULLS_LOGGED - 9;
+        let nulls = (0..=left).filter(|_| named(CREATE_SHADER_RESOURCE_VIEW, 0, false));
+        assert_eq!(nulls.count() as u32, left);
     }
 
     #[test]

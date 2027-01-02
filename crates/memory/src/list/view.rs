@@ -494,6 +494,15 @@ impl BufferView {
     }
 }
 
+/// The dwords of a descriptor as they lie in it.
+pub fn descriptor_bytes(words: [u32; DESCRIPTOR_BYTES / WORD_BYTES]) -> [u8; DESCRIPTOR_BYTES] {
+    let mut bytes = [0; DESCRIPTOR_BYTES];
+    for (to, word) in bytes.chunks_exact_mut(WORD_BYTES).zip(words) {
+        to.copy_from_slice(&word.to_le_bytes());
+    }
+    bytes
+}
+
 /// A view of no resource: Direct3D's null descriptor, which a shader reads 0
 /// from in every channel and stores nothing through
 /// (docs/shader-draw-form.md §12.4 step 122). Only what it is a view of
@@ -504,17 +513,15 @@ pub enum NullView {
     Image(Shape),
 }
 
-/// The buffer descriptor of [`NullView::Buffer`]: no records of one dword, so
-/// every index and offset is out of range and reads 0, whatever the access
-/// (with no stride a wave would stop there instead). Its one channel is the
-/// first and the others are 0, so a typed load gives no channel the 1 that
-/// Direct3D has an element without an alpha give. No tag follows it: a record
-/// names bytes, which it has none of.
+/// The buffer descriptor of [`NullView::Buffer`]: no records, so every index
+/// and offset is out of range and reads 0, whatever the access. Its one
+/// channel is the first and the others are 0, so a typed load gives no
+/// channel the 1 that Direct3D has an element without an alpha give. No tag
+/// follows it: a record names bytes, which it has none of.
 const NULL_BUFFER: [u32; DESCRIPTOR_BYTES / WORD_BYTES] = {
     let first = (1 << SELECT_BITS) - 1;
     let others = ((1 << (CHANNEL_SELECTS * SELECT_BITS)) - 1) & !first;
-    let stride = (WORD_BYTES as u32) << STRIDE_SHIFT;
-    [0, stride, 0, RAW_DWORDS & !others, 0, 0, 0, 0]
+    [0, 0, 0, RAW_DWORDS & !others, 0, 0, 0, 0]
 };
 
 impl NullView {
@@ -537,11 +544,7 @@ impl NullView {
 
     /// [`NullView::words`] as they lie in the descriptor.
     pub fn descriptor(self) -> [u8; DESCRIPTOR_BYTES] {
-        let mut bytes = [0; DESCRIPTOR_BYTES];
-        for (to, word) in bytes.chunks_exact_mut(WORD_BYTES).zip(self.words()) {
-            to.copy_from_slice(&word.to_le_bytes());
-        }
-        bytes
+        descriptor_bytes(self.words())
     }
 }
 
@@ -1385,8 +1388,8 @@ mod tests {
     /// written out here, which no host record has and each tells apart.
     #[test]
     fn a_null_view_is_of_a_forms_dimension_and_no_record() {
-        // One dword's stride; `RAW_DWORDS` with its last three selects 0.
-        let buffer = [0, 4 << 16, 0, 0x1101_4004, 0, 0, 0, 0];
+        // `RAW_DWORDS` with its last three selects 0.
+        let buffer = [0, 0, 0, 0x1101_4004, 0, 0, 0, 0];
         assert_eq!(NullView::Buffer.words(), buffer);
         let of = |dimension, format| {
             let desc = with(vec![0; 0x28], in_unordered::DIMENSION, dimension);

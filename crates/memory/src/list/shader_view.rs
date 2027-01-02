@@ -411,11 +411,7 @@ impl TextureView {
 
     /// The T# as the descriptor's bytes.
     pub fn descriptor(&self) -> [u8; DESCRIPTOR_BYTES] {
-        let mut bytes = [0; DESCRIPTOR_BYTES];
-        for (to, word) in bytes.chunks_exact_mut(4).zip(self.texture.words()) {
-            to.copy_from_slice(&word.to_le_bytes());
-        }
-        bytes
+        view::descriptor_bytes(self.texture.words())
     }
 
     /// The view as logged after `handle`: `handle -> resource, format, T#

@@ -44,7 +44,7 @@
 
 use super::indirect::{Argument, ViewWrite, Writer};
 use super::replay::{groups_in_all, may_be_shown, FirstDispatches, FirstMeshIndirects};
-use super::view::{BufferView, DESCRIPTOR_BYTES};
+use super::view::{descriptor_bytes, BufferView, DESCRIPTOR_BYTES};
 use super::{
     u32_at, Bound, Command, ComputeForm, ProgramSlots, ProgramWrites, Recording,
     MESH_ARGUMENT_BYTES, WORD_BYTES,
@@ -483,11 +483,7 @@ impl ReadDescriptor {
     pub(super) fn recorded(&self) -> Option<BufferView> {
         // On the stack: it is asked more than once for each descriptor of
         // every dispatch whose tables are read.
-        let mut bytes = [0u8; DESCRIPTOR_BYTES];
-        for (dword, out) in self.raw.iter().zip(bytes.chunks_exact_mut(WORD_BYTES)) {
-            out.copy_from_slice(&dword.to_le_bytes());
-        }
-        BufferView::from_descriptor(&bytes)
+        BufferView::from_descriptor(&descriptor_bytes(self.raw))
     }
 
     /// The writable view the host's record in it says (dword 4 holds

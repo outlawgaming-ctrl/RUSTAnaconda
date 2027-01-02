@@ -130,9 +130,10 @@ fn a_null_view_has_no_size_and_an_image_at_address_0_keeps_its_own() {
     assert_eq!(asked(unmarked), [[1, 1, 1], [0, 0, 1]]);
 }
 
-/// What this proves: what Direct3D gives no rule for, an atomic, and a compare,
-/// which is not run, are refused through a null view by name, and so is an
-/// access of another shape.
+/// What this proves: an atomic, whether it returns a value, for which Direct3D
+/// has no rule, or none, whose write it discards, and a compare, which it gives
+/// 0, are refused through a null view by name, and so is an access of another
+/// shape.
 #[test]
 fn an_atomic_a_compare_and_another_shape_are_refused_through_a_null_view() {
     const ADD: Line = (

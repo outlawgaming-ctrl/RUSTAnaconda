@@ -262,8 +262,7 @@ pub const NO_RECORDS: &[u32] = &[
 /// and so do the scalar load's dwords (see [`FLOWS`]).
 pub const NULL_BUFFER: &[u32] = &[
     0xbe80_0380, // s_mov_b32 s0, 0
-    0xbe81_03ff, // s_mov_b32 s1, 0x40000
-    0x0004_0000,
+    0xbe81_0380, // s_mov_b32 s1, 0
     0xbe82_0380, // s_mov_b32 s2, 0
     0xbe83_03ff, // s_mov_b32 s3, 0x11014004
     0x1101_4004,
