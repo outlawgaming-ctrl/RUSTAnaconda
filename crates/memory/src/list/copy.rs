@@ -15,12 +15,14 @@
 //! [`TextureCopy::refusal`] says it is of a form run 334 logged: a whole
 //! texture onto one of its size, or one whole subresource onto another.
 
+use super::replay::Unresolved;
 use super::resolve::resource_description;
 use super::shader_view::{family, Viewed};
 use super::target::{TargetKind, RESOURCE_TEXTURE1D, RESOURCE_TEXTURE3D};
 use super::view::{in_resource, RESOURCE_DESC_BYTES};
 use super::{u32_at, u64_at};
 use anaconda_texture::Description;
+use std::collections::HashSet;
 use std::fmt;
 
 /// `D3D12_RESOURCE_DIMENSION_BUFFER`.
@@ -296,6 +298,49 @@ impl fmt::Display for TextureCopy {
         };
         let (dst, src) = (said(&self.dst), said(&self.src));
         write!(f, "{:?} of {src} onto {dst}", self.copied)
+    }
+}
+
+/// The lines of texture copies a run logs for slot 86, and as many for slot
+/// 85, whose calls while loading could leave slot 86's none.
+pub const COPIES_LOGGED: usize = 64;
+
+/// The texture copies logged, slot 85's first: each two textures once for
+/// each thing that became of a copy between them, as slot 85 copies each
+/// level of a chain by a call of its own.
+#[derive(Clone, Debug, Default)]
+pub struct FirstCopies([HashSet<(Viewed, Viewed, String)>; 2]);
+
+impl FirstCopies {
+    /// The line that says what became of `copy`, `made` or refused, when it
+    /// is to be logged. One refused as [`Unresolved::Barrier`] says the
+    /// legacy state `state` knows each texture in.
+    pub fn line(
+        &mut self,
+        copy: &TextureCopy,
+        made: Result<(), Unresolved>,
+        state: impl Fn(u64) -> Option<u32>,
+    ) -> Option<String> {
+        let logged = &mut self.0[usize::from(copy.copied == Copied::Whole)];
+        if logged.len() >= COPIES_LOGGED {
+            return None;
+        }
+        let state = |of: &Viewed| {
+            let state = state(of.resource);
+            state.map_or("not known".to_string(), |s| format!("{s:#x}"))
+        };
+        let why = match (made, copy.refusal()) {
+            (Ok(()), _) => "made".to_string(),
+            (Err(Unresolved::CopyForm), Some(form)) => format!("refused as CopyForm, {form}"),
+            (Err(Unresolved::Barrier), _) => format!(
+                "refused as Barrier, the source's state {}, the destination's {}",
+                state(&copy.src),
+                state(&copy.dst)
+            ),
+            (Err(why), _) => format!("refused as {why:?}"),
+        };
+        let line = format!("a texture copy {why}: {copy}");
+        logged.insert((copy.dst, copy.src, why)).then_some(line)
     }
 }
 
@@ -583,6 +628,66 @@ mod tests {
         let levels = copy(Copied::Whole, volume(), volume()).levels();
         assert_eq!(levels, [((0, 0), (0, 0)), ((1, 0), (1, 0))]);
         assert_eq!(copy(Copied::Part, chain(), chain()).levels(), []);
+    }
+
+    #[test]
+    fn a_copy_is_logged_once_for_its_textures_and_what_became_of_it() {
+        let chain = || texture_desc(RGBA[0], 1, 3);
+        let of = |copied| copy(copied, chain(), chain());
+        let one = |level| {
+            of(Copied::One {
+                dst: level,
+                src: level,
+            })
+        };
+        let none = |_| None;
+        let mut first = FirstCopies::default();
+        let line = first.line(&one(0), Ok(()), none).unwrap();
+        assert_eq!(line, format!("a texture copy made: {}", one(0)));
+        assert_eq!(first.line(&one(0), Ok(()), none), None);
+        assert_eq!(first.line(&one(1), Ok(()), none), None, "another level");
+        let other = TextureCopy {
+            src: viewed(0x3000, chain()),
+            ..one(0)
+        };
+        assert!(first.line(&other, Ok(()), none).is_some());
+        // Refused since, and for what.
+        let marked = Err(Unresolved::Marked);
+        let line = first.line(&one(1), marked, none).unwrap();
+        assert_eq!(
+            line,
+            format!("a texture copy refused as Marked: {}", one(1))
+        );
+        let part = of(Copied::Part);
+        let line = first.line(&part, Err(Unresolved::CopyForm), none).unwrap();
+        let form = CopyRefusal::Part;
+        let said = format!("a texture copy refused as CopyForm, {form}: {part}");
+        assert_eq!(line, said);
+        // The states say which of the two a barrier is missing for.
+        let state = |resource| (resource == part.src.resource).then_some(0x40);
+        let refused = first.line(&one(0), Err(Unresolved::Barrier), state);
+        let why = "Barrier, the source's state 0x40, the destination's not known";
+        let said = format!("a texture copy refused as {why}: {}", one(0));
+        assert_eq!(refused, Some(said));
+    }
+
+    #[test]
+    fn copies_of_one_subresource_leave_the_whole_ones_their_lines() {
+        let mut first = FirstCopies::default();
+        let mut logged = |copied| {
+            let lines = (1..=COPIES_LOGGED as u64 + 1).filter(|&n| {
+                let texture = |resource| viewed(resource, texture_desc(RGBA[0], 1, 1));
+                let copy = TextureCopy {
+                    dst: texture(n << 16),
+                    src: texture(0x2000),
+                    copied,
+                };
+                first.line(&copy, Ok(()), |_| None).is_some()
+            });
+            lines.count()
+        };
+        assert_eq!(logged(Copied::One { dst: 0, src: 0 }), COPIES_LOGGED);
+        assert_eq!(logged(Copied::Whole), COPIES_LOGGED);
     }
 
     #[test]

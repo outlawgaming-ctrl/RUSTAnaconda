@@ -174,10 +174,8 @@ pub const VIEWPORT_BOUNDS_MIN: i32 = -32768;
 pub const VIEWPORT_BOUNDS_MAX: i32 = 32767;
 
 /// Why a recorded draw, clear, dispatch, barrier or texture copy was not
-/// made. One
-/// reason each:
-/// the first the decode finds, in this order, then the first the host
-/// gives.
+/// made. One reason each: the first the decode finds, in this order, then
+/// the first the host gives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Unresolved {
     /// A list call before it was not recorded (the draw dump names its
@@ -1846,7 +1844,8 @@ impl FirstMeshIndirects {
     }
 }
 
-/// What makes decoded draws, clears and barriers on a GPU, or says why not.
+/// What makes decoded draws, clears, barriers and texture copies on a GPU, or
+/// says why not.
 pub trait Host {
     /// Makes `draw`.
     fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved>;
@@ -2041,8 +2040,9 @@ impl Host for Refuses {
     }
 }
 
-/// What a GPU that replays nothing makes of `lists`: every draw, clear and
-/// barrier that decodes whole is refused for [`Unresolved::Host`].
+/// What a GPU that replays nothing makes of `lists`: every draw, clear,
+/// barrier and texture copy that decodes whole is refused for
+/// [`Unresolved::Host`].
 pub fn refuse_all(lists: &[&Recording]) -> Executed {
     replay(lists, &mut Refuses, &mut Stale::default())
 }
@@ -2083,9 +2083,9 @@ impl Frame {
 }
 
 /// Replays `lists` in order on `host` and counts what became of each draw,
-/// clear and barrier. Each list starts with nothing bound: a D3D12 list
-/// inherits no state from another. `stale` carries which resources are out
-/// of step from the executes before, and is updated for the next.
+/// clear, barrier and texture copy. Each list starts with nothing bound: a
+/// D3D12 list inherits no state from another. `stale` carries which resources
+/// are out of step from the executes before, and is updated for the next.
 pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> Executed {
     let mut executed = Executed::default();
     for recording in lists {

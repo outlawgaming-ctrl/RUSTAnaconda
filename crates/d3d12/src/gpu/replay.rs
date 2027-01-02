@@ -47,8 +47,9 @@
 //! A copy between two textures of the title (list slots 85 and 86,
 //! docs/shader-draw-form.md §12.4 step 128) is made in command order
 //! between the textures the resolver names, in the states the title's
-//! barriers left them in. Each distinct one is logged once with what both
-//! are, as is each refused one: `Hatch::CopySkipped` counts those.
+//! barriers left them in. What became of each two textures is logged once
+//! with what both are ([`FirstCopies`]); `Hatch::CopySkipped` counts the
+//! refused ones.
 //!
 //! An indirect argument (compute replay plan C6) is read on the CPU, in
 //! place in title memory, when replay reaches its dispatch. One a made
@@ -82,7 +83,7 @@ use anaconda_memory::list::barrier::{
     GROUP_RECORDS_AT, LAYOUT_AT, RESOURCE_AT, SUBRESOURCES_AT, SYNC_AT, TEXTURE_BARRIER_BYTES,
     TEXTURE_GROUP,
 };
-use anaconda_memory::list::copy::{Copied, TextureCopy};
+use anaconda_memory::list::copy::{Copied, FirstCopies, TextureCopy};
 use anaconda_memory::list::indirect::{
     FirstStalings, FirstUnknownWriters, StaledBy, Staler, WrittenCounts,
 };
@@ -422,14 +423,15 @@ pub trait Resolve: Send + Sync {
 
     /// Sees that the title put the texture of its resource object
     /// `resource`, or a part of it, in unordered access, before
-    /// [`Resolve::resource`] and when that is not asked.
+    /// [`Resolve::resource`] and when that is not asked; or that a copy onto
+    /// it was refused. What it holds may not be what the title has there.
     fn opened_unordered(&self, resource: u64) {
         let _ = resource;
     }
 
     /// The legacy state the host texture of the title resource object
-    /// `resource` is in, when the resolver knows it: what a barrier from
-    /// undefined moves it from.
+    /// `resource` is in, or is to be made in, when the resolver knows it:
+    /// what a barrier from undefined moves it from.
     fn state(&self, resource: u64) -> Option<u32> {
         let _ = resource;
         None
@@ -938,10 +940,6 @@ fn log_refused_totals(
     );
 }
 
-/// The texture copies logged in a run, made or refused
-/// (docs/shader-draw-form.md §12.4 step 128).
-const COPIES_LOGGED: usize = 64;
-
 /// The colour `ANACONDA_PLACEHOLDER_FILL` fills a placeholder target with:
 /// opaque magenta, which no untouched texture holds, so a capture shows
 /// which pixels the draws wrote.
@@ -982,8 +980,8 @@ pub struct Replayer {
     barriers_refused: Tally,
     /// Texture copies refused so far in the run, by reason.
     copies_refused: Tally,
-    /// The lines of texture copies printed, each printed once.
-    copies_logged: HashSet<String>,
+    /// The texture copies logged so far in the run.
+    copies_logged: FirstCopies,
     /// Dispatches refused so far in the run, by reason.
     dispatches_refused: Tally,
     /// Indirect mesh dispatches refused for their count so far in the run,
@@ -1099,7 +1097,7 @@ impl Replayer {
             refused: Tally::default(),
             barriers_refused: Tally::default(),
             copies_refused: Tally::default(),
-            copies_logged: HashSet::new(),
+            copies_logged: FirstCopies::default(),
             dispatches_refused: Tally::default(),
             mesh_indirect_pipelines: Tally::default(),
             mesh_direct_refused: Tally::default(),
@@ -1865,8 +1863,8 @@ struct Recorder<'a> {
     /// The textures probed after their draws ([`Resolve::probe`]), read
     /// once the list has run.
     probes: Vec<Probed>,
-    /// The lines of texture copies printed, across the replayer's executes.
-    copies_logged: &'a mut HashSet<String>,
+    /// The texture copies logged, across the replayer's executes.
+    copies_logged: &'a mut FirstCopies,
     /// How many refused dispatches of each compute program were logged,
     /// across the replayer's executes.
     dispatches_logged: &'a mut FirstDispatches,
@@ -2340,7 +2338,7 @@ impl Host for Recorder<'_> {
                 Copied::Part => return Err(Unresolved::CopyForm),
             }
         }
-        self.log_copy(|| format!("a texture copy made: {copy}"));
+        self.log_copy(copy, Ok(()));
         Ok(())
     }
 
@@ -2348,11 +2346,7 @@ impl Host for Recorder<'_> {
     /// of its dispatches.
     fn refused_copy(&mut self, copy: &TextureCopy, why: Unresolved) {
         self.resolve.opened_unordered(copy.dst.resource);
-        self.log_copy(|| {
-            let form = copy.refusal().filter(|_| why == Unresolved::CopyForm);
-            let form = form.map_or(String::new(), |form| format!(", {form}"));
-            format!("a texture copy refused as {why:?}{form}: {copy}")
-        });
+        self.log_copy(copy, Err(why));
     }
 
     fn begin_query(&mut self, query: Query) {
@@ -3000,16 +2994,11 @@ impl Recorder<'_> {
         Ok(())
     }
 
-    /// Logs a texture copy's `line`, once, for the first
-    /// [`COPIES_LOGGED`] of a run.
-    fn log_copy(&mut self, line: impl FnOnce() -> String) {
-        if self.copies_logged.len() >= COPIES_LOGGED {
-            return;
-        }
-        let line = line();
-        if !self.copies_logged.contains(&line) {
+    /// Logs what became of `copy`, when [`FirstCopies`] says to.
+    fn log_copy(&mut self, copy: &TextureCopy, made: Result<(), Unresolved>) {
+        let state = |resource| self.resolve.state(resource);
+        if let Some(line) = self.copies_logged.line(copy, made, state) {
             eprintln!("[graphics] replay: {line}");
-            self.copies_logged.insert(line);
         }
     }
 

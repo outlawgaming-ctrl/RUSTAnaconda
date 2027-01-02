@@ -450,7 +450,7 @@ impl TextureView {
 
 /// The texture a [`TextureView`] is of, as the title's device call tells
 /// the GPU side: what a T# naming its address may mean.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Viewed {
     /// The resource object, by its address; 0 for none, a texture viewed at
     /// an address ([`Viewed::at_address`]).

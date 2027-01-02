@@ -97,9 +97,10 @@
 //!   it. A draw or dispatch that reads any image it is given by a sample
 //!   that picks its levels (`image_sample`, `_b` or `_l`) counts
 //!   `Hatch::SampleFootprintAssumed`. Reading a mip level, or an array's
-//!   slice of one, that no made draw or dispatch wrote, or none since the
-//!   title put the texture in unordered access, reads none of the title's
-//!   texels (`Hatch::PlaceholderTexture`).
+//!   slice of one, that no made draw or dispatch wrote and that was copied
+//!   from no such one, or none since the title put the texture in unordered
+//!   access or a copy onto it was refused, reads none of the title's texels
+//!   (`Hatch::PlaceholderTexture`).
 //! - Each draw's launch block and `stops` buffers are pieces of two rings
 //!   mapped for the CPU: the launch ring in an upload heap (a dispatch's
 //!   launch blocks are one piece of a ring of their own), the stop ring
@@ -2678,8 +2679,9 @@ impl Resolve for DrawResolver {
 
     /// The title's dispatches may write the texture now and not all of
     /// theirs are made, so what a draw left in it is not what a read after
-    /// them wants: that read counts as a placeholder's until a made draw or
-    /// dispatch writes it again.
+    /// them wants: that read counts as a placeholder's until a made draw,
+    /// dispatch or copy writes it again. So it is after a refused copy onto
+    /// the texture, which is lost.
     // shortcut: a record of one mip level unmarks them all, which counts a
     // read of another too many and none too few, as does a barrier after a
     // store that no store follows; take the record's range, and the refused
@@ -2785,7 +2787,7 @@ impl Resolve for DrawResolver {
     fn state(&self, resource: u64) -> Option<u32> {
         let inner = self.inner.lock().unwrap();
         let state = inner.states.get(&resource).copied();
-        state.filter(|_| inner.made_for(resource) == 1)
+        state.filter(|_| inner.made_for(resource) < 2)
     }
 
     fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
@@ -5119,12 +5121,18 @@ pub(super) mod tests {
         assert_eq!(refused(copy(2, 1)), Some(Unresolved::Barrier));
         assert!(resolver.host_target(2).is_none(), "not made for it");
         assert!(made(barrier(&resolver, 1, STATE_COPY_SOURCE)));
+        // Noted for a texture still to be made, as the log of a refused copy
+        // says it.
+        assert_eq!(resolver.state(2), None);
+        assert!(!made(barrier(&resolver, 2, STATE_COPY_DEST)));
+        assert_eq!(resolver.state(2), Some(STATE_COPY_DEST));
         // Another resource at the destination's address, bound there last.
         let other = viewed_key(&copied_of(3, RGBA8));
         let at = address_of(2);
         resolver.inner.lock().unwrap().by_address.insert(at, other);
 
         let [to, from] = resolver.copied(&copy(2, 1)).unwrap();
+        assert!(allows_unordered_access(&to), "as the title's does");
         assert_eq!(Some(to), resolver.host_target(2));
         assert_eq!(Some(from), resolver.host_target(1));
         assert_eq!(resolver.state(2), Some(STATE_COPY_DEST));
@@ -5156,6 +5164,19 @@ pub(super) mod tests {
         // A destination the shaders read is none.
         assert!(made(barrier(&resolver, 2, STATE_TEXTURE_READ)));
         assert_eq!(refused(copy(2, 1)), Some(Unresolved::Barrier));
+
+        // One over no title memory is at no address, so no T# means it.
+        let mut committed = copy(5, 1);
+        committed.dst.address = 0;
+        assert!(resolver.copied(&committed).is_ok());
+        let mut inner = resolver.inner.lock().unwrap();
+        assert!(!inner.by_address.contains_key(&0));
+        // A source whose texture could not be made.
+        inner
+            .textures
+            .insert(viewed_key(&copied_of(6, RGBA8)), None);
+        drop(inner);
+        assert_eq!(refused(copy(2, 6)), Some(Unresolved::Resource));
     }
 
     /// What this proves (docs/shader-draw-form.md §12.4 step 128): a

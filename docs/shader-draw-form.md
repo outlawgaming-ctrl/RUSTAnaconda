@@ -11523,17 +11523,24 @@ compute, and drawn from what the waves exported.
      **Proof:** unit tested without the game: which calls are recorded and
      which mark; the offset, box and location forms; each refusal above and
      the order of those replay gives; the levels a copy names, of arrays and
-     3D textures too; and the counts, a reset's among them. On a software
-     adapter in a container: a whole copy of two levels, a copy of one level
-     into a smaller texture and the texels of both read back; the states; the
-     levels written and not; and the texture an address means. Each was seen
-     failing with its rule taken out. Not yet run on WARP. Not run in the
-     game.
+     3D textures too; which copies get a line in the log and what it says; and
+     the counts, a reset's among them. On a software adapter in a container: a
+     whole copy of two levels, a copy of one level into a smaller texture and
+     the texels of both read back; the states; the levels written and not;
+     unordered access for a destination made by a copy, where the title allows
+     it; and the texture an address means. Each of these was seen failing with
+     its rule taken out. Not tested: the log's totals by reason. Not yet run
+     on WARP. Not run in the game.
 
-     **To read from the next run:** no `Marked by list slot` entry for 85 or
-     86; the `a texture copy made` and `a texture copy refused as` lines,
-     which name each distinct copy once, up to 64, with what both textures
-     are, and so settle whether the destinations are of the source's size;
-     and `texture copies refused so far`, by reason. A slot 86 copy refused
-     as `Barrier` has a texture out of step, which a line of its own names, or
-     one the title copies in a layout other than 7 and 8.
+     **To read from the next run:** the `Marked by list slot` entries for 85
+     and 86: one that remains is a copy into a buffer, or to or from what is
+     no live resource, as the log does not say what two of slot 86's calls
+     copy. The `a texture copy made` and `a texture copy refused as` lines
+     give two textures once for each thing that became of a copy between them,
+     not once a level, up to 64 lines for each slot, with what both are, and
+     so settle whether the destinations are of the source's size. One refused
+     as `Barrier` gives the state each host texture is in, where a copy needs
+     one with 0x800 in it for its source and 0x400 for its destination: so it
+     says in which layout the title copies, if not in 7 and 8. A texture out
+     of step has a line of its own. And `texture copies refused so far`, by
+     reason.
