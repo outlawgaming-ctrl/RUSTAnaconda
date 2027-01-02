@@ -33,6 +33,7 @@ use anaconda_memory::homes::{
 };
 use anaconda_memory::list::indirect::WrittenCounts;
 use anaconda_memory::list::learned::HeldCommit;
+use anaconda_memory::list::query::ReadSamples;
 use anaconda_memory::list::replay::{refuse_all, Executed, Frame};
 use anaconda_memory::list::resolve::StopsRead;
 use anaconda_memory::list::shader_view::Viewed;
@@ -2783,6 +2784,11 @@ impl GpuMemory for TitleHeaps {
             }
             None => refuse_all(lists),
         }
+    }
+
+    fn query_results(&self) -> Vec<ReadSamples> {
+        let replayer = self.replay.as_ref();
+        replayer.map_or(Vec::new(), |r| r.lock().unwrap().query_results())
     }
 }
 

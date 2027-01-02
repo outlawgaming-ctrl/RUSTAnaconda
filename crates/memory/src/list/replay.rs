@@ -139,6 +139,7 @@ use super::barrier::{
 use super::indirect::{
     Argument, Freshness, StaledBy, Staler, ViewWrite, Writer, Writes, Written, WrittenCounts,
 };
+use super::query::{Query, Resolve};
 use super::resolve::COMPUTE_GROUPS_MAX;
 use super::table::{TableRead, VIEW_HEAP_INDEX};
 use super::target::{bound_targets, Target, TargetKind};
@@ -883,6 +884,13 @@ pub struct Executed {
     /// Indirect mesh dispatches not made, by reason, as
     /// [`Self::mesh_direct_refused`].
     pub mesh_indirect_refused: Tally,
+    /// The results of the queries the title resolved (slot 30).
+    pub query_results: u64,
+    /// The results of [`Self::query_results`] the host does not know and
+    /// writes as [`super::query::UNKNOWN_SAMPLES`]
+    /// (`Hatch::QueryResultUnknown`, docs/shader-draw-form.md §12.4 step
+    /// 126).
+    pub query_results_unknown: u64,
 }
 
 impl Executed {
@@ -967,8 +975,9 @@ impl Executed {
     /// counted refused for [`Unresolved::Host`], and none waited, approximated,
     /// drew a placeholder or a loaded texture, sampled by an assumed
     /// footprint, launched a mesh wave, read an indirect count, assumed a
-    /// depth pyramid or reached a stop.
+    /// depth pyramid or reached a stop. No query result of it is known.
     pub fn host_failed(mut self) -> Executed {
+        self.query_results_unknown = self.query_results;
         self.draws_refused
             .add_count(Unresolved::Host, self.draws_made);
         self.clears_refused
@@ -1871,6 +1880,19 @@ pub trait Host {
     /// and what became of it: a host may log the first ones
     /// (docs/shader-draw-form.md §12.4 step 49).
     fn mesh_read(&mut self, _read: &MeshRead) {}
+    /// Counts in `query`, which is not open, the samples the draws from
+    /// here on pass.
+    fn begin_query(&mut self, _query: Query) {}
+    /// Ends `query`, `whole` when every draw since its begin was made;
+    /// otherwise its result is not known. One not open has none.
+    fn end_query(&mut self, _query: Query, _whole: bool) {}
+    /// Keeps which host queries hold the results `resolve` names, as they
+    /// are at this command, to be read once the work has run
+    /// ([`GpuMemory::query_results`](crate::GpuMemory::query_results)), and
+    /// says how many are not known. By default none is.
+    fn resolve_queries(&mut self, resolve: &Resolve) -> u64 {
+        resolve.count.into()
+    }
 }
 
 /// An indirect mesh dispatch whose count read an x not 0, and what became
@@ -2018,6 +2040,8 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
         let mut since_mesh = 0;
         // The work of the call that marked the list has been counted.
         let mut unrecorded = false;
+        // The open queries, with the draws refused when each began.
+        let mut queries: BTreeMap<Query, u64> = BTreeMap::new();
         for (index, &command) in recording.commands().iter().enumerate() {
             let mark = recording.marked_before(index);
             let marked = mark.is_some();
@@ -2225,6 +2249,23 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     stale.buffers.lose();
                 }
                 Command::SampleMask(mask) if mask != SAMPLE_MASK_ALL => keep_sample_mask(mask),
+                Command::BeginQuery(query) => {
+                    let refused = executed.draws_refused.total();
+                    if queries.insert(query, refused).is_some() {
+                        host.end_query(query, false);
+                    }
+                    host.begin_query(query);
+                }
+                // The call a mark stands for may have been a draw.
+                Command::EndQuery(query) => {
+                    let refused = Some(executed.draws_refused.total());
+                    let whole = queries.remove(&query) == refused && !marked;
+                    host.end_query(query, whole);
+                }
+                Command::ResolveQueries(resolve) => {
+                    executed.query_results += u64::from(resolve.count);
+                    executed.query_results_unknown += host.resolve_queries(&resolve);
+                }
                 _ => {}
             }
             if matches!(
@@ -2234,6 +2275,11 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                 since_mesh = index + 1;
             }
             bound.apply(command);
+        }
+        // D3D12 ends a query in its list: the next list's draws are not
+        // in it.
+        for query in queries.into_keys() {
+            host.end_query(query, false);
         }
         // A mark after the last command.
         let end = recording.commands().len();
@@ -3413,9 +3459,25 @@ mod tests {
         /// What it refuses a dispatch for with no `dispatch_map`:
         /// [`Unresolved::Compute`] when `None`.
         dispatch_refused: Option<Unresolved>,
+        /// Each query begun (`None`) or ended, whole or not, in order.
+        queries: Vec<(Query, Option<bool>)>,
+        /// How many results of each resolve it knows.
+        known_results: u64,
     }
 
     impl Host for Fake {
+        fn begin_query(&mut self, query: Query) {
+            self.queries.push((query, None));
+        }
+
+        fn end_query(&mut self, query: Query, whole: bool) {
+            self.queries.push((query, Some(whole)));
+        }
+
+        fn resolve_queries(&mut self, resolve: &Resolve) -> u64 {
+            u64::from(resolve.count) - self.known_results
+        }
+
         fn draw(&mut self, draw: &Draw) -> Result<Made, Unresolved> {
             self.calls.push("draw");
             self.draws.push(draw.clone());
@@ -3555,6 +3617,121 @@ mod tests {
             .iter()
             .find(|&&why| executed.draws_refused.of(why) == 1)
             .unwrap()
+    }
+
+    const fn query(index: u32) -> Query {
+        Query {
+            heap: 0x9000,
+            index,
+        }
+    }
+
+    const QUERIES: [Query; 2] = [query(0), query(1)];
+
+    /// Whether each query of a list of `commands`, of which command `mark`
+    /// is a call not recorded, is ended whole, in order, when the host
+    /// answers its draws with `answers`.
+    fn ended(
+        commands: &[Command],
+        mark: Option<usize>,
+        answers: Vec<Result<Made, Unresolved>>,
+    ) -> Vec<(Query, bool)> {
+        let mut r = bound();
+        for (n, &command) in commands.iter().enumerate() {
+            if mark == Some(n) {
+                r.mark(UNSERVED);
+            } else {
+                r.push(command);
+            }
+        }
+        // A second list, whose draws are in none of them.
+        let other = drawn(|_| Vec::new());
+        let mut host = Fake {
+            draw_answers: answers,
+            ..Fake::default()
+        };
+        replay(&[&r, &other], &mut host);
+        let ends = host.queries.iter();
+        ends.filter_map(|&(q, whole)| Some((q, whole?))).collect()
+    }
+
+    #[test]
+    fn a_query_is_whole_when_each_of_its_draws_was_made() {
+        let [q, p] = QUERIES;
+        let (begin, end) = (Command::BeginQuery(q), Command::EndQuery(q));
+        let one = [begin, DRAW, end];
+        assert_eq!(ended(&one, None, vec![]), [(q, true)]);
+        assert_eq!(ended(&[begin, end], None, vec![]), [(q, true)]);
+        let refused = Err(Unresolved::Pipeline);
+        assert_eq!(ended(&one, None, vec![refused]), [(q, false)]);
+        // A draw refused before the begin or after the end is not its.
+        let around = [DRAW, begin, DRAW, end, DRAW];
+        let made = Ok(Made::default());
+        assert_eq!(
+            ended(&around, None, vec![refused, made, refused]),
+            [(q, true)]
+        );
+        // Overlapping: only the one open at the refused draw.
+        let both = [
+            begin,
+            DRAW,
+            Command::BeginQuery(p),
+            DRAW,
+            Command::EndQuery(p),
+            end,
+        ];
+        assert_eq!(
+            ended(&both, None, vec![refused]),
+            [(p, true), (q, false)],
+            "{both:?}"
+        );
+    }
+
+    #[test]
+    fn a_query_is_not_whole_past_a_mark_or_without_both_its_ends() {
+        let [q, _] = QUERIES;
+        let (begin, end) = (Command::BeginQuery(q), Command::EndQuery(q));
+        // The call not recorded may have been a draw in it.
+        assert_eq!(ended(&[begin, DRAW, end], Some(1), vec![]), [(q, false)]);
+        assert_eq!(ended(&[begin, end, DRAW], Some(2), vec![]), [(q, true)]);
+        assert_eq!(ended(&[DRAW, end], None, vec![]), [(q, false)]);
+        // Begun again, and never ended: each ended before the next begin
+        // or the next list.
+        assert_eq!(ended(&[begin, DRAW, begin, end], None, vec![]), {
+            [(q, false), (q, true)]
+        });
+        let mut r = bound();
+        r.push(begin);
+        let mut host = Fake::default();
+        replay(&[&r, &drawn(|_| vec![begin, end])], &mut host);
+        let want = [None, Some(false), None, Some(true)].map(|end| (q, end));
+        assert_eq!(host.queries, want);
+    }
+
+    #[test]
+    fn resolved_results_are_counted_and_none_is_known_after_a_host_failure() {
+        let mut r = Recording::new();
+        // Also after a mark: a resolve reads no bound state.
+        r.mark(UNSERVED);
+        let resolve = |count| {
+            Command::ResolveQueries(Resolve {
+                first: QUERIES[0],
+                count,
+                buffer: 0x1000,
+                at: 0x2000,
+            })
+        };
+        r.push(resolve(3));
+        r.push(resolve(2));
+        let counts = |e: Executed| (e.query_results, e.query_results_unknown);
+        let mut host = Fake {
+            known_results: 1,
+            ..Fake::default()
+        };
+        let executed = replay(&[&r], &mut host);
+        assert_eq!(counts(executed), (5, 3));
+        assert_eq!(counts(executed.host_failed()), (5, 5));
+        assert_eq!(counts(refuse_all(&[&r])), (5, 5));
     }
 
     /// A list slot no handler serves.

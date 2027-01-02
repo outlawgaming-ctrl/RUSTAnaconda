@@ -36,6 +36,11 @@
 //! work and the writes of the executes before it, so what it reads of
 //! title memory is as when each execute blocked to its end.
 //!
+//! The results of each query resolve (list slot 30) are written with them,
+//! from the host queries that counted the title's (docs/shader-draw-form.md
+//! §12.4 step 126); one the host does not know is written as the title's
+//! own "not known" and counts `Hatch::QueryResultUnknown`.
+//!
 //! Each buffer copy (list slot 15) the lists hold is made on the CPU
 //! before the replay, in list order and call order, counted
 //! `Hatch::BufferCopyOnCpu`, made or not: it lands before any of the
@@ -72,12 +77,16 @@
 
 use super::list::{self, List, POINTER_BYTES, VALUE_BYTES};
 use super::pages;
+use super::view::host_resource;
 use super::{
     is_kind, trace, unserved, Object, EXECUTE_COMMAND_LISTS, LIST_KIND, QUEUE_KIND, S_OK, TOKENS,
 };
 use crate::shaders::{title_bytes, title_write, TitlePages};
 use anaconda_measure::{Hatch, HatchTally};
-use anaconda_memory::list::replay::{Executed, FirstDispatches, FirstMeshIndirects, Unresolved};
+use anaconda_memory::list::query::{ReadSamples, Resolve};
+use anaconda_memory::list::replay::{
+    passed_log_mark, Executed, FirstDispatches, FirstMeshIndirects, Unresolved,
+};
 use anaconda_memory::list::table::{
     wanted_tables, TableRead, TablesToRead, WriteTargets, DESCRIPTORS_READ,
 };
@@ -89,7 +98,7 @@ use anaconda_native::{with_run, RunContext};
 use anaconda_pipeline::root_signature::RootLayout;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::c_void;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 /// The most lists one call submits: the call site sends its batch when it
@@ -204,7 +213,8 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// that reads a texture loaded from title memory (`TextureLoadAssumed`), and
 /// each that reads an image by a sample that picks its levels
 /// (`SampleFootprintAssumed`), and each made draw whose pixels store to an
-/// image under a test that may reject them (`PixelStoreDepthAssumed`).
+/// image under a test that may reject them (`PixelStoreDepthAssumed`), and
+/// each query result not known (`QueryResultUnknown`).
 fn count_hatches(hatches: &HatchTally, executed: &Executed) {
     list::count_dropped(hatches, not_made(executed));
     list::count_unapplied(hatches, executed.barriers_refused.total());
@@ -247,6 +257,11 @@ fn count_hatches(hatches: &HatchTally, executed: &Executed) {
         hatches,
         Hatch::PixelStoreDepthAssumed,
         executed.draws_store_depth_assumed,
+    );
+    list::count(
+        hatches,
+        Hatch::QueryResultUnknown,
+        executed.query_results_unknown,
     );
     list::count(
         hatches,
@@ -414,10 +429,10 @@ fn submitted(this: *const Object, words: Words, last_token: u64) -> Option<Vec<&
 }
 
 /// Hands the recordings of `lists` to `gpu`, in order, with every list
-/// locked until the GPU has answered, has it make their value writes,
-/// timestamps and signals once it has run them ([`title_writes`]), and
-/// notes on each list that an execute took it. Each write and timestamp,
-/// made or not, is counted in `hatches`.
+/// locked until the GPU has answered, has it make their query results,
+/// value writes, timestamps and signals once it has run them
+/// ([`TitleWrites`]), and notes on each list that an execute took it. Each
+/// write and timestamp, made or not, is counted in `hatches`.
 ///
 /// It first waits for the GPU to finish the executes before
 /// ([`GpuMemory::finish_work`]): the copies made on the CPU, the reads of
@@ -480,7 +495,23 @@ fn hand_over(gpu: &dyn GpuMemory, lists: &[&List], hatches: &HatchTally) -> Exec
     for _ in 0..writes.values.len() + writes.timestamps.len() {
         hatches.add(Hatch::GraphicsNotServed);
     }
-    gpu.after_work(writes.spans(), Box::new(move || writes.make()));
+    let mut reads = gpu.query_results().into_iter();
+    let resolves = recordings.iter().flat_map(|r| r.resolves());
+    // A buffer the title released since may be the host's memory again.
+    let results: Vec<(Resolve, Option<ReadSamples>)> = resolves
+        .map(|resolve| (resolve, reads.next()))
+        .filter(|(resolve, _)| host_resource(resolve.buffer).is_some())
+        .collect();
+    let mut spans = writes.spans();
+    spans.extend(results.iter().map(|(r, _)| (r.at, r.bytes())));
+    // The results before the signals that say they are there.
+    let made = move || {
+        for (resolve, read) in results {
+            write_results(&resolve, read);
+        }
+        writes.make();
+    };
+    gpu.after_work(spans, Box::new(made));
     for recorded in &mut locked {
         recorded.mark_executed();
     }
@@ -536,6 +567,32 @@ impl TitleWrites {
         for (address, value) in self.signals {
             title_write(address, &value.to_le_bytes());
         }
+    }
+}
+
+/// Resolves written so far in the run, for the log.
+static RESOLVES_WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Writes what `resolve` names, as `read` reads it: nothing known without
+/// one. Now and then over the run ([`passed_log_mark`]) the samples are
+/// logged, as they decide what the title hides.
+fn write_results(resolve: &Resolve, read: Option<ReadSamples>) {
+    let samples = read.map_or(Vec::new(), |read| read());
+    let written = title_write(resolve.at, &resolve.results(&samples));
+    let before = RESOLVES_WRITTEN.fetch_add(1, Ordering::Relaxed);
+    if passed_log_mark(before, before + 1) {
+        let of = |want: fn(&&Option<u64>) -> bool| samples.iter().filter(want).count();
+        eprintln!(
+            "[graphics] frame {}: query resolve {}: {} results at {:#x}, {} counted, {} of them \
+             0, the most samples {}, written {written}",
+            trace::frame(),
+            before + 1,
+            resolve.count,
+            resolve.at,
+            of(|s| s.is_some()),
+            of(|s| **s == Some(0)),
+            samples.iter().flatten().max().unwrap_or(&0),
+        );
     }
 }
 
@@ -1282,6 +1339,118 @@ mod tests {
             held.into_iter().for_each(|action| action());
             anaconda_memory::list::resolve::StopsRead::default()
         }
+    }
+
+    /// A GPU that answers each resolve of an execute with the next of
+    /// `samples`, notes the spans each action writes and makes it only at
+    /// `finish_work`.
+    #[derive(Default)]
+    struct Counts {
+        running: Running,
+        samples: Mutex<Vec<Vec<Option<u64>>>>,
+        spans: Mutex<Vec<(u64, u64)>>,
+    }
+
+    impl std::fmt::Debug for Counts {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("Counts")
+        }
+    }
+
+    impl GpuMemory for Counts {
+        fn commit(&self, _address: u64, _len: u64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn query_results(&self) -> Vec<ReadSamples> {
+            let samples = std::mem::take(&mut *self.samples.lock().unwrap());
+            let read = |s| Box::new(move || s) as ReadSamples;
+            samples.into_iter().map(read).collect()
+        }
+
+        fn after_work(&self, writes: Vec<(u64, u64)>, action: Box<dyn FnOnce() + Send>) {
+            self.spans.lock().unwrap().extend(writes);
+            self.running.after_work(Vec::new(), action);
+        }
+
+        fn finish_work(&self) -> anaconda_memory::list::resolve::StopsRead {
+            self.running.finish_work()
+        }
+    }
+
+    /// The resolve of the first `count` queries of a heap to the start of
+    /// the buffer object `buffer` over `at`.
+    fn resolved(count: u32, buffer: usize, at: u64) -> Command {
+        Command::ResolveQueries(Resolve {
+            first: anaconda_memory::list::query::Query {
+                heap: 0x5000,
+                index: 0,
+            },
+            count,
+            buffer: buffer as u64,
+            at,
+        })
+    }
+
+    #[test]
+    fn query_results_land_after_the_work_and_before_the_signal_that_follows() {
+        use super::super::view::tests::resource;
+        let mut slots = [0u64; 4];
+        let at = slots.as_mut_ptr() as u64;
+        let read = |n: u64| {
+            // SAFETY: the slots outlive the test; only an execute writes them.
+            unsafe { std::ptr::read_volatile((at as *const u64).add(n as usize)) }
+        };
+        let buffer = resource(vec![0; super::super::RESOURCE_DESC_BYTES]);
+        // The signal over the last result shows which of them came last.
+        let signal = Command::Signal {
+            address: at + 16,
+            value: 9,
+        };
+        let lists = [
+            list(&[signal, resolved(3, buffer, at)]),
+            list(&[resolved(1, buffer, at + 24)]),
+        ];
+        let gpu = Counts::default();
+        *gpu.samples.lock().unwrap() = vec![vec![Some(5), None, Some(6)]];
+        let hatches = HatchTally::new();
+        hand_over(&gpu, &lists, &hatches);
+        assert_eq!([read(0), read(1)], [0, 0], "the work may still run");
+        assert_eq!(
+            *gpu.spans.lock().unwrap(),
+            [(at + 16, VALUE64_BYTES), (at, 24), (at + 24, 8)]
+        );
+        gpu.finish_work();
+        // The second resolve is one the GPU gave nothing for.
+        let unknown = u64::from(u32::MAX);
+        assert_eq!([0, 1, 2, 3].map(read), [5, unknown, 9, unknown]);
+        // The default GPU refuses every list: no result is known.
+        assert_eq!(hatches.get(Hatch::QueryResultUnknown), 0);
+        count_hatches(&hatches, &gpu.execute(&[&lists[0].recording()]));
+        assert_eq!(hatches.get(Hatch::QueryResultUnknown), 3);
+    }
+
+    #[test]
+    fn nothing_is_written_to_a_buffer_the_title_released() {
+        use super::super::{committed, resource_release, RESOURCE_DESC_BYTES};
+        let mut desc = [0u8; RESOURCE_DESC_BYTES];
+        // One-dimensional, one mip of one layer, 64 bytes of no format.
+        for (at, value) in [(0, 1), (0x10, 64), (0x18, 1), (0x1c, 0x1_0001)] {
+            desc[at..at + 4].copy_from_slice(&(value as u32).to_le_bytes());
+        }
+        let mut buffer = std::ptr::null();
+        assert_eq!(committed(0, &desc, 0, &[0; 16], &mut buffer), S_OK);
+        let mut slot = 0u64;
+        let at = &mut slot as *mut u64 as u64;
+        let recorded = list(&[resolved(1, buffer as usize, at)]);
+        let gpu = Counts::default();
+        let hatches = HatchTally::new();
+        assert_eq!(resource_release(buffer.cast()), 0);
+        hand_over(&gpu, &[recorded], &hatches);
+        gpu.finish_work();
+        // SAFETY: the slot outlives the test.
+        assert_eq!(unsafe { std::ptr::read_volatile(at as *const u64) }, 0);
+        assert!(gpu.spans.lock().unwrap().is_empty());
     }
 
     #[test]

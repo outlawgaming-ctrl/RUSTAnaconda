@@ -198,6 +198,12 @@ pub enum Hatch {
     /// draw, whether or not a pixel was rejected. Removed when the field is
     /// read and the host's entry follows it.
     PixelStoreDepthAssumed,
+    /// A result of an occlusion query written for the title as not known
+    /// (docs/shader-draw-form.md §12.4 step 126), one for each: a draw of
+    /// the query was not made, the title did not end it, its list was never
+    /// executed or the host could not count. Not known reads as seen, so
+    /// nothing is hidden by it. Removed when every draw is made.
+    QueryResultUnknown,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
@@ -825,7 +831,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 102] = [
+    pub const ALL: [Hatch; 103] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -840,6 +846,7 @@ impl Hatch {
         Hatch::TextureLoadAssumed,
         Hatch::SampleFootprintAssumed,
         Hatch::PixelStoreDepthAssumed,
+        Hatch::QueryResultUnknown,
         Hatch::StubReturned,
         Hatch::FrameDropped,
         Hatch::PresentFallback,

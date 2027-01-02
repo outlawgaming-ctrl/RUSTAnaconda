@@ -24,6 +24,7 @@ use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
 use anaconda_d3d12::{watch, Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
+use anaconda_memory::list::query::{Query, ReadSamples, Resolve as QueryResolve};
 use anaconda_memory::list::replay::{Barrier, Draw, Executed, Unresolved};
 use anaconda_memory::list::resolve::HANG_PIECES_LOGGED;
 use anaconda_memory::list::target::fixture as target_fixture;
@@ -951,6 +952,167 @@ fn a_slow_list_that_is_split_names_its_draws_as_not_shown_to_have_run() {
     let made = HANG_PIECES_LOGGED + 1;
     assert_eq!(executed.draws_made, made as u64, "{executed:?}");
     assert_eq!(asked.lock().unwrap().first(), Some(&(made, 0)));
+    drop(heaps);
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 126): the samples
+/// each query of the title counts, also where queries overlap and their
+/// draws go to two host lists, and which counts are not known.
+#[test]
+fn a_query_counts_the_samples_of_its_draws_across_host_lists() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+        .unwrap();
+    let query = |index| Query {
+        heap: 0x5000,
+        index,
+    };
+    let resolve = |count| {
+        Command::ResolveQueries(QueryResolve {
+            first: query(0),
+            count,
+            buffer: 0x6000,
+            at: 0x8000,
+        })
+    };
+    // Each point's triangle covers one pixel, of one sample.
+    let draw = |points| Command::Draw {
+        vertices: points * CORNERS,
+        instances: 1,
+        start_vertex: 0,
+        start_instance: 0,
+    };
+    let [all, one] = [draw(POINTS.len() as u32), draw(1)];
+    let mut r = Recording::new();
+    let mut commands = prologue(&mut r);
+    // No point lies in this pixel.
+    let corner: Vec<u8> = [0i32, 0, 1, 1]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let corner = Command::Scissors(r.copy(&corner).unwrap());
+    commands.extend([
+        all,
+        Command::BeginQuery(query(0)),
+        all,
+        Command::BeginQuery(query(1)),
+    ]);
+    // More draws than one host list holds.
+    commands.extend([one; HANG_PIECES_LOGGED]);
+    commands.extend([
+        Command::EndQuery(query(1)),
+        one,
+        Command::EndQuery(query(0)),
+        all,
+        Command::BeginQuery(query(2)),
+        one,
+        pipeline(UNKNOWN),
+        one,
+        pipeline(KNOWN),
+        Command::EndQuery(query(2)),
+        corner,
+        Command::BeginQuery(query(3)),
+        all,
+        Command::EndQuery(query(3)),
+    ]);
+    for command in commands {
+        r.push(command);
+    }
+    // The title resolves in another list, here with a query never begun.
+    let mut resolving = Recording::new();
+    resolving.push(resolve(5));
+    let timeline = gpu.queue().timeline();
+    let sent = timeline.sent();
+    let executed = heaps.execute(&[&r, &resolving]);
+    assert!(timeline.sent() > sent + 1, "the list was not split");
+    refused(&executed, &[(Unresolved::Pipeline, 1)]);
+    assert_eq!(
+        (executed.query_results, executed.query_results_unknown),
+        (5, 2)
+    );
+    let first = heaps.query_results();
+    heaps.settle();
+    assert!(heaps.query_results().is_empty(), "given once");
+
+    // The next execute counts query 1 again, on a queue that is held, and
+    // resolves the others as the last left them.
+    // SAFETY: the device is live.
+    let gate: ID3D12Fence = unsafe { gpu.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let mut r = Recording::new();
+    let mut commands = prologue(&mut r);
+    commands.extend([
+        Command::BeginQuery(query(1)),
+        one,
+        Command::EndQuery(query(1)),
+        resolve(2),
+        resolve(1),
+    ]);
+    for command in commands {
+        r.push(command);
+    }
+    // SAFETY: the queue and the fence are live.
+    unsafe { gpu.queue().raw().Wait(&gate, OPEN) }.unwrap();
+    heaps.execute(&[&r]);
+    let mut again = heaps.query_results();
+    let early = again.pop().unwrap()();
+    // SAFETY: the fence is live.
+    unsafe { gate.Signal(OPEN) }.unwrap();
+    heaps.settle();
+    assert_eq!(early, [None], "read before the GPU had run the list");
+
+    let read = |reads: Vec<ReadSamples>| reads.into_iter().map(|read| read()).collect::<Vec<_>>();
+    let points = POINTS.len() as u64;
+    let many = HANG_PIECES_LOGGED as u64;
+    let whole = Some(points + many + 1);
+    assert_eq!(read(first), [[whole, Some(many), None, Some(0), None]]);
+    assert_eq!(read(again), [[whole, Some(1)]]);
+    drop(heaps);
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 126): a query begun
+/// again frees the host queries of its last count, so a run that asks each
+/// frame never uses them up.
+#[test]
+fn a_query_begun_again_frees_its_host_queries() {
+    /// More counts than the host has queries.
+    const EXECUTES: u32 = 16 * 1024 / 64 + 1;
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(gpu.clone(), Box::new(scene.resolver()))
+        .unwrap();
+    let mut list = Recording::new();
+    for command in prologue(&mut list) {
+        list.push(command);
+    }
+    let query = |index| Query {
+        heap: 0x5000,
+        index,
+    };
+    for index in 0..64 {
+        list.push(Command::BeginQuery(query(index)));
+        list.push(Command::Draw {
+            vertices: CORNERS,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+        list.push(Command::EndQuery(query(index)));
+    }
+    list.push(Command::ResolveQueries(QueryResolve {
+        first: query(0),
+        count: 64,
+        buffer: 0x6000,
+        at: 0x8000,
+    }));
+    for _ in 0..EXECUTES {
+        let executed = heaps.execute(&[&list]);
+        assert_eq!(executed.query_results_unknown, 0);
+        drop(heaps.query_results());
+    }
+    heaps.settle();
     drop(heaps);
 }
 
