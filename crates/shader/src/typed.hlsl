@@ -4,7 +4,7 @@
 // instructions is either. The prelude has no host float; these have it
 // where it is exact.
 
-// A typed format's facts (lib.rs, `typed_facts`; TYPED_FACTS by number): 0
+// A typed format's facts (emit.rs, `typed_facts`; TYPED_FACTS by number): 0
 // when the format is not read, else the log2 of its channel bytes, or of a
 // packed element's 4, in bits 1:0, its channels in TYPED_CHANNELS_SHIFT, its
 // number (TYPED_UNORM ...) in TYPED_NUMBER_SHIFT, and the bits of each
@@ -163,7 +163,10 @@ uint typed_lane(uint first, uint facts, bool indexed, uint index, uint2 offset, 
         {
             uint2 at = add_pair(element.xy, c * size);
             uint2 loaded = mem_dword(uint2(at.x & ~3u, at.y));
-            read = (loaded.x >> (8u * (at.x & 3u))) & (0xffffffffu >> (32u - 8u * size));
+            // To its byte by constant shifts: WARP has read wrong bits by a
+            // computed one (permuted_byte, prelude).
+            read = (at.x & 2u) != 0u ? loaded.x >> 16u : loaded.x;
+            read = ((at.x & 1u) != 0u ? read >> 8u : read) & (0xffffffffu >> (32u - 8u * size));
             code = loaded.y == 0u ? TYPED_NOT_GIVEN : 0u;
         }
         raw = uint4(raw.yzw, read);

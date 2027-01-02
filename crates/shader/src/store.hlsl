@@ -73,8 +73,11 @@ uint typed_store(uint first, uint facts, bool indexed, uint index, uint2 offset,
             code = place.y == PLACE_NOT_GIVEN ? TYPED_NOT_GIVEN : held.x ? 0u : TYPED_VALUE;
             if (writing)
             {
-                uint shift = 8u * (at.x & 3u);
-                memory_merge(place, fields.x << shift, mask << shift);
+                // By constant shifts, as in typed_lane.
+                uint2 placed = uint2(fields.x, mask);
+                placed = (at.x & 1u) != 0u ? placed << 8u : placed;
+                placed = (at.x & 2u) != 0u ? placed << 16u : placed;
+                memory_merge(place, placed.x, placed.y);
             }
         }
         fields = fields.yzww;
