@@ -10,6 +10,7 @@
 //! how often each pixel is covered by blending.
 
 mod store;
+mod vertex_store;
 
 use super::image::table;
 use super::{colour_targets, compile, turn, uploaded};
@@ -21,7 +22,7 @@ use crate::corpus::{program_of, quad, PIXEL_SHAPE, STEP_LIMIT, VERTEX_SHAPE};
 use anaconda_d3d12::gpu::blit::{blob_bytes, buffer_desc, committed, texture_desc, transition};
 use anaconda_d3d12::gpu::draw::{
     pipeline, root_signature, DrawPipelines, Targets, DRAW_MEMORY_ROOTS, GEOMETRY_STOPS_ROOT,
-    IMAGE_ROOT, LAUNCH_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT,
+    IMAGE_ROOT, LAUNCH_ROOT, PIXEL_STOPS_ROOT, VERTEX_STOPS_ROOT, WRITTEN_ROOT,
 };
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::replay::Pipeline;
@@ -421,6 +422,7 @@ fn shape_pipeline<'a>(
         interpolates: false,
         images: [&[], &[]],
         table_slots: [&[], &[]],
+        written: None,
         mesh: None,
     }
 }
@@ -2085,6 +2087,8 @@ struct Draw {
     /// The table of the pixel's images, its heap's start, and their textures,
     /// for a pixel that names any.
     image: Option<(ID3D12DescriptorHeap, Vec<ID3D12Resource>)>,
+    /// What a storing vertex entry writes, filled before each draw.
+    written: Option<Counter>,
 }
 
 impl Draw {
@@ -2183,6 +2187,7 @@ impl Draw {
             rtv_heap,
             depth: (depth, dsv_heap),
             image: None,
+            written: None,
         }
     }
 
@@ -2292,7 +2297,7 @@ impl Draw {
         // SAFETY: every resource recorded lives until the GPU has run the
         // list.
         unsafe {
-            for counter in &counters {
+            for counter in counters.iter().chain(&self.written) {
                 counter.fill(&list);
             }
             // The targets' views follow each other from the first on.
@@ -2320,6 +2325,10 @@ impl Draw {
                     parameter,
                     counter.buffer.GetGPUVirtualAddress(),
                 );
+            }
+            if let Some(written) = &self.written {
+                let at = written.buffer.GetGPUVirtualAddress();
+                list.SetGraphicsRootUnorderedAccessView(WRITTEN_ROOT, at);
             }
             if let Some((heap, _)) = &self.image {
                 list.SetDescriptorHeaps(&[Some(heap.clone())]);
@@ -2358,7 +2367,7 @@ impl Draw {
         let depths = Readback::record(device, &list, depth, D3D12_RESOURCE_STATE_DEPTH_WRITE);
         // SAFETY: as above.
         unsafe {
-            for counter in &counters {
+            for counter in counters.iter().chain(&self.written) {
                 counter.copy_out(&list);
             }
             list.Close().unwrap();

@@ -35,9 +35,12 @@
 //!
 //! A write runs only in a wave given writable memory (`Wave64::writable`,
 //! a compute wave's); any other wave refuses it ([`READ_ONLY`]), but for a
-//! pixel's image writes ([`crate::image`]). A wave that may write refuses `s_barrier`
+//! pixel's image writes ([`crate::image`]) and a vertex's stores
+//! of whole dwords (`Wave64::stores`), whose other writes are refused
+//! ([`VERTEX_WRITE`]). A wave given writable memory refuses `s_barrier`
 //! ([`SHARED_BARRIER`]): it runs as nothing only while no wave of a group
-//! can see what another wrote (`scalar::Control::of`).
+//! can see what another wrote, or, for a vertex that stores, where what one
+//! sees of another's is assumed and counted (`scalar::Control::of`).
 //!
 //! Each lane's dwords are placed exactly as a load's are, by the same
 //! operands ([`LanePlace`]), descriptor shapes ([`lane_buffer`]: a raw
@@ -76,9 +79,17 @@ use anaconda_rdna::{Instruction, Modifiers};
 use std::collections::BTreeSet;
 
 /// What the interpreter gives a store or atomic in a wave whose memory is
-/// read-only: every wave but a compute wave's. A pixel's image writes run.
+/// read-only: every wave but a compute wave's, and a vertex's that stores
+/// ([`VERTEX_WRITE`]). A pixel's image writes run.
 pub const READ_ONLY: Refusal =
     Refusal::Unestablished("a store or atomic in a wave whose memory is read-only");
+
+/// What it gives a buffer atomic or a typed store in a vertex's wave that
+/// stores: a host may run one vertex again, beside others, which an atomic
+/// counts and a store of some of a dword's bits, made in two steps, shows.
+pub const VERTEX_WRITE: Refusal = Refusal::Unestablished(
+    "an atomic or a typed store in a vertex program, which a host may run more often",
+);
 
 /// What it gives an image atomic that returns in a pixel's wave: the pixels
 /// of a draw reach a texel in an order the host does not keep.
@@ -90,7 +101,7 @@ pub const PIXEL_RETURN: Refusal =
 pub const ATOMIC_RETURN: Refusal =
     Refusal::Unestablished("the value an out-of-range atomic returns");
 
-/// What it gives `s_barrier` in a wave that may write memory: the other
+/// What it gives `s_barrier` in a wave given writable memory: the other
 /// waves of its group would see its writes, and they are not run.
 pub const SHARED_BARRIER: Refusal =
     Refusal::Unestablished("a barrier in a wave that may write memory its group reads");
@@ -228,6 +239,13 @@ pub enum WriteOp {
     Typed(TypedFrom),
 }
 
+impl WriteOp {
+    /// Why a vertex's wave that stores does not run it.
+    pub(crate) fn vertex_refusal(self) -> Option<Refusal> {
+        (self != WriteOp::Store).then_some(VERTEX_WRITE)
+    }
+}
+
 /// A `buffer_store_dword` to `x4`, a typed store or a buffer atomic, with
 /// `offen`, `idxen`, both, or neither (the plain form).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,14 +317,19 @@ impl LaneWrite {
 type Target = (usize, u8, Option<u64>);
 
 impl Wave64 {
-    /// A store or atomic: [`READ_ONLY`] unless the wave is writable,
+    /// A store or atomic: [`READ_ONLY`] unless the wave is writable, or for
+    /// a vertex's that stores [`VERTEX_WRITE`] but for a store of dwords,
     /// whatever EXEC holds; with no lane active nothing more is read.
     /// Every active lane's dwords are placed before any is written, then
     /// the lanes write in ascending order, then an atomic's returns are
     /// written.
     pub(crate) fn lane_write(&mut self, write: &LaneWrite) -> Result<(), Refusal> {
         if !self.writable {
-            return Err(READ_ONLY);
+            let refusal = match self.stores {
+                true => write.op.vertex_refusal(),
+                false => Some(READ_ONLY),
+            };
+            refusal.map_or(Ok(()), Err)?;
         }
         if self.exec == 0 {
             return Ok(());

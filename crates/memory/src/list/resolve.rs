@@ -19,7 +19,7 @@ use super::replay::{Bindings, ComputeDispatch, Draw, MeshDraw, Unresolved};
 use super::shader_view::R8G8B8A8_UNORM;
 use super::table::{ReadDescriptor, TableDescriptor, TableRead, DESCRIPTOR_DWORDS};
 use super::target::Target;
-use super::view::{BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES};
+use super::view::{descriptor_bytes, BufferView, DESCRIPTOR_BYTES, RESOURCE_DESC_BYTES};
 use super::{RootView, VertexBuffer, ViewHeap};
 use crate::DrawPipeline;
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, Source, SourceKind, StageMap};
@@ -27,9 +27,9 @@ use anaconda_pipeline::{may_reject, overwrites_all, Blend};
 use anaconda_texture::{Description, DESCRIPTION_BYTES};
 use anaconda_wave::export::half_to_single;
 use anaconda_wave::fetch::{Buffer, BufferRefusal, FLOAT_BYTES, HALF_BYTES};
-use anaconda_wave::image::{ImageSite, ImageUse, Load, LoadBase, Step, Word};
+use anaconda_wave::image::{BufferSite, ImageSite, ImageUse, Load, LoadBase, Step, Word};
 use anaconda_wave::memory::{
-    pointer_base, scalar_descriptor, scalar_offset, widened, Buffer as ScalarBuffer,
+    pointer_base, scalar_descriptor, scalar_offset, widened, Buffer as ScalarBuffer, BASE_HIGH,
 };
 use anaconda_wave::mesh::GROUP_WAVES;
 use anaconda_wave::scalar::{extracted, EXTRACT_FIELD, FIELD_WIDTH, PURE};
@@ -87,6 +87,9 @@ pub struct DrawFacts {
     /// which reads two regions. Shared, as every draw of the description
     /// reads it.
     pub wide_slots: Option<Arc<StageSlots>>,
+    /// Where the V# of the buffer the vertex entry stores to has its base
+    /// from (`crate::DrawPipeline::written`).
+    pub written: Option<BufferSite>,
 }
 
 /// The table slots the wide entries of a draw name, root parameter and
@@ -146,6 +149,7 @@ impl DrawFacts {
             wide_slots: pipeline
                 .wide()
                 .then(|| Arc::new([first.to_vec(), own.collect()])),
+            written: pipeline.written.cloned(),
         }
     }
 }
@@ -375,8 +379,9 @@ pub fn dispatch_buffers(
 /// waves read: one holding no buffer (an image's T#, a buffer of no bytes)
 /// is passed over, and a wave that reads through it stops, counted.
 // shortcut: whether a view creation the host did not serve last named a
-// slot is not known here, unlike a dispatch's slots, so a wave is given the
-// buffer the bytes name; refuse it when the draw's resolver can ask.
+// slot is not asked here, unlike a dispatch's slots, so a wave is given the
+// buffer the bytes name; ask `Descriptions::unserved`, as is done for the
+// buffer a vertex stores to, once a run shows a draw that reads through one.
 pub fn table_buffers<E>(
     slots: &StageSlots,
     tables: &[NamedTable],
@@ -483,6 +488,8 @@ pub enum OpenedFor {
     LaterTable(u8),
     /// The bound view heap ([`table_regions`]).
     ViewHeap,
+    /// The buffer a draw's vertices store to ([`written_base`]).
+    Written,
     /// This named buffer.
     Buffer(SlotBuffer),
     /// The buffer of the view heap record a root constant indexes
@@ -504,6 +511,7 @@ impl std::fmt::Display for OpenedFor {
             OpenedFor::Table => write!(f, "from the first table"),
             OpenedFor::LaterTable(parameter) => write!(f, "for root table {parameter}"),
             OpenedFor::ViewHeap => write!(f, "from the view heap"),
+            OpenedFor::Written => write!(f, "for what its vertices store"),
             OpenedFor::Buffer(from) => {
                 let (parameter, slot) = (from.parameter, from.slot);
                 write!(f, "from root table {parameter} slot {slot}")
@@ -1105,7 +1113,10 @@ pub fn heap_record_regions<R: Clone, E>(
 /// slots name (docs/shader-draw-form.md §12.4 steps 86 and 93), after
 /// `given`, its root view's, its tables' and the view heap's
 /// ([`table_regions`]), at most
-/// `most` in all, the earlier of `buffers` first;
+/// `most` in all, the earlier of `buffers` first, before them the region at
+/// `written`, where the buffer its vertices store to starts
+/// ([`written_base`]): that one is known to be reached, and the regions may
+/// run out;
 /// and how many of them answer a 32-bit address. First the buffers based
 /// below 4 GiB in a held commit, which the waves read by a low half: each
 /// whole in one region, or refused, as a dispatch's ([`dispatch_regions`]).
@@ -1119,7 +1130,7 @@ pub fn heap_record_regions<R: Clone, E>(
 /// that reads it, counted. The ends are of `buffers`, in order.
 pub fn named_buffer_regions<R: Clone, E>(
     given: Vec<GivenRegion<R>>,
-    buffers: &[SlotBuffer],
+    (written, buffers): (Option<u64>, &[SlotBuffer]),
     most: usize,
     held: impl Fn(u64) -> bool,
     mut open: impl FnMut(u64) -> Result<R, E>,
@@ -1141,8 +1152,16 @@ pub fn named_buffer_regions<R: Clone, E>(
             return Err(RegionsRefusal::BufferShadowed { buffer, region });
         }
     }
+    // One byte, as only its base is known: the commit that holds it.
+    // shortcut: a buffer that runs on into the next commit is not written
+    // there, and a lane that stores there stops; walk its bytes once a run
+    // shows such a stop.
+    let written = written.and_then(|at| BufferView::bounded(at, 1));
+    let first = written.map(|view| (view, OpenedFor::Written));
     let named = buffers.iter().map(|b| (b.view, OpenedFor::Buffer(*b)));
-    let walked = walked_regions(given, named, most, held, open, span);
+    let walk = first.into_iter().chain(named);
+    let mut walked = walked_regions(given, walk, most, held, open, span);
+    walked.ends.drain(..usize::from(first.is_some()));
     Ok((answering, walked))
 }
 
@@ -1861,35 +1880,77 @@ pub fn image_address(
     low: usize,
     read: impl Fn(u64, usize) -> Result<Vec<u32>, String>,
 ) -> Result<u64, String> {
-    let mut steps = Steps {
-        sgprs,
-        made: Vec::with_capacity(site.steps.len()),
-    };
-    for (n, step) in site.steps.iter().enumerate() {
-        let gives = match step {
-            Step::Load(load) => {
-                let placed = steps.placed(load, regions.clone(), low);
-                placed.and_then(|(at, given)| {
-                    let mut dwords = match given {
-                        0 => Vec::new(),
-                        given => read(at, given).map_err(|why| format!("{at:#x}: {why}"))?,
-                    };
-                    dwords.resize(load.count.into(), 0);
-                    Ok((dwords, false))
-                })
-            }
-            Step::Operation { name, sources, scc } => steps.operated(name, sources, *scc),
-        };
-        let gives = gives.map_err(|why| format!("step {n} of its address: {why}"))?;
-        steps.made.push(gives);
-    }
+    let steps = Steps::run(sgprs, &site.steps, regions.clone(), low, read)?;
     match steps.placed(&site.load, regions, low)? {
         (at, given) if given == usize::from(site.load.count) => Ok(at),
         _ => Err("its load runs past its buffer's bound".to_string()),
     }
 }
 
-/// What the steps of a T#'s address are worked out from ([`image_address`]).
+/// The title address of the buffer a draw's vertices store to, whose V# has
+/// its base from `site` (docs/shader-draw-form.md §12.4 step 130), and where
+/// every loaded dword lies that its low half rests on: among them each
+/// descriptor it may come from, both of a select's, and each of a buffer one
+/// was read through. Or why there is none: worked out as [`image_address`]
+/// does, or it may come from a descriptor the host made read only, through
+/// which a dispatch's stores are refused too
+/// ([`Unresolved::ComputeStoreReadOnly`]).
+pub fn written_base(
+    sgprs: &[(u8, u32)],
+    site: &BufferSite,
+    regions: impl Iterator<Item = (u64, u64)> + Clone,
+    low: usize,
+    read: impl Fn(u64, usize) -> Result<Vec<u32>, String>,
+) -> Result<(u64, Vec<u64>), String> {
+    let steps = Steps::run(sgprs, &site.steps, regions.clone(), low, &read)?;
+    let [first, high] = site.base;
+    let base =
+        u64::from(steps.held(first)?) | u64::from(steps.held(high)? & BASE_HIGH) << u32::BITS;
+    // Each word it rests on, and whether as a part of it or only of the
+    // address one was loaded from, whose buffer is rightly read only.
+    let mut words = vec![(first, true)];
+    let mut from = Vec::new();
+    let mut n = 0;
+    while let Some(&(word, part)) = words.get(n) {
+        n += 1;
+        let Word::Of(step, dword) = word else {
+            continue;
+        };
+        let (more, part) = match &site.steps[usize::from(step)] {
+            Step::Operation { sources, .. } => (sources.concat(), part),
+            Step::Load(load) => {
+                let (at, given) = steps.placed(load, regions.clone(), low)?;
+                if usize::from(dword) < given {
+                    let at = at + u64::from(dword) * DWORD_BYTES;
+                    // Fewer dwords than a descriptor's hold no view the host
+                    // made.
+                    let held = read(at, DESCRIPTOR_DWORDS).ok();
+                    let held = held.and_then(|dwords| dwords.try_into().ok());
+                    let view =
+                        held.and_then(|held| BufferView::from_descriptor(&descriptor_bytes(held)));
+                    if part && view.is_some_and(|view| !view.writable) {
+                        return Err(format!("the view at {at:#x} is read only"));
+                    }
+                    from.push(at);
+                }
+                let address = match load.base {
+                    LoadBase::Pointer(words) => words.to_vec(),
+                    LoadBase::Descriptor(words) => words.to_vec(),
+                };
+                (address, false)
+            }
+        };
+        for word in more {
+            if !words.contains(&(word, part)) {
+                words.push((word, part));
+            }
+        }
+    }
+    Ok((base, from))
+}
+
+/// What the steps of a T#'s address are worked out from ([`image_address`]),
+/// or a V#'s base ([`written_base`]).
 struct Steps<'a> {
     /// The launch SGPRs.
     sgprs: &'a [(u8, u32)],
@@ -1897,7 +1958,40 @@ struct Steps<'a> {
     made: Vec<(Vec<u32>, bool)>,
 }
 
-impl Steps<'_> {
+impl<'a> Steps<'a> {
+    /// What each of `steps` gives, run in order, as [`image_address`] says.
+    fn run(
+        sgprs: &'a [(u8, u32)],
+        steps: &[Step],
+        regions: impl Iterator<Item = (u64, u64)> + Clone,
+        low: usize,
+        read: impl Fn(u64, usize) -> Result<Vec<u32>, String>,
+    ) -> Result<Self, String> {
+        let mut ran = Steps {
+            sgprs,
+            made: Vec::with_capacity(steps.len()),
+        };
+        for (n, step) in steps.iter().enumerate() {
+            let gives = match step {
+                Step::Load(load) => {
+                    let placed = ran.placed(load, regions.clone(), low);
+                    placed.and_then(|(at, given)| {
+                        let mut dwords = match given {
+                            0 => Vec::new(),
+                            given => read(at, given).map_err(|why| format!("{at:#x}: {why}"))?,
+                        };
+                        dwords.resize(load.count.into(), 0);
+                        Ok((dwords, false))
+                    })
+                }
+                Step::Operation { name, sources, scc } => ran.operated(name, sources, *scc),
+            };
+            let gives = gives.map_err(|why| format!("step {n} of its address: {why}"))?;
+            ran.made.push(gives);
+        }
+        Ok(ran)
+    }
+
     /// What `word` holds.
     fn held(&self, word: Word) -> Result<u32, String> {
         Ok(match word {
@@ -2989,6 +3083,131 @@ mod tests {
         refused(at, "step 0 of its address: 0x200001000: past");
     }
 
+    #[test]
+    fn what_a_vertex_stores_to_starts_where_its_descriptor_says() {
+        // The descriptor in the second slot of the table at s4, whose V#
+        // has a stride beside its base's high half.
+        let mut dwords = vec![0; 8];
+        dwords.extend([0x3456_7000, 0x0004_0013, 0x40, 0]);
+        dwords.extend([0; 4]);
+        let title = Title::of(BASE, dwords);
+        let load = Load {
+            base: LoadBase::Pointer([Word::Launch(4), NONE]),
+            offset: 0x20,
+            register: NONE,
+            count: 4,
+        };
+        let sgprs = [(4, 0x1000), (8, 0x9000), (9, 0x0008_0007)];
+        let base_in = |title: &Title, steps: &[Step], base| {
+            let read = |at: u64, count: usize| {
+                let from = (at - BASE) as usize / 4;
+                let dwords = title.dwords.get(from..from + count);
+                dwords.map(<[u32]>::to_vec).ok_or("past it".to_string())
+            };
+            let steps = steps.into();
+            let site = BufferSite { steps, base };
+            written_base(&sgprs, &site, iter::once((BASE, LEN)), 1, read)
+        };
+        let base = |steps: &[Step], base| base_in(&title, steps, base);
+        let of = |step, dword| [Word::Of(step, dword), Word::Of(step, dword + 1)];
+        let loaded = Ok((0x13_3456_7000, vec![BASE + 0x20]));
+        assert_eq!(base(&[Step::Load(load)], of(0, 0)), loaded);
+        // Of a load that starts a descriptor before it.
+        let both = Load {
+            offset: 0,
+            count: 16,
+            ..load
+        };
+        assert_eq!(base(&[Step::Load(both)], of(0, 8)), loaded);
+        // Of one of two descriptors, and by an operation on one: every
+        // descriptor that may have given it is named.
+        let none = Load { offset: 0, ..load };
+        let picked = Step::Operation {
+            name: "s_cselect_b32",
+            sources: [[Word::Of(0, 0), NONE], [Word::Of(1, 0), NONE]],
+            scc: Word::Constant(1),
+        };
+        let more = operation("s_add_u32", [Word::Of(2, 0), Word::Constant(0x10)]);
+        let steps = [Step::Load(load), Step::Load(none), picked, more];
+        let either = Ok((0x13_3456_7010, vec![BASE + 0x20, BASE]));
+        assert_eq!(base(&steps, [Word::Of(3, 0), Word::Of(0, 1)]), either);
+        // Read only, it may not be written through, by an operation either.
+        let shared = BufferView {
+            address: 0x13_3456_7000,
+            elements: 0x10,
+            stride: 4,
+            format_code: 0,
+            writable: false,
+        };
+        let shared = shared.descriptor();
+        let shared = shared.chunks_exact(4);
+        let shared = shared.map(|d| u32::from_le_bytes(d.try_into().unwrap()));
+        let shared = Title::of(BASE, [0; 8].into_iter().chain(shared).collect());
+        refused(
+            base_in(&shared, &steps, [Word::Of(3, 0), Word::Of(0, 1)]),
+            "the view at 0x200001020 is read only",
+        );
+        // Loaded through the descriptor beside it, as from a constant
+        // buffer: that one is named too, by each dword, and may be read only.
+        let inner = Load {
+            base: LoadBase::Descriptor([0, 1, 2, 3].map(|n| Word::Of(0, n))),
+            offset: 0,
+            ..load
+        };
+        let constants = BufferView {
+            address: BASE,
+            elements: 0x10,
+            stride: 16,
+            format_code: 0,
+            writable: false,
+        };
+        let constants = constants.descriptor();
+        let constants = constants.chunks_exact(4);
+        let constants = constants.map(|d| u32::from_le_bytes(d.try_into().unwrap()));
+        let first = [0x3456_7000, 0x0004_0013, 0x40, 0, 0, 0, 0, 0];
+        let through = Title::of(BASE, first.into_iter().chain(constants).collect());
+        let steps = [Step::Load(load), Step::Load(inner)];
+        let named = [0, 0x20, 0x24, 0x28, 0x2c].map(|at| BASE + at).to_vec();
+        let named = Ok((0x13_3456_7000, named));
+        assert_eq!(base_in(&through, &steps, of(1, 0)), named);
+        // A view the host made names its buffer when it may be written.
+        for writable in [true, false] {
+            let view = BufferView {
+                address: 0x13_3456_7000,
+                elements: 0x10,
+                stride: 4,
+                format_code: 0,
+                writable,
+            };
+            let record = view.descriptor();
+            let record = record
+                .chunks_exact(4)
+                .map(|d| u32::from_le_bytes(d.try_into().unwrap()));
+            let title = Title::of(BASE, [0; 8].into_iter().chain(record).collect());
+            let held = base_in(&title, &[Step::Load(load)], of(0, 0));
+            let why = "the view at 0x200001020 is read only".to_string();
+            assert_eq!(held, if writable { loaded.clone() } else { Err(why) });
+        }
+        // One the program made of its launch's SGPRs lies in no descriptor.
+        let launched = [Word::Launch(8), Word::Launch(9)];
+        assert_eq!(base(&[], launched), Ok((0x7_0000_9000, vec![])));
+        let add = operation("s_add_u32", [Word::Launch(8), Word::Constant(0x40)]);
+        let made = [Word::Of(0, 0), Word::Launch(9)];
+        assert_eq!(base(&[add], made), Ok((0x7_0000_9040, vec![])));
+        // Nor one a load past its buffer's bound gives, which is 0.
+        let bounded = [Word::Launch(4), Word::Constant(2), Word::Constant(8), NONE];
+        let past = Load {
+            base: LoadBase::Descriptor(bounded),
+            ..load
+        };
+        assert_eq!(base(&[Step::Load(past)], of(0, 0)), Ok((0, vec![])));
+        // What the launch does not give names none.
+        refused(
+            base(&[], [Word::Launch(8), Word::Launch(3)]),
+            "the launch gives no s3",
+        );
+    }
+
     fn facts(targets: Vec<u32>, depth: u32) -> DrawFacts {
         DrawFacts {
             targets,
@@ -3005,6 +3224,7 @@ mod tests {
             blend: OPAQUE.blend,
             wave_dwords: None,
             wide_slots: None,
+            written: None,
         }
     }
 
@@ -3285,6 +3505,7 @@ mod tests {
             interpolates: true,
             images: [&[], std::slice::from_ref(&image)],
             table_slots: [&[(1, 2)], &[]],
+            written: None,
             mesh: Some(crate::MeshPipeline {
                 waves: &vertex,
                 wave_dwords: 7,
@@ -3307,6 +3528,7 @@ mod tests {
                 blend: OPAQUE.blend,
                 wave_dwords: Some(7),
                 wide_slots: Some(Arc::new([vec![(1, 2)], Vec::new()])),
+                written: None,
             }
         );
         // A plain draw is given a list when a stage names slots, which are
@@ -3330,6 +3552,19 @@ mod tests {
         assert_eq!(of([&[], &[]], None), None, "a narrow draw");
         // A mesh draw's waves read a list whatever they name.
         assert_eq!(of([&[], &[]], pipeline.mesh), Some(vec![Vec::new(); 2]));
+        // So do those of a draw whose vertices store.
+        let written = BufferSite {
+            steps: Arc::new([]),
+            base: [Word::Launch(8), Word::Launch(9)],
+        };
+        let storing = DrawFacts::of(&DrawPipeline {
+            table_slots: [&[], &[]],
+            written: Some(&written),
+            mesh: None,
+            ..pipeline
+        });
+        assert_eq!(storing.wide_slots, Some(Arc::default()));
+        assert_eq!(storing.written, Some(written));
         let mut state = OPAQUE;
         state.blend.targets[1].write_mask = 0;
         let partial = DrawPipeline {
@@ -5932,9 +6167,19 @@ mod tests {
         buffers: &[SlotBuffer],
         commits: &[(u64, u64)],
     ) -> WideResult {
+        wide_stored(given, None, buffers, commits)
+    }
+
+    /// [`wide_given`] for a draw whose vertices store from `written` on.
+    fn wide_stored(
+        given: Vec<GivenRegion<(u64, u64)>>,
+        written: Option<u64>,
+        buffers: &[SlotBuffer],
+        commits: &[(u64, u64)],
+    ) -> WideResult {
         named_buffer_regions(
             given,
-            buffers,
+            (written, buffers),
             COMPUTE_MOST,
             |at| open_in(commits, at).is_ok(),
             |at| open_in(commits, at),
@@ -6102,6 +6347,34 @@ mod tests {
         let mut ends = [WalkEnd::Whole; 5];
         ends[4] = WalkEnd::Full(commits[4].0);
         assert_eq!(walk.ends, ends, "the last buffer yields");
+    }
+
+    #[test]
+    fn the_region_a_draws_vertices_store_to_comes_before_its_named_buffers() {
+        // Four regions are left for the buffers' five commits and that one.
+        let given = || heaped(&[table_at(1, HEAPED[3].0)], &HEAPED).unwrap();
+        let commits: Vec<_> = (0x20..0x26).map(far_region).collect();
+        let buffers: Vec<_> = (0..5)
+            .zip(&commits)
+            .map(|(slot, commit)| title_buffer(0, slot, commit.0, 0x10))
+            .collect();
+        let stored = |at| wide_stored(given(), Some(at), &buffers, &commits).unwrap();
+        let (low, walk) = stored(commits[5].0 + 0x40);
+        assert_eq!((low, walk.given.len()), (4, COMPUTE_MOST));
+        let first = &walk.given[4];
+        assert_eq!(
+            (first.region, first.opened_for),
+            (commits[5], OpenedFor::Written)
+        );
+        // An end for each named buffer and none for it.
+        let mut ends = [WalkEnd::Whole; 5];
+        (ends[3], ends[4]) = (WalkEnd::Full(commits[3].0), WalkEnd::Full(commits[4].0));
+        assert_eq!(walk.ends, ends);
+        // In a commit given already, or in none, it takes no region.
+        let plain = wide_given(given(), &buffers, &commits).unwrap();
+        for at in [HEAPED[3].0 + 0x80, 0, 0x77_0000_0000] {
+            assert_eq!(stored(at), plain, "{at:#x}");
+        }
     }
 
     #[test]

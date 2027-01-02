@@ -11,7 +11,7 @@
 use anaconda_pipeline::launch::{Launch, LaunchRefusal, StageMap};
 use anaconda_pipeline::Carried;
 use anaconda_wave::compute::GroupForm;
-use anaconda_wave::image::ImageUse;
+use anaconda_wave::image::{BufferSite, ImageUse};
 use list::indirect::WrittenCounts;
 use list::resolve::FetchFacts;
 use std::collections::BTreeMap;
@@ -932,6 +932,12 @@ pub struct DrawPipeline<'a> {
     /// what a draw's entries are given regions for (docs/shader-draw-form.md
     /// §12.4 steps 86 and 93, `list::resolve::table_buffers`).
     pub table_slots: [&'a [(u8, u16)]; 2],
+    /// Where the V# of the buffer the vertex entry stores to has its base
+    /// from (`anaconda_shader::container::DrawEntry::written`,
+    /// docs/shader-draw-form.md §12.4 step 130), `None` for one that stores
+    /// nothing: that entry is wide, and is told which of its regions holds
+    /// the buffer.
+    pub written: Option<&'a BufferSite>,
     /// For a mesh pipeline (docs/shader-draw-form.md §12.3), the compute
     /// pass that runs its waves before `vertex`, its assembly entry, draws
     /// them; `None` for every other.
@@ -944,7 +950,8 @@ impl DrawPipeline<'_> {
     /// pipeline's always, as its waves are, and every other's when an entry
     /// is wide.
     pub fn wide(&self) -> bool {
-        self.mesh.is_some() || self.table_slots.iter().any(|slots| !slots.is_empty())
+        let named = self.table_slots.iter().any(|slots| !slots.is_empty());
+        self.mesh.is_some() || named || self.written.is_some()
     }
 }
 
@@ -1055,6 +1062,15 @@ pub trait Descriptions: Send + Sync {
     /// is none.
     fn compute(&self, program: usize) -> Result<ComputeLowering, String> {
         Err(format!("no compute program {program}"))
+    }
+
+    /// Whether the last view the title made, or copied, into the descriptor
+    /// at title address `descriptor` is one the host did not serve, so the
+    /// bytes there name another (docs/shader-draw-form.md §12.4 step 130).
+    /// By default none is.
+    fn unserved(&self, descriptor: u64) -> bool {
+        let _ = descriptor;
+        false
     }
 }
 

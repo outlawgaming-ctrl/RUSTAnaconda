@@ -41,8 +41,8 @@
 
 use crate::input::{self, Fetch, InputRecord, InputRefusal, SignatureElement};
 use crate::{
-    ColourTarget, DrawError, ImageUse, LaneLaunch, Launch, Linkage, Lowered, PixelLaunch, Setup,
-    Stop, PARAMETERS_OUT,
+    BufferSite, ColourTarget, DrawError, ImageUse, LaneLaunch, Launch, Linkage, Lowered,
+    PixelLaunch, Setup, Stop, PARAMETERS_OUT,
 };
 use anaconda_pipeline::dxbc::{self, PartError, DXBC_TAG};
 use anaconda_pipeline::launch::{self as sgprs, LaunchRefusal, SourceKind, StageMap};
@@ -52,6 +52,7 @@ use anaconda_rdna::Wave;
 use anaconda_wave::compute::GroupForm;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::launch::QUAD_NOT_READ;
+use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::{Error, VGPRS};
 use std::fmt::{self, Write};
 use std::ops::Range;
@@ -440,6 +441,15 @@ impl Evidence {
                 Err(why) => (Err(why), Vec::new()),
             },
             _ => (launch, Vec::new()),
+        }
+    }
+
+    /// [`Evidence::lane_launch`] of a vertex's lane that stores, whose entry is
+    /// wide whatever its rows name.
+    fn storing_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
+        match self.table_slots() {
+            Ok(slots) => (self.launch_sgprs(), slots),
+            Err(why) => (Err(why), Vec::new()),
         }
     }
 
@@ -1000,7 +1010,8 @@ pub struct DrawEntry {
     /// entry is always wide; a vertex or pixel entry is
     /// ([`LaneLaunch::wide`](crate::LaneLaunch::wide)) when its rows name
     /// the table of a root parameter other than 0 or the view heap (step
-    /// 104), and holds none here when they do not.
+    /// 104), and holds none here when they do not; or when it stores
+    /// ([`DrawEntry::written`]), whatever they name.
     pub table_slots: Vec<(u8, u16)>,
     /// What a pixel entry takes from a setup geometry entry
     /// ([`Lowered::setup`]): `None` when it reads no I, J, P10 or P20, so
@@ -1020,6 +1031,13 @@ pub struct DrawEntry {
     /// The images the entry names ([`Lowered::images`]); a mesh shader's
     /// compute entry reads them, not its assembly entry.
     pub images: Vec<ImageUse>,
+    /// The buffer a vertex entry stores to ([`Lowered::written`],
+    /// docs/shader-draw-form.md §12.4 step 130): the entry is then wide, and
+    /// its launch block ends with the region that holds the buffer
+    /// ([`crate::give_written`]). Or why an entry whose program has a store
+    /// of whole dwords stops there; `None` for one with none: a typed store,
+    /// an atomic and an image write are named by the entry's stops alone.
+    pub written: Option<Result<BufferSite, String>>,
     /// The bound render targets a pixel entry does not draw to
     /// ([`ConsoleShader::unwritten`]): the host pipeline must mask their
     /// writes. None for a vertex entry.
@@ -1149,18 +1167,49 @@ pub fn vertex_entry(
                 vgprs: evidence.vgprs_given(),
                 ..LaneLaunch::default()
             };
-            let (lowered, fetch) =
-                vertex_lowering(&shader.program, &inputs, layout, limits.vertex, launch);
-            Ok(((lane, fetch), lowered))
+            let lower =
+                |launch| vertex_lowering(&shader.program, &inputs, layout, limits.vertex, launch);
+            let (lowered, fetch) = lower(launch);
+            let read_only = |stop: &Stop| {
+                let Stop::Program(Error::Refused { refusal, .. }) = stop else {
+                    return false;
+                };
+                *refusal == READ_ONLY
+            };
+            if !lowered.stops().iter().any(read_only) {
+                return Ok(((lane, fetch, None), lowered));
+            }
+            // A store stops every lane of a wave lowered to read alone.
+            // Lowered again to store, the program is given more regions, so
+            // that form is taken only when the host can say which it writes.
+            let (storing, storing_fetch) = lower(LaneLaunch {
+                wide: true,
+                stores: true,
+                ..launch
+            });
+            let written = match (storing.written().cloned(), &storing_fetch) {
+                (None, Some(Err(why))) => {
+                    Some(Err(format!("its fetch is refused: {}", why.name())))
+                }
+                (written, _) => written,
+            };
+            Ok(match written {
+                Some(Ok(_)) => ((evidence.storing_launch(), storing_fetch, written), storing),
+                _ => ((lane, fetch, written), lowered),
+            })
         });
     // The pixel takes in what the vertex hands on (`Linkage::handed_on`).
     let handed_on = vertex.as_ref().ok().map(|(_, lowered)| lowered.handed_on());
-    let vertex = vertex.and_then(|((lane, fetch), lowered)| {
+    let vertex = vertex.and_then(|((lane, fetch, written), lowered)| {
         let launch = Launch {
             vertex_index: Some(VERTEX_INDEX),
         };
         let made = entry(lowered.vertex(&launch), &lowered, lane);
-        made.map(|made| DrawEntry { fetch, ..made })
+        made.map(|made| DrawEntry {
+            fetch,
+            written,
+            ..made
+        })
     });
     (vertex, handed_on)
 }
@@ -1184,6 +1233,7 @@ pub const PIXEL_LAUNCH: LaneLaunch = LaneLaunch {
     pixel_quads: true,
     barycentrics: Some(0),
     wide: false,
+    stores: false,
     vgprs: VGPRS,
 };
 
@@ -2009,6 +2059,7 @@ fn entry(
         wave: Wave::Wave64,
         fetch: None,
         images: lowered.images().to_vec(),
+        written: None,
         unwritten: Vec::new(),
         mesh: None,
     })
@@ -2024,9 +2075,10 @@ pub fn draw_line(
 ) -> String {
     let said = |entry: Result<&DrawEntry, &String>| match entry {
         Ok(entry) => format!(
-            "made ({}{}{})",
+            "made ({}{}{}{})",
             stops_said(&entry.stops),
             fetch_said(&entry.fetch),
+            written_said(&entry.written),
             wave_said(entry.wave)
         ),
         Err(why) => why.clone(),
@@ -2054,6 +2106,16 @@ fn fetch_said(fetch: &Option<Result<Fetch, InputRefusal>>) -> String {
         None => String::new(),
         Some(Ok(_)) => "; fetches".to_string(),
         Some(Err(why)) => format!("; fetch refused: {}", why.name()),
+    }
+}
+
+/// What a vertex entry stores to, as [`draw_line`] says it: nothing when its
+/// program has no store of whole dwords.
+fn written_said(written: &Option<Result<BufferSite, String>>) -> String {
+    match written {
+        None => String::new(),
+        Some(Ok(_)) => "; stores".to_string(),
+        Some(Err(why)) => format!("; store not followed: {why}"),
     }
 }
 

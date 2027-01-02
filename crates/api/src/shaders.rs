@@ -1333,6 +1333,7 @@ fn draw_pipeline<'a>(
             &vertex.table_slots,
             pixel.as_ref().map_or(&[], |p| &p.table_slots),
         ],
+        written: vertex.written.as_ref().and_then(|site| site.as_ref().ok()),
         mesh: vertex
             .mesh
             .as_ref()
@@ -1429,6 +1430,10 @@ impl Descriptions for Described {
             code_bytes: code.bytes().len(),
             lower: Box::new(move || lowered_program(program, code.bytes())),
         })
+    }
+
+    fn unserved(&self, descriptor: u64) -> bool {
+        crate::device::write_targets().unserved(descriptor)
     }
 }
 
@@ -3186,6 +3191,37 @@ pub(crate) mod tests {
         let sampling = entries(Held::new(reading), Some(Held::new(sampling)));
         let pipeline = draw_pipeline(&sampling, None, &triangles, &carried, None, &no_names);
         assert_eq!(pipeline.images, [&[read], &[sampled]]);
+        // And where its vertices' V# has its base from, when it has a place.
+        let launch = anaconda_shader::LaneLaunch {
+            stores: true,
+            wide: true,
+            ..Default::default()
+        };
+        // buffer_store_dword v0, v0, s[0:3], 0 idxen
+        let stores = [0xe070_2000, 0x8000_0000, 0xbf81_0000];
+        let stores = anaconda_shader::lower_lane_with(&stores, 1, launch);
+        let site = stores.written().expect("a store");
+        assert!(site.is_ok());
+        for written in [None, Some(site), Some(&Err("no place".to_string()))] {
+            let written = written.cloned();
+            let mut storing = entry(None);
+            storing.written = written.clone();
+            let storing = entries(Held::new(storing), Some(Held::new(entry(None))));
+            let pipeline = draw_pipeline(&storing, None, &triangles, &carried, None, &no_names);
+            assert_eq!(pipeline.written.cloned(), written.and_then(Result::ok));
+            assert_eq!(pipeline.wide(), pipeline.written.is_some());
+        }
+    }
+
+    #[test]
+    fn a_description_says_whether_the_host_served_a_descriptors_last_view() {
+        // A descriptor no other test names.
+        let at = 0x6fed_cba0_0040;
+        assert!(!Described.unserved(at));
+        for served in [false, true] {
+            crate::device::write_targets().view_created(at, served);
+            assert_eq!(Described.unserved(at), !served);
+        }
     }
 
     /// [`described_stream`] of the depth format `depth` under a rectangle
@@ -3567,6 +3603,7 @@ pub(crate) mod tests {
             wave: anaconda_shader::Wave::Wave64,
             fetch: None,
             images: Vec::new(),
+            written: None,
             unwritten: Vec::new(),
             mesh: waves.map(|waves| anaconda_shader::container::MeshEntry {
                 waves_hlsl: waves.to_string(),

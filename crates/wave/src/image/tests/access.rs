@@ -322,7 +322,12 @@ fn a_store_is_refused_in_a_read_only_wave_and_through_other_selects() {
     // Whatever EXEC holds: it is the wave's rule.
     read_only.exec = 0;
     assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
-    assert_eq!(Wave64::refusal(&decoded(STORE)), Some(store::READ_ONLY));
+    // A vertex's wave that stores to buffers writes no image either.
+    read_only.stores = true;
+    assert_eq!(refusal(run(&mut read_only, STORE)), store::READ_ONLY);
+    for refusal in [Wave64::refusal, Wave64::vertex_refusal] {
+        assert_eq!(refusal(&decoded(STORE)), Some(store::READ_ONLY));
+    }
     assert_eq!(Wave64::writable_refusal(&decoded(STORE)), None);
 
     for sel in [[6, 5, 4, 7], [4, 5, 6, 1], [4, 4, 4, 4]] {

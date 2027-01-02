@@ -66,9 +66,10 @@
 //! C6), and counted [`Executed::draws_mesh_indirect_assumed`]. Whether
 //! the bytes may be read is [`super::indirect::Written`]'s rule, which
 //! replay keeps from the buffer barrier records and the dispatches it
-//! makes or refuses ([`Stale`]): a buffer the CPU writes is read at once,
-//! a fresh one once the host's work so far has run
-//! ([`Executed::indirect_flushes`]). A count of 0 is nothing to draw
+//! makes or refuses ([`Stale`]): a buffer the CPU writes is read at once
+//! (but once the work has run that a made draw's vertices may have stored
+//! it in, which the host alone knows, step 130), a fresh one once the host's
+//! work so far has run ([`Executed::indirect_flushes`]). A count of 0 is nothing to draw
 //! ([`Executed::indirect_empty`]), shown to the host
 //! ([`Host::empty_indirect`]); one from a buffer the CPU writes counts as
 //! assumed ([`Executed::mesh_indirect_empty_assumed`]), since nothing
@@ -715,6 +716,10 @@ pub struct Executed {
     /// (`Hatch::PixelStoreDepthAssumed`, docs/shader-draw-form.md §12.4
     /// step 124).
     pub draws_store_depth_assumed: u64,
+    /// Made draws whose vertex entry was given a region of title memory to
+    /// write (`Hatch::VertexStoreAssumed`, docs/shader-draw-form.md §12.4
+    /// step 130).
+    pub draws_vertex_store_assumed: u64,
     /// Made mesh draws, whose waves are launched by assumed launch facts
     /// (`Hatch::MeshLaunchAssumed`, docs/shader-draw-form.md §12.4 step 4).
     pub draws_mesh_launch_assumed: u64,
@@ -792,7 +797,8 @@ pub struct Executed {
     /// 28). Kept after a host failure: the skip happened.
     pub group_shared_skipped: u64,
     /// Times the host submitted its work so far and waited for it to run,
-    /// so a fresh indirect argument could be read on the CPU
+    /// so an indirect argument that work may have written could be read on
+    /// the CPU
     /// (`Hatch::IndirectFlush`, compute replay plan C6). Counted after a
     /// host failure too: the wait happened.
     pub indirect_flushes: u64,
@@ -936,6 +942,7 @@ impl Executed {
                 self.draws_loaded += u64::from(made.loaded);
                 self.draws_footprint_assumed += u64::from(made.footprint_assumed);
                 self.draws_store_depth_assumed += u64::from(made.store_depth_assumed);
+                self.draws_vertex_store_assumed += u64::from(made.vertex_store_assumed);
                 self.draws_mesh_launch_assumed += u64::from(made.mesh_launch_assumed);
                 self.draws_mesh_indirect_assumed += u64::from(made.mesh_indirect_assumed);
             }
@@ -1000,6 +1007,7 @@ impl Executed {
         self.draws_loaded = 0;
         self.draws_footprint_assumed = 0;
         self.draws_store_depth_assumed = 0;
+        self.draws_vertex_store_assumed = 0;
         self.draws_mesh_launch_assumed = 0;
         self.draws_mesh_indirect_assumed = 0;
         self.dispatches_indirect_assumed = 0;
@@ -1339,6 +1347,9 @@ pub struct Made {
     /// Whether its pixel entry stores to an image under a depth or stencil
     /// test that may reject its pixel (`Hatch::PixelStoreDepthAssumed`).
     pub store_depth_assumed: bool,
+    /// Whether its vertex entry was given a region of title memory to write
+    /// (`Hatch::VertexStoreAssumed`).
+    pub vertex_store_assumed: bool,
     /// Whether it is a mesh draw, whose waves are launched by assumed
     /// launch facts (`Hatch::MeshLaunchAssumed`).
     pub mesh_launch_assumed: bool,
@@ -1839,7 +1850,9 @@ pub trait Host {
     fn staled_every_open(&mut self, _program: Option<usize>, _why: Unresolved) {}
     /// Reads the three u32 group counts at title address `at`, on the
     /// CPU: when `after_work`, only once the work it made so far has run
-    /// (compute replay plan C6). By default it reads nothing and refuses
+    /// (compute replay plan C6), and whatever `after_work` says, once a draw
+    /// has run whose vertices may have stored there, as replay does not
+    /// follow those ([`Made::vertex_store_assumed`]). By default it reads nothing and refuses
     /// as [`Unresolved::Host`].
     fn read_argument(&mut self, _at: u64, _after_work: bool) -> Result<ArgumentRead, Unresolved> {
         Err(Unresolved::Host)
@@ -2042,7 +2055,7 @@ pub fn replay(lists: &[&Recording], host: &mut dyn Host, stale: &mut Stale) -> E
                     }
                 }
                 // It stales nothing, as a refused direct draw does not:
-                // replay follows the buffer writes of dispatches only.
+                // what its vertices would have stored is not known here.
                 Command::DrawIndirect { .. } => {
                     executed.draws_refused.add(Unresolved::DrawIndirect)
                 }
@@ -2617,7 +2630,7 @@ fn indirect_counts(
             }
         }
         let counts = read.counts.ok_or(names.not_read)?;
-        *seen = Some((argument.at, counts, after_work));
+        *seen = Some((argument.at, counts, after_work || read.waited));
         // The read goes ahead, past a writer replay did not make.
         executed.partial_writer_reads += u64::from(freshness == Freshness::Partial);
         executed.unseen_past_unknown_reads += u64::from(written.unseen_past_unknown(&argument));
@@ -2640,8 +2653,10 @@ fn indirect_counts(
 
 /// Counts in `executed` one indirect dispatch of `kind` whose count at
 /// `at` read 0, and shows it to `host`. A 0 read `after_work` is the
-/// title's GPU's, as replayed; one read at once rests on the assumption
-/// that the CPU wrote it, and counts with that kind's assumed hatch.
+/// title's GPU's, as replayed; one in a buffer nothing marked GPU-written
+/// rests on the assumption that the CPU wrote it, and counts with that
+/// kind's assumed hatch, whether the host waited for a draw that stored near
+/// it or not.
 fn empty(
     kind: IndirectKind,
     at: u64,
@@ -3382,6 +3397,9 @@ mod tests {
         /// Whether each dispatch it makes stops, in order; past its end,
         /// none does.
         stop_answers: Vec<bool>,
+        /// Whether it waits before each argument it reads, as after a draw
+        /// whose vertices may have stored there.
+        stored: bool,
         /// Dispatches it made.
         made_dispatches: usize,
         /// Each indirect dispatch shown refused for its argument.
@@ -3461,7 +3479,7 @@ mod tests {
 
         fn read_argument(&mut self, at: u64, after_work: bool) -> Result<ArgumentRead, Unresolved> {
             self.reads.push((at, after_work));
-            let waited = after_work && !self.unwaited.is_empty();
+            let waited = self.stored || after_work && !self.unwaited.is_empty();
             let stopped = if waited {
                 std::mem::take(&mut self.unwaited)
             } else {
@@ -5955,6 +5973,23 @@ mod tests {
         assert_eq!(host.reads, [(MESH_AT, false)]);
         assert!(!host.mesh_reads[0].after_work);
         assert_eq!(executed.indirect_flushes, 0);
+        // But once the work has run when a draw's vertices may have stored
+        // it, which the host alone knows (§12.4 step 130): it is shown so,
+        // and a 0 there is still taken to be the CPU's, as the draw may have
+        // stored beside it alone.
+        for (counts, shown, empty) in [([6, 1, 1], &[true][..], 0), ([0, 1, 1], &[], 1)] {
+            let mut host = Fake {
+                dispatch_map: Some(stage_map(&[])),
+                stored: true,
+                ..holding(counts)
+            };
+            let executed = replay(&[&cpu], &mut host);
+            assert_eq!(host.reads, [(MESH_AT, false)]);
+            let reads = host.mesh_reads.iter().map(|read| read.after_work);
+            assert!(reads.eq(shown.iter().copied()), "{counts:?}");
+            assert_eq!(executed.indirect_flushes, 1);
+            assert_eq!(executed.mesh_indirect_empty_assumed, empty);
+        }
     }
 
     #[test]
@@ -8172,6 +8207,7 @@ mod tests {
                     loaded: true,
                     footprint_assumed: false,
                     store_depth_assumed: true,
+                    vertex_store_assumed: false,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -8185,6 +8221,7 @@ mod tests {
                     loaded: false,
                     footprint_assumed: true,
                     store_depth_assumed: false,
+                    vertex_store_assumed: true,
                     mesh_launch_assumed: false,
                     mesh_indirect_assumed: false,
                 }),
@@ -8204,6 +8241,7 @@ mod tests {
             (1, 1)
         );
         assert_eq!(executed.draws_store_depth_assumed, 1);
+        assert_eq!(executed.draws_vertex_store_assumed, 1);
         assert_eq!(executed.draws_fetch_assumed, 1);
         assert_eq!(executed.draws_interpolation_assumed, 1);
         assert_eq!(executed.draws_refused.of(Unresolved::Topology), 1);
@@ -8278,6 +8316,7 @@ mod tests {
             draws_loaded: 2,
             draws_footprint_assumed: 2,
             draws_store_depth_assumed: 2,
+            draws_vertex_store_assumed: 2,
             stops_reached: 4,
             step_limits_hit: 2,
             slots_in_no_commit: 2,
@@ -8304,6 +8343,7 @@ mod tests {
                 failed.draws_loaded,
                 failed.draws_footprint_assumed,
                 failed.draws_store_depth_assumed,
+                failed.draws_vertex_store_assumed,
                 failed.stops_reached,
                 failed.step_limits_hit,
                 failed.slots_in_no_commit,
@@ -8312,7 +8352,7 @@ mod tests {
                 failed.heap_records_not_given,
                 failed.regions_learned_from_stop
             ],
-            [0; 15],
+            [0; 16],
             "nothing counted for work not shown to have run"
         );
         assert_eq!(failed.draws_refused.of(Unresolved::Host), 3);

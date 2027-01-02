@@ -336,6 +336,10 @@ pub enum Said {
     /// A draw or dispatch whose arguments were refused, and which check
     /// refused them (docs/shader-draw-form.md §12.4 step 38).
     Arguments(Subject, ArgumentsRefusal),
+    /// A description whose vertices store to a region of title memory the
+    /// draw could not be given to write (docs/shader-draw-form.md §12.4 step
+    /// 130): its first such draw only.
+    WrittenNotGiven(usize),
     /// An image a draw's or dispatch's program names and was not given
     /// (docs/shader-draw-form.md §12.4 step 87), once for each such image.
     ImageNotGiven(Subject, ImageUse),
@@ -370,6 +374,7 @@ impl fmt::Display for Said {
             Said::LearnedCommit(base) => write!(f, "learned commit {base:#x}"),
             Said::Miss(program, kind) => write!(f, "miss {program} {kind:?}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
+            Said::WrittenNotGiven(description) => write!(f, "written region {description}"),
             Said::ImageNotGiven(subject, image) => write!(f, "{subject}: {image:?} not given"),
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }

@@ -42,10 +42,10 @@
 //!   ([`Unresolved::Memory`], [`table_shadowed`], logged once a
 //!   description): the wave would read the first region's dword instead.
 //! - A draw with a wide entry (`DrawFacts::wide_slots`: every mesh draw,
-//!   and a draw with a vertex or pixel stage that names the table of a
-//!   root parameter other than 0 or the view heap) is given one list of
-//!   regions after those
-//!   two, up to `COMPUTE_REGIONS` in all and read only, which its wide
+//!   a draw with a vertex or pixel stage that names the table of a root
+//!   parameter other than 0 or the view heap, and one whose vertices store)
+//!   is given one list of regions after those two, up to `COMPUTE_REGIONS`
+//!   in all, read only but for the one its vertices store to, which its wide
 //!   entries read and its others the first two of
 //!   ([`DrawResolver::given_regions`], docs/shader-draw-form.md §12.4 steps
 //!   86, 93 and 104): the view heap's when its launch names the heap
@@ -57,7 +57,12 @@
 //!   held commit is refused as a dispatch's, any other is given the held
 //!   commits its span runs through, and one not given to its end is counted
 //!   and not refused, unless it is based below 4 GiB and a region given for
-//!   another address would answer it.
+//!   another address would answer it. Before those comes the commit a vertex
+//!   entry stores to (`DrawFacts::written`, step 130), found by its V# as an
+//!   image by its T# ([`written_base`]): its entry reads and writes it
+//!   through a buffer of its own ([`WrittenRegion`]), and the draw counts
+//!   `Hatch::VertexStoreAssumed`. Not given, logged once a description with
+//!   why, it stops only the lanes that reach the store.
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
 //!   F3), logged once a description with both input layouts. A draw whose
@@ -147,7 +152,8 @@ use super::context::GpuContext;
 use super::draw::{host_format, ComputeFacts, DrawPipelines};
 use super::loaded::{LoadedTextures, HELD_BYTES_MOST, STAGING_BYTES};
 use super::replay::{
-    self, Arguments, ComputeArguments, HeapRecordCounts, MeshArguments, MeshPass, Pipeline, Resolve,
+    self, Arguments, ComputeArguments, HeapRecordCounts, MeshArguments, MeshPass, Pipeline,
+    Resolve, WrittenRegion,
 };
 use super::title_memory::{self, writable_first, Opened, SharedHeld, Use};
 use crate::compile_queue::Tier;
@@ -182,9 +188,9 @@ use anaconda_memory::list::resolve::{
     probe_line, region_refusal, regions_line, regions_wanted, regions_wanted_line,
     resource_description, stops_reached, straddling_line, table_address, table_buffers,
     table_regions, table_shadowed, target_refusal, vertex_line, wanted_addresses, wants_wider,
-    waves_bytes, with_non_buffer_slots, without_unheld, DescriptorRefusal, DrawFacts, GivenRegion,
-    HeapBuffer, NamedTable, OpenedFor, PieceWork, ProbedImage, RegionsRefusal, SlotBuffer,
-    StageSlots, StopsRead, WalkEnd, WalkedRegions, WantedFor, COMPUTE_GROUPS_PER_PASS,
+    waves_bytes, with_non_buffer_slots, without_unheld, written_base, DescriptorRefusal, DrawFacts,
+    GivenRegion, HeapBuffer, NamedTable, OpenedFor, PieceWork, ProbedImage, RegionsRefusal,
+    SlotBuffer, StageSlots, StopsRead, WalkEnd, WalkedRegions, WantedFor, COMPUTE_GROUPS_PER_PASS,
     MESH_GROUPS_PER_PASS,
 };
 use anaconda_memory::list::shader_view::{
@@ -201,9 +207,9 @@ use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::{if_free, Descriptions, StageTime};
 use anaconda_pipeline::launch::{Launch, SourceKind};
 use anaconda_shader::{
-    compute_pass_launches, draw_launch, give_images, images_read, wide_draw_launch, ImageSite,
-    ImageUse, Region, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, IMAGES_READ,
-    IMAGES_STORED, MISS_DWORDS,
+    compute_pass_launches, draw_launch, give_images, give_written, images_read, wide_draw_launch,
+    BufferSite, ImageSite, ImageUse, Region, COMPUTE_LEARNED, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
 };
 use anaconda_texture::Description;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -398,6 +404,9 @@ struct WideGiven {
     low: usize,
     /// The buffers the tables' named slots hold.
     buffers: Vec<SlotBuffer>,
+    /// The region the draw's vertices store to, and its place among the
+    /// regions.
+    written: Option<(usize, WrittenRegion)>,
 }
 
 /// The first real resolver: it shares the heaps' regions and draw
@@ -1438,7 +1447,8 @@ impl DrawResolver {
     }
 
     /// [`DrawResolver::writable_region`] for a heap record's walk
-    /// (docs/shader-draw-form.md §12.4 step 52).
+    /// (docs/shader-draw-form.md §12.4 step 52), and for the region a draw's
+    /// vertices store to (step 130).
     fn heap_record_region(&self, at: u64) -> Result<WritableRegion, RegionRefusal> {
         let open = || self.writable_region(at);
         self.walked_region(
@@ -1541,8 +1551,8 @@ impl DrawResolver {
         eprintln!("[graphics] resolve: {line}");
     }
 
-    /// The region of title memory at `address` opened for a dispatch to
-    /// write, or why not: no region holds it, it cannot be opened, it is
+    /// The region of title memory at `address` opened for a dispatch or a
+    /// draw's vertices to write, or why not: no region holds it, it cannot be opened, it is
     /// placed without unordered access, or it is over 4 GiB.
     fn writable_region(&self, address: u64) -> Result<WritableRegion, RegionRefusal> {
         let opened = self
@@ -1550,12 +1560,12 @@ impl DrawResolver {
             .opened_at(&self.device, address, Use::Write)
             .map_err(RegionRefusal::NotOpened)?
             .ok_or(RegionRefusal::NotHeld(address))?;
-        // A dispatch binds the whole buffer from its byte 0: a region that
+        // What writes binds the whole buffer from its byte 0: a region that
         // starts inside a buffer is refused, never written at a wrong place.
         if opened.at != 0 {
             return Err(RegionRefusal::NotOpened(format!(
                 "the region at {:#x} starts at byte {:#x} of its buffer, \
-                 and a dispatch writes from byte 0 only",
+                 and one is written from byte 0 only",
                 opened.base, opened.at
             )));
         }
@@ -1644,7 +1654,9 @@ impl DrawResolver {
     /// stage's before the pixel's own: past the most regions a pixel, or
     /// its quad, stops and not a whole group. The heap's comes before any
     /// buffer's, as its SGPR holds a low half, which a large buffer commit
-    /// could serve. Refused as [`Unresolved::Memory`], said once a
+    /// could serve. The region the vertices store to, whose V# `written`
+    /// finds for waves launched with `sgprs`, comes before every other
+    /// buffer's. Refused as [`Unresolved::Memory`], said once a
     /// description and reason.
     /// Takes the held lock, then `inner`, never both.
     fn given_regions(
@@ -1652,6 +1664,7 @@ impl DrawResolver {
         draw: &Bindings,
         launch: &Launch,
         slots: &StageSlots,
+        (sgprs, written): (&[(u8, u32)], Option<&BufferSite>),
         [root, table]: [ReadRegion; 2],
     ) -> Result<WideGiven, Unresolved> {
         let refused = |why| {
@@ -1679,9 +1692,20 @@ impl DrawResolver {
             let why = TableRefusal::NotOpened(Box::new(RegionRefusal::NotOpened(why)));
             refused(table_refusal(table, why))
         })?;
+        // Before the walk opens its region to read, as a region written has
+        // no card copy to read instead ([`Use::Write`]). One given already,
+        // and the index buffer's, keep theirs for this draw, so its other
+        // stages read there what it held before: one of the two
+        // `Hatch::VertexStoreAssumed` counts.
+        let written = written.and_then(|site| {
+            let region = self.written_region(sgprs, site, &given, &buffers);
+            region
+                .inspect_err(|why| self.written_not_given(draw.description, why))
+                .ok()
+        });
         let (low, walked) = named_buffer_regions(
             given,
-            &buffers,
+            (written.as_ref().map(|region| region.base), &buffers),
             COMPUTE_REGIONS,
             |at| self.held.lock().unwrap().region_of(at).is_some(),
             |at| {
@@ -1691,11 +1715,70 @@ impl DrawResolver {
             read_span,
         )
         .map_err(|refusal| refused(regions_refusal(refusal, read_span)))?;
+        let written = written.and_then(|region| {
+            let mut given = walked.given.iter();
+            let place = given.position(|g| read_span(&g.region) == (region.base, region.len));
+            if place.is_none() {
+                let why = format!("the draw is given {COMPUTE_REGIONS} regions before it");
+                self.written_not_given(draw.description, &why);
+            }
+            place.map(|n| (n, region))
+        });
         Ok(WideGiven {
             walked,
             low,
             buffers,
+            written,
         })
+    }
+
+    /// The region of title memory a draw's vertices store to
+    /// (docs/shader-draw-form.md §12.4 step 130): the held commit in which
+    /// the buffer starts whose V# `site` finds, for waves launched with
+    /// `sgprs` and given the regions `given` and then those of `buffers`,
+    /// opened to write. Or why there is none, among them a V# in a
+    /// descriptor whose last view the host did not serve, which names
+    /// another buffer than the title's. Lanes that reach the store then
+    /// stop, counted.
+    fn written_region(
+        &self,
+        sgprs: &[(u8, u32)],
+        site: &BufferSite,
+        given: &[GivenRegion<ReadRegion>],
+        buffers: &[SlotBuffer],
+    ) -> Result<WrittenRegion, String> {
+        let named: Vec<_> = {
+            let held = self.held.lock().unwrap();
+            let at = buffers.iter().map(|buffer| buffer.view.address);
+            at.filter_map(|at| held.region_of(at)).collect()
+        };
+        // A buffer's commit answers no 32-bit address here, which at worst
+        // finds no region.
+        let spans = given.iter().map(|g| read_span(&g.region)).chain(named);
+        let read = |at, count| self.title_words(at, count).map(|(_, dwords)| dwords);
+        let (base, from) = written_base(sgprs, site, spans, given.len(), read)?;
+        let mut from = from.into_iter();
+        if let Some(at) = from.find(|&at| self.descriptions.unserved(at)) {
+            return Err(format!(
+                "the host did not serve the last view made at {at:#x}"
+            ));
+        }
+        let region = self.heap_record_region(base);
+        let region = region.map_err(|why| why.to_string())?;
+        let (base, len) = written_span(&region);
+        let buffer = self.held.lock().unwrap().writer(&self.device, base)?;
+        Ok(WrittenRegion { buffer, base, len })
+    }
+
+    /// Says `why` the vertices of a draw of `description` are given no region
+    /// to store to, the first time.
+    fn written_not_given(&self, description: usize, why: &str) {
+        let key = Said::WrittenNotGiven(description);
+        if self.inner.lock().unwrap().said.first_time(key) {
+            eprintln!(
+                "[graphics] resolve: description {description}: what its vertices store to is not given: {why}"
+            );
+        }
     }
 
     /// The vertex-0 line of `draw`, made with a pipeline of `facts`, when
@@ -1750,7 +1833,7 @@ impl DrawResolver {
     }
 }
 
-/// A region of title memory a dispatch may write
+/// A region of title memory a dispatch or a draw's vertices may write
 /// ([`DrawResolver::writable_region`]).
 #[derive(Clone)]
 struct WritableRegion {
@@ -3743,7 +3826,8 @@ impl DrawResolver {
             .as_deref()
             .map(|slots| {
                 let started = Instant::now();
-                let given = self.given_regions(draw, launch, slots, first_two);
+                let stores = (&sgprs[..], facts.written.as_ref());
+                let given = self.given_regions(draw, launch, slots, stores, first_two);
                 let took = started.elapsed();
                 self.inner.lock().unwrap().draw_regions.add(took);
                 given
@@ -3784,7 +3868,14 @@ impl DrawResolver {
         let [vertex_words, pixel_words] = [0, 1].map(|stage: usize| image_words(&images[stage]));
         // One block for a draw; one for each pass of a mesh draw.
         let mask = launch.prim_mask_sgpr;
-        let wide = |first| wide_draw_launch(&sgprs, mask, &read, low, buffer, first);
+        let written = given.as_ref().and_then(|given| given.written.as_ref());
+        let wide = |first| {
+            let mut block = wide_draw_launch(&sgprs, mask, &read, low, buffer, first);
+            if facts.written.is_some() {
+                give_written(&mut block, written.map(|&(n, _)| n));
+            }
+            block
+        };
         let mut blocks: Vec<(Vec<u32>, u32)> = match work {
             Work::Draw(_) if given.is_some() => vec![(wide(0), 0)],
             Work::Draw(_) => vec![(draw_launch(&sgprs, mask, regions, buffer), 0)],
@@ -3844,10 +3935,14 @@ impl DrawResolver {
                 walked,
                 low,
                 buffers,
+                written,
             }) = &given
             {
                 let line = regions_line(*low, buffers, walked, read_span);
                 eprintln!("[graphics] resolve: {subject}: {line}");
+                if let Some((n, _)) = written {
+                    eprintln!("[graphics] resolve: {subject}: its vertices store to region {n}");
+                }
             }
             // One line a description: what its root constants index shows
             // whether they are indexes and the heap is the base (§12.4
@@ -3949,9 +4044,10 @@ impl DrawResolver {
             store_depth_assumed: facts.store_depth_assumed,
             images: tables,
             stored,
-            slots_passed_over: given.map_or(0, |given| {
+            slots_passed_over: given.as_ref().map_or(0, |given| {
                 given.walked.ended(|end| end != WalkEnd::Whole) as u64
             }),
+            written: given.and_then(|given| Some(given.written?.1)),
         };
         Ok((arguments, waves.map(|waves| (waves, launches))))
     }

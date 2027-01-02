@@ -1710,6 +1710,19 @@ fn a_shader_names_each_stop_as_the_interpreter_does() {
     let programs = corpus::programs();
     names_each_stop(&programs, &corpus::worlds(), |p| lower(p, limit));
     names_each_stop(&programs, &corpus::lone_worlds(), |p| lower_lane(p, limit));
+    // A vertex's lane that stores.
+    let mut storing = corpus::lone_worlds();
+    for world in &mut storing {
+        world.stores = true;
+    }
+    names_each_stop(&programs, &storing, |p| {
+        let launch = LaneLaunch {
+            wide: true,
+            stores: true,
+            ..LaneLaunch::default()
+        };
+        lower_lane_with(p, limit, launch)
+    });
     let narrow = corpus::narrow_programs();
     names_each_stop(&narrow, &corpus::worlds_of(Wave::Wave32), |p| {
         lower_sized(p, Wave::Wave32, limit)

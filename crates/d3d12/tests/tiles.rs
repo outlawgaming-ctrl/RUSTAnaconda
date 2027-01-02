@@ -110,7 +110,7 @@ fn copy_out(gpu: &GpuContext, reserved: &ID3D12Resource, tile: u64) -> (Recorded
     let readback = readback_buffer(gpu, TILE).unwrap();
     // SAFETY: both buffers live until the list has run.
     let recorded = record(gpu, |list| unsafe {
-        list.ResourceBarrier(&[aliasing(None, reserved)]);
+        list.ResourceBarrier(&[aliasing(None, Some(reserved))]);
         list.CopyBufferRegion(&readback, 0, reserved, tile * TILE_BYTES, TILE_BYTES);
     })
     .unwrap();

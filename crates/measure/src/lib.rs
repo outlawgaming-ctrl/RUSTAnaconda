@@ -198,6 +198,16 @@ pub enum Hatch {
     /// draw, whether or not a pixel was rejected. Removed when the field is
     /// read and the host's entry follows it.
     PixelStoreDepthAssumed,
+    /// A draw whose vertex program was given a region of title memory to
+    /// store to (docs/shader-draw-form.md §12.4 step 130). How often the
+    /// host runs a vertex, and in what order, is its own choice, as it is
+    /// the console's, so a store of more than a value the vertex alone
+    /// makes may differ; and the host reads the same bytes through another
+    /// buffer in the draw's other stages and in its index buffer, where
+    /// D3D12 says nothing of which of the two a read sees. Counted once for
+    /// each such made draw, whether or not a vertex stored. Removed when
+    /// the title's programs are shown to store nothing either can change.
+    VertexStoreAssumed,
     /// An unimplemented console function that returned a value under
     /// `ANACONDA_STUBS=log` (its declared failure, else 0) so the run could
     /// go on. Deleted in step 11, when the stub report is empty.
@@ -394,8 +404,8 @@ pub enum Hatch {
     ComputeLaunchAssumed,
     /// The host replayer submitted the work it had recorded so far in an
     /// execute and waited for it to run, so an indirect argument a made
-    /// dispatch may have written could be read on the CPU (compute replay
-    /// plan C6). A real wait, not a skipped one: it is counted because it
+    /// dispatch, or a made draw's vertices, may have written could be read
+    /// on the CPU (compute replay plan C6). A real wait, not a skipped one: it is counted because it
     /// splits the execute's host work and costs frame time. Counted once
     /// per wait. Removed by a host `ExecuteIndirect` (compute replay plan
     /// C10), built only if the count costs frames.
@@ -647,8 +657,9 @@ pub enum Hatch {
     /// Removed at stage 67.5d, with page protection or tile homes for
     /// views.
     TwinNotWatched,
-    /// A title region that is read as for `TwinSpilled` and that a dispatch
-    /// is given as a region or a value write names, so it keeps the in-place
+    /// A title region that is read as for `TwinSpilled` and that a dispatch,
+    /// or a draw whose vertices store, is given as a region to write, or a
+    /// value write names, so it keeps the in-place
     /// path with `ANACONDA_VRAM_TWINS` on: a twin the GPU writes needs the
     /// tracked readback of design §2.3 (§12.4 step 67.5). A twin made
     /// before is retired. A region only the GPU uses is not counted.
@@ -825,7 +836,7 @@ impl Hatch {
     /// Every hatch, in declaration order: `ALL[h.index()] == h`. A hatch
     /// missing here has no summary line, so a gate on hatch counts would not
     /// see it.
-    pub const ALL: [Hatch; 102] = [
+    pub const ALL: [Hatch; 103] = [
         Hatch::SyncForcedPass,
         Hatch::DrawDropped,
         Hatch::PipelineMissing,
@@ -840,6 +851,7 @@ impl Hatch {
         Hatch::TextureLoadAssumed,
         Hatch::SampleFootprintAssumed,
         Hatch::PixelStoreDepthAssumed,
+        Hatch::VertexStoreAssumed,
         Hatch::StubReturned,
         Hatch::FrameDropped,
         Hatch::PresentFallback,

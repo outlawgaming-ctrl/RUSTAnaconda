@@ -79,7 +79,7 @@ mod corpus;
 pub use anaconda_rdna::Wave;
 pub use anaconda_wave::compute::GroupForm;
 pub use anaconda_wave::export::ColourFormat;
-pub use anaconda_wave::image::{ImageSite, ImageUse};
+pub use anaconda_wave::image::{BufferSite, ImageSite, ImageUse};
 pub use anaconda_wave::mesh::GROUP_WAVES;
 pub use compute::{
     lower_compute, lower_compute_shared, lower_compute_sized, lower_compute_wide,
@@ -94,6 +94,7 @@ pub use draw::{
 };
 pub use mesh::{
     assembly, lower_mesh, mesh_stop_names, GROUP_VERTICES, READ_MEMORY_REGISTERS, WAVES_REGISTER,
+    WRITTEN_REGISTER,
 };
 pub use provenance::{Most, Provenance};
 pub use rect::{fourth, Corner, GeometryStop, Rect};
@@ -102,9 +103,9 @@ pub use sample::{
     INTEGER_IMAGE_REGISTER, WRITABLE_IMAGE_REGISTER, WRITABLE_INTEGER_IMAGE_REGISTER,
 };
 pub use state::{
-    compute_pass_launches, draw_launch, give_images, memory_image, wide_draw_launch, Layout,
-    Region, Slot, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, DRAW_PRIM_MASK,
-    MEMORY1_REGISTER,
+    compute_pass_launches, draw_launch, give_images, give_written, memory_image, wide_draw_launch,
+    Layout, Region, Slot, Stop, COMPUTE_LEARNED, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
+    DRAW_PRIM_MASK, MEMORY1_REGISTER,
 };
 pub use survey::{survey, survey_inputs, Count, Survey, Tally};
 
@@ -124,7 +125,8 @@ use anaconda_wave::memory::{
     TYPED_FIELDS, TYPE_BITS,
 };
 use anaconda_wave::scalar::{FIELD_OFFSET, FIELD_WIDTH_BITS, FIELD_WIDTH_SHIFT, NOT_FOUND};
-use anaconda_wave::{Error, Refusal, HALF_LANES, LANES, QUAD_LANES, VGPRS};
+use anaconda_wave::store::LaneWrite;
+use anaconda_wave::{base_name, Error, Refusal, HALF_LANES, LANES, QUAD_LANES, VGPRS};
 use emit::{later_places, region_buffer, region_place, Emitter, INDEXED_REFUSALS, NO_LANE, PLACES};
 use input::{InputRecord, InputRefusal};
 use provenance::Leaf;
@@ -311,7 +313,17 @@ const PRELUDE_READ: &str = concat!(
     include_str!("regions_read.hlsl"),
     include_str!("prelude_rest.hlsl")
 );
-/// What [`PRELUDE_READ`] holds in place of the steps that try each region.
+/// [`PRELUDE_READ`] for a wide vertex entry that stores
+/// ([`LaneLaunch::stores`]): it may write one of the regions it reads
+/// (`regions_stored.hlsl`, §12.4 step 130).
+const PRELUDE_STORED: &str = concat!(
+    include_str!("float.hlsl"),
+    include_str!("prelude.hlsl"),
+    include_str!("regions_stored.hlsl"),
+    include_str!("prelude_rest.hlsl")
+);
+/// What [`PRELUDE_READ`] and [`PRELUDE_STORED`] hold in place of the steps
+/// that try each region.
 const TRY_REGIONS: &str = "TRY_REGIONS;";
 /// Spaces a nested block is indented by.
 const INDENT: usize = 4;
@@ -351,6 +363,10 @@ pub struct Lowered {
     images: Vec<ImageUse>,
     /// Whether the waves were given writable memory ([`lower_compute`]).
     writable: bool,
+    /// Whether the wave was lowered to store ([`LaneLaunch::stores`]), and
+    /// the buffer it does store to ([`Lowered::written`]).
+    stores: bool,
+    written: Option<Result<BufferSite, String>>,
     /// The memory regions the waves are given ([`Lowered::memory_regions`]).
     regions: usize,
     /// Whether an image gather was lowered with an assumed result.
@@ -426,8 +442,14 @@ pub struct LaneLaunch {
     /// read at [`READ_MEMORY_REGISTERS`], as a mesh shader's waves
     /// ([`lower_mesh`]), and not the first two alone: a lane, or a quad,
     /// whose launch names the table of a root parameter other than 0 or the
-    /// view heap (docs/shader-draw-form.md §12.4 steps 93 and 104).
+    /// view heap, or a vertex that stores (docs/shader-draw-form.md §12.4
+    /// steps 93, 104 and 130).
     pub wide: bool,
+    /// Whether a wide wave, a vertex's, may write one of those regions
+    /// (`Wave64::stores`), at [`WRITTEN_REGISTER`] too: the one its launch
+    /// block names after all else of the wave's ([`give_written`], §12.4
+    /// step 130).
+    pub stores: bool,
     /// The VGPRs the program is given (`Wave64::vgpr_count`).
     pub vgprs: usize,
 }
@@ -441,6 +463,7 @@ impl Default for LaneLaunch {
             pixel_quads: false,
             barycentrics: None,
             wide: false,
+            stores: false,
             vgprs: VGPRS,
         }
     }
@@ -477,6 +500,7 @@ fn lower_launched(program: &[u32], lanes: usize, step_limit: u32, launch: LaneLa
     emitter.wave = launch.wave;
     emitter.pixel_quads = launch.pixel_quads;
     emitter.barycentrics = launch.barycentrics;
+    emitter.stores = launch.stores;
     emitter.vgprs = launch.vgprs;
     lowered(emitter, step_limit)
 }
@@ -510,6 +534,7 @@ pub(crate) fn lower_lane_behind_call(
     launch: LaneLaunch,
 ) -> Result<Lowered, InputRefusal> {
     let mut emitter = Emitter::fetching(program, 1, fetch).wide(launch.wide);
+    emitter.stores = launch.stores;
     emitter.vgprs = launch.vgprs;
     let (emitter, cases) = reached(emitter);
     let scan = input::behind_call(&cases, record).ok_or(InputRefusal::NoCall)?;
@@ -572,6 +597,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         })
         .sum();
     let needs_quad = quad::needs_quad(&emitter, cases);
+    let written = emitter.stores.then(|| written_buffer(cases)).flatten();
     let holds_quads = emitter.holds_quads();
     let layout = emitter.layout;
     let launched = layout.lanes();
@@ -699,9 +725,11 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
             let _ = writeln!(text, "static const uint {name} = {value}u;");
         }
     }
+    let tried = || mesh::try_regions(emitter.regions, emitter.stores);
     let mut program = match (wide, emitter.writable) {
         (true, true) => PRELUDE_WIDE.to_string(),
-        (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &mesh::try_regions(emitter.regions)),
+        (true, false) if emitter.stores => PRELUDE_STORED.replace(TRY_REGIONS, &tried()),
+        (true, false) => PRELUDE_READ.replace(TRY_REGIONS, &tried()),
         (false, _) => PRELUDE.to_string(),
     };
     if !own_data.is_empty() {
@@ -755,6 +783,8 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         fetches: emitter.fetches,
         images: images.uses,
         writable: emitter.writable,
+        stores: emitter.stores,
+        written,
         regions,
         depth_assumed: emitter.gathers,
         past_bound_zero: emitter.past_bound_zero,
@@ -811,15 +841,36 @@ static const uint program_data[{count}] = {{ {} }};
     )
 }
 
-/// The memory regions' declarations and readers, before the program: for
-/// waves given writable memory [`compute::written_memory`] of `regions`,
-/// else read-only, [`READ_MEMORY`] or for a mesh shader's waves and a wide
-/// lane or quad [`mesh::read_memory`] of `regions`.
-fn memory_state(writable: bool, regions: usize) -> String {
-    match (writable, regions) {
-        (true, _) => compute::written_memory(regions),
-        (false, READ_REGIONS) => READ_MEMORY.to_string(),
-        (false, _) => mesh::read_memory(regions),
+/// The one buffer the stores of whole dwords of `cases`, a storing
+/// vertex's, write to, by where its V# is from: `None` when no lane reaches
+/// one, or why the host cannot say which region of memory they all write.
+fn written_buffer(cases: &BTreeMap<usize, emit::Reached>) -> Option<Result<BufferSite, String>> {
+    let ran = cases.iter().filter(|(_, reached)| !reached.case.always);
+    let mut stores = ran
+        .filter_map(|(&at, reached)| {
+            let inst = reached.case.inst.as_ref()?;
+            let write = LaneWrite::of(inst, base_name(inst.info.name)).ok()?;
+            Some((at, write.place.descriptor))
+        })
+        .peekable();
+    stores.peek()?;
+    let sources = provenance::ImageSources::of(cases);
+    let buffers = stores.map(|(at, descriptor)| {
+        let buffer = sources.buffer(at, descriptor);
+        buffer.map_err(|leaf| format!("its V# rests on {}", leaf.of_a_base()))
+    });
+    Some(buffers.reduce(one_buffer).expect("a store"))
+}
+
+/// The one buffer that `first` and `next` both are.
+fn one_buffer(
+    first: Result<BufferSite, String>,
+    next: Result<BufferSite, String>,
+) -> Result<BufferSite, String> {
+    let (first, next) = (first?, next?);
+    match first == next {
+        true => Ok(first),
+        false => Err("stores through V#s from two places".to_string()),
     }
 }
 
@@ -1270,8 +1321,32 @@ impl Lowered {
     /// [`SHAPE_ARGS_REGISTER`], filled from
     /// [`shape_image`](Lowered::shape_image).
     pub fn hlsl(&self) -> String {
-        let memory = memory_state(self.writable, self.regions);
+        let memory = self.memory_state();
         indented(&(self.head.clone() + COMPUTE_STATE + &memory + &self.program + COMPUTE_MAIN))
+    }
+
+    /// The memory regions' declarations and readers, before the program: for
+    /// waves given writable memory [`compute::written_memory`] of them, else
+    /// read-only, [`READ_MEMORY`] or for a mesh shader's waves and a wide
+    /// lane or quad [`mesh::read_memory`], and the one a vertex may write
+    /// ([`mesh::stored_memory`]).
+    fn memory_state(&self) -> String {
+        match (self.writable, self.regions) {
+            (true, regions) => compute::written_memory(regions),
+            (false, READ_REGIONS) => READ_MEMORY.to_string(),
+            (false, regions) => {
+                let stored = self.stores.then(|| mesh::stored_memory(regions));
+                mesh::read_memory(regions) + &stored.unwrap_or_default()
+            }
+        }
+    }
+
+    /// The buffer a program lowered to store ([`LaneLaunch::stores`]) writes,
+    /// by where its V# is from, or why the host cannot follow its stores' V#s
+    /// to one place; `None` for one with no store of whole dwords, the one
+    /// write it runs.
+    pub fn written(&self) -> Option<&Result<BufferSite, String>> {
+        self.written.as_ref()
     }
 
     /// Every reason the shader can stop a wave for, other than the step
@@ -1577,7 +1652,7 @@ pub(crate) mod tests {
     #[test]
     fn the_software_floats_use_no_state_and_call_only_their_own_functions() {
         // And every form holds them, and the helpers after the memory reads.
-        for prelude in [PRELUDE, PRELUDE_WIDE, PRELUDE_READ] {
+        for prelude in [PRELUDE, PRELUDE_WIDE, PRELUDE_READ, PRELUDE_STORED] {
             assert!(prelude.starts_with(FLOAT));
             assert!(prelude.ends_with(include_str!("prelude_rest.hlsl")));
         }
@@ -2348,7 +2423,7 @@ pub(crate) mod tests {
             ENDPGM,
         ];
         let quads = lower_lane_with(&program, STEP_LIMIT, pixel);
-        // No lowered form is given writable memory: the store stops.
+        // These lanes are given no memory to write: the store stops.
         let read_only = anaconda_wave::store::READ_ONLY;
         assert_eq!(
             reasons(&quads),

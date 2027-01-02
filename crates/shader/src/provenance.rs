@@ -55,7 +55,7 @@ use anaconda_rdna::table::Field;
 use anaconda_rdna::{Encoding, Instruction, Operand, Special, Value};
 use anaconda_wave::access::Source;
 use anaconda_wave::float::{Basis, Output};
-use anaconda_wave::image::{ImageSite, Load, LoadBase, Step, Word, TEXTURE_SGPRS};
+use anaconda_wave::image::{BufferSite, ImageSite, Load, LoadBase, Step, Word, TEXTURE_SGPRS};
 use anaconda_wave::input::{Interpolated, Read};
 use anaconda_wave::jump::{CALLS, CALL_PLACE, CALL_REGISTER, JUMP_REGISTER};
 use anaconda_wave::memory::{ScalarBase, ScalarLoad, DWORD_BYTES};
@@ -155,6 +155,20 @@ impl Leaf {
         Leaf::Paths,
         Leaf::Vector,
     ];
+
+    /// What the base of a V# rests on that the host cannot follow
+    /// ([`ImageSources::buffer`]), as the draw line names it.
+    pub(crate) const fn of_a_base(self) -> &'static str {
+        match self {
+            Leaf::TooLong => "more than 32 scalar steps",
+            Leaf::NotOneLoad | Leaf::Scalar => "a scalar instruction not followed",
+            Leaf::ExecOrM0 => "M0 or EXEC",
+            Leaf::Vcc => "VCC",
+            Leaf::Call => "what a call left",
+            Leaf::Paths => "the path taken or a loop",
+            Leaf::Vector => "a vector instruction's result",
+        }
+    }
 
     /// What an image access whose T# rests on this stops with.
     pub(crate) const fn refusal(self) -> Refusal {
@@ -840,8 +854,8 @@ fn site_dwords(sites: &BTreeMap<usize, usize>) -> Vec<usize> {
     sites.keys().copied().collect()
 }
 
-/// Where the image accesses of `cases`, a lowering's, load their T#s: the
-/// pass, run once for them all.
+/// Where the image accesses of `cases`, a lowering's, load their T#s, and its
+/// buffer writes have their V#s' bases from: the pass, run once for them all.
 pub(crate) struct ImageSources<'a> {
     cases: &'a BTreeMap<usize, Reached>,
     site_dwords: Vec<usize>,
@@ -875,12 +889,7 @@ impl<'a> ImageSources<'a> {
             return Err(leaf);
         }
         let (site, first) = one_run(t).ok_or(Leaf::NotOneLoad)?;
-        let mut walk = Walk {
-            sources: self,
-            steps: Vec::new(),
-            made: BTreeMap::new(),
-            open: 0,
-        };
+        let mut walk = Walk::of(self);
         let Step::Load(whole) = walk.instruction(self.site_dwords[site])? else {
             return Err(Leaf::NotOneLoad);
         };
@@ -895,10 +904,26 @@ impl<'a> ImageSources<'a> {
         let steps = walk.steps.into();
         Ok(ImageSite { steps, load })
     }
+
+    /// Where the buffer write at dword `at` has the base of its V#, in SGPR
+    /// `descriptor` and the next, from: the steps that make the two, as
+    /// [`site`](ImageSources::site)'s, or what one rests on that is not the
+    /// same for the whole draw.
+    pub(crate) fn buffer(&self, at: usize, descriptor: usize) -> Result<BufferSite, Leaf> {
+        let state = self.states.get(&at).ok_or(Leaf::Scalar)?;
+        let held = state.sgprs.get(descriptor..descriptor + 2);
+        let [low, high] = held.ok_or(Leaf::Scalar)? else {
+            return Err(Leaf::Scalar);
+        };
+        let mut walk = Walk::of(self);
+        let base = [walk.word(low)?, walk.word(high)?];
+        let steps = walk.steps.into();
+        Ok(BufferSite { steps, base })
+    }
 }
 
-/// The walk from an image access's T# back to the launch: the steps its
-/// address is made in, each instruction's once.
+/// The walk from an image access's T#, or a buffer write's V#, back to the
+/// launch: the steps its address is made in, each instruction's once.
 struct Walk<'a> {
     sources: &'a ImageSources<'a>,
     steps: Vec<Step>,
@@ -909,7 +934,16 @@ struct Walk<'a> {
     open: usize,
 }
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn of(sources: &'a ImageSources<'a>) -> Self {
+        Walk {
+            sources,
+            steps: Vec::new(),
+            made: BTreeMap::new(),
+            open: 0,
+        }
+    }
+
     /// Where the host takes `origin` from, its steps added to the list.
     fn word(&mut self, origin: &Origin) -> Result<Word, Leaf> {
         let (at, dword) = match *origin {

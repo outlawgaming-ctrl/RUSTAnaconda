@@ -18,6 +18,8 @@
 //! Not exercised here: a depth target, hardware, and a write-watched
 //! region.
 
+mod vertex_store;
+
 use super::draw::{
     described_when_done, layers, pixel, placed, triangle_drawn, triangles_drawn, vertex, Listed,
     Readback, CHANNELS, CLEAR, DEPTH, HOST_BYTES, MEMORY_BASE, TRIANGLE,
@@ -281,6 +283,7 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
         interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
         table_slots: [&[], &[]],
+        written: None,
         mesh: None,
     }
 }
@@ -366,6 +369,7 @@ fn mesh_pipeline_of(
         interpolates: false,
         images: [images_of(&lowered), images_of(ps)],
         table_slots,
+        written: None,
         mesh: Some(MeshPipeline {
             waves: super::shared(lowered.mesh_waves().unwrap()),
             wave_dwords: lowered.layout.wave_dwords(),
@@ -5114,6 +5118,7 @@ const WIDE_LANE: LaneLaunch = LaneLaunch {
     pixel_quads: false,
     barycentrics: None,
     wide: true,
+    stores: false,
     vgprs: VGPRS,
 };
 /// The table [`COLOUR_PIXEL`] reads, past the tables of any first stage,

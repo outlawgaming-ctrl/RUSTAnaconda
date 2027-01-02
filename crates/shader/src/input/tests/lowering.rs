@@ -4,7 +4,10 @@
 //! corpus); here is what needs no GPU.
 
 use super::*;
-use crate::container::{vertex_lowering, InputLayout, VertexInputs, VERTEX_INDEX};
+use crate::container::testcontainer::fetching_vertex;
+use crate::container::{
+    vertex_entry, vertex_lowering, InputLayout, StepLimits, VertexInputs, VERTEX_INDEX,
+};
 use crate::emit::NO_CALLEE;
 use crate::{
     lower_lane, lower_lane_fetching, DrawError, LaneLaunch, Launch, Lowered, Slot, Stop,
@@ -351,6 +354,59 @@ fn an_image_access_behind_the_fetch_is_in_the_vertex_entry() {
         let vertex = lowered.vertex(&launch).unwrap();
         assert!(vertex.contains("Texture2D<float4> image0 :"), "{name}");
     }
+}
+
+/// What this proves (§12.4 step 130): a store behind the fetch is lowered in
+/// the entry once the fetch gives what it stores, and a VGPR it stores that
+/// the record leaves out refuses the plan by name.
+#[test]
+fn a_buffer_store_behind_the_fetch_is_lowered_when_the_fetch_gives_its_data() {
+    let layout: InputLayout = Ok(three_layout());
+    let launch = LaneLaunch {
+        wide: true,
+        stores: true,
+        ..LaneLaunch::default()
+    };
+    let lowered = |store: [u32; 2]| {
+        let program = [&[CALL][..], &store, &[ENDPGM]].concat();
+        let layout = Some(&layout);
+        vertex_lowering(&program, &three_inputs(), layout, STEP_LIMIT, launch)
+    };
+    // Of v6, which the record names, and of v7, its gap.
+    let (given, fetch) = lowered([STORE_V7[0], STORE_V7[1] - 0x100]);
+    assert_eq!(fetch, Some(plan_of(&three_layout())));
+    assert!(
+        given.written().is_some_and(Result::is_ok),
+        "{:?}",
+        given.written()
+    );
+    assert!(given.hlsl().contains("memory_store("));
+    let (_, fetch) = lowered(STORE_V7);
+    let registers = vec!["v7".to_string()];
+    assert_eq!(fetch, Some(Err(InputRefusal::FetchReads { registers })));
+    // So the whole entry stores by its plan, or keeps the plan of the form
+    // that stops at its store, whose scan ends there, and says why.
+    let entry = |store: [u32; 2]| {
+        let program = [&[CALL][..], &store, &[ENDPGM]].concat();
+        let mut record = record(&three());
+        put(&mut record, VGPRS_AT as usize, VGPRS.into());
+        let vertex = fetching_vertex(&program, &record, &isg1(&three_elements()));
+        let (entry, _) = vertex_entry(&vertex, Some(&layout), StepLimits::BUILT_IN);
+        entry.unwrap()
+    };
+    let stores = entry([STORE_V7[0], STORE_V7[1] - 0x100]);
+    assert!(
+        matches!(stores.written, Some(Ok(_))),
+        "{:?}",
+        stores.written
+    );
+    assert_eq!(stores.fetch, Some(plan_of(&three_layout())));
+    assert!(stores.hlsl.contains("stores_to"));
+    let stops = entry(STORE_V7);
+    let why = "its fetch is refused: FetchReads".to_string();
+    assert_eq!(stops.written, Some(Err(why)));
+    assert_eq!(stops.fetch, Some(plan_of(&three_layout())));
+    assert!(!stops.hlsl.contains("stores_to"));
 }
 
 #[test]

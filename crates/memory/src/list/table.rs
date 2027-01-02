@@ -352,6 +352,12 @@ impl WriteTargets {
         self.unserved_views.range(base..end).next().is_some()
     }
 
+    /// Whether the last view made or copied into the descriptor at title
+    /// address `descriptor` is one the host did not serve.
+    pub fn unserved(&self, descriptor: u64) -> bool {
+        self.unserved_views.contains(&descriptor) || self.unserved_reads.contains(&descriptor)
+    }
+
     /// Whether a writable view read from a table so far overlaps the
     /// `bytes` at `base`: whether the title's GPU is seen to be able to
     /// write them. Overlap, not cover: a view that reaches one of the
@@ -1764,9 +1770,10 @@ mod tests {
                     let table = TableRead::of(0, 0xabc0, Some(&null), targets, false);
                     (table.slot_unserved(0), table.writes_through(SlotMask(1)))
                 };
-                assert!(noted(&targets).0);
+                assert!(noted(&targets).0 && targets.unserved(0xabc0));
                 after(&mut targets, 0xabc0, true);
                 assert_eq!(noted(&targets), (false, Some(Vec::new())));
+                assert!(!targets.unserved(0xabc0));
                 // And a slot beside it keeps its own.
                 before(&mut targets, 0xabc0, false);
                 after(&mut targets, 0xabc0 + DESCRIPTOR_BYTES as u64, true);

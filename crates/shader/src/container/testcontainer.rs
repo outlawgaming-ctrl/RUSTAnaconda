@@ -111,6 +111,25 @@ pub(super) fn dxbc(parts: &[(&[u8; 4], &[u8])]) -> Vec<u8> {
 
 /// [`container_of`] with the `PSV0` part's data `psv0`.
 pub(super) fn container_with_psv0(shader: &[u8], psv0: &[u8]) -> Vec<u8> {
+    container_with(shader, psv0, &[3; 8])
+}
+
+/// The container of a vertex `program` whose record holds the VGPR count and
+/// the inputs that `record` does, and whose `ISG1` part's data is `isg1`.
+#[cfg(test)]
+pub(crate) fn fetching_vertex(program: &[u32], record: &[u8], isg1: &[u8]) -> Vec<u8> {
+    let code = code(program);
+    let (mut filled, tail) = filled_record(record.len(), &code);
+    let vgprs = VGPRS_AT as usize..VGPRS_AT as usize + DWORD;
+    for held in [vgprs, input::INPUT_RECORD_AT..record.len()] {
+        filled[held.clone()].copy_from_slice(&record[held]);
+    }
+    let shader = fssm_with(&[COMPUTE_TEST_SLOT], &filled, &code, &tail);
+    container_with(&shader, &[1; 20], isg1)
+}
+
+/// The container of `shader`, its `PSV0` and `ISG1` parts' data as given.
+fn container_with(shader: &[u8], psv0: &[u8], isg1: &[u8]) -> Vec<u8> {
     let block = xbch(shader, shader.len() as u64);
     let part = dxil(&[
         (XDAT_SAME_IN_ALL, &[7; 16]),
@@ -119,7 +138,7 @@ pub(super) fn container_with_psv0(shader: &[u8], psv0: &[u8]) -> Vec<u8> {
     ]);
     dxbc(&[
         (&PSV0_TAG.to_le_bytes(), psv0),
-        (b"ISG1", &[3; 8]),
+        (b"ISG1", isg1),
         (b"OSG1", &[4; 6]),
         (b"DXIL", &part),
         (b"PRIV", &[2; 12]),

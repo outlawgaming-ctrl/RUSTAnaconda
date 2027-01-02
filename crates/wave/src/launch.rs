@@ -393,7 +393,7 @@ impl Wave64 {
         wave.vcc = self.vcc >> first & wave.launched_mask();
         wave.prim_mask = self.prim_mask;
         wave.memory = self.memory.clone();
-        wave.writable = self.writable;
+        (wave.writable, wave.stores) = (self.writable, self.stores);
         wave.exec = self.exec >> first & wave.launched_mask();
         wave.pixel_quads = self.pixel_quads;
         wave.images = self.images.clone();
@@ -457,12 +457,13 @@ impl Wave64 {
 /// run whole and its `group` lanes run as a wave of their own, the lane
 /// [`alone`](Wave64::alone) for 1 and its [`quad`](Wave64::quad) for 4, each
 /// for at most `step_limit` instructions; the first active lane of all where
-/// only the images the groups leave, run one after the other, differ; `None`
+/// only the images or the memory the groups leave, run one after the other,
+/// differ; `None`
 /// when every lane hands on the same either way, which is what a draw relies
 /// on. A lane whose group stops, alone or after the groups before it, differs. The exports are compared as
 /// recorded, so a program whose lanes take another path alone to hand on the
 /// same (a killed pixel's early end) differs too, and so may one whose lanes
-/// reach one texel by several instructions, for the order alone.
+/// reach one texel or dword by several instructions, for the order alone.
 ///
 /// Gives the error when the whole wave stops: then there is nothing to
 /// compare.
@@ -494,18 +495,20 @@ pub fn packing_difference(
     if let Some(lane) = lanes.clone().find(differs) {
         return Ok(Some(lane));
     }
-    let mut images = wave.images.clone();
+    let mut left = (wave.images.clone(), wave.memory.clone());
     for first in (0..LANES).step_by(group) {
         let mut part = wave.part(first, group);
         if part.exec != 0 {
-            part.images = images;
+            (part.images, part.memory) = left;
             let active = first + part.exec.trailing_zeros() as usize;
             // One that ran above may stop on what the ones before it wrote.
             if part.run(program, step_limit).is_err() {
                 return Ok(Some(active));
             }
-            images = part.images;
+            left = (part.images, part.memory);
         }
     }
-    Ok(lanes.next().filter(|_| images != whole.images))
+    Ok(lanes
+        .next()
+        .filter(|_| left != (whole.images, whole.memory)))
 }
