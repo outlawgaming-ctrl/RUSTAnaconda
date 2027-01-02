@@ -1,9 +1,10 @@
-//! Where one mip level's elements lie in a texture's console memory, and
-//! the copy of them out into rows.
+//! Where the elements of one mip level of one slice lie in a texture's
+//! console memory, and the copy of them out into rows.
 //!
-//! The orders are the vendor's public address library's (MIT), as Mesa
+//! The tiled orders are the vendor's public address library's (MIT), as Mesa
 //! ships it: the bit tables of `ADDR_SW_64KB_D` (mode 10, no pipe XOR), and
-//! the places of the levels that share the mip tail.
+//! the places of the levels that share the mip tail. Rows lie where the host's
+//! own answers have the title write them ([`Rows`]).
 
 use crate::format::{self, Texel};
 use crate::tiles::TILE_LOG2;
@@ -19,8 +20,6 @@ use std::ops::RangeInclusive;
 const TEXTURE_2D: u32 = 3;
 /// The `DXGI_FORMAT`s of depth with stencil: R32G8X24's and R24G8's.
 const WITH_STENCIL: [RangeInclusive<u32>; 2] = [19..=22, 44..=47];
-/// The console pads a row of [`ROWS_MODE`] to a multiple of this many bytes.
-const ROW_ALIGNMENT: u32 = 256;
 
 /// Where the levels in the mip tail start, from the tail's first byte: the
 /// tail's first level takes the first of these whatever its size, and each
@@ -75,7 +74,8 @@ const ELEMENTS_OF_16: BlockBits = [
     y(2), x(6), y(3), x(7), y(4), x(8), y(5), x(9),
 ];
 
-/// Where one mip level's elements lie in a texture's console memory.
+/// Where the elements of one mip level of one slice lie in a texture's
+/// console memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Order {
     start: u64,
@@ -93,8 +93,6 @@ pub struct Order {
 pub enum OrderRefusal {
     /// Not a 2D texture: its `D3D12_RESOURCE_DIMENSION`.
     Dimension(u32),
-    /// An array of this many slices.
-    Slices(u16),
     /// This many samples a texel.
     Samples(u32),
     /// A `DXGI_FORMAT` whose texel size is not known.
@@ -103,10 +101,10 @@ pub enum OrderRefusal {
     Planes(u32),
     /// The texture has no such level.
     Level { level: u32, levels: u32 },
+    /// The texture has no such slice.
+    Slice { slice: u32, slices: u16 },
     /// A layout field whose element order is not known.
     Layout(u32),
-    /// Rows that the title laid out itself, and that the console pads.
-    PaddedRows { levels: u32, row_bytes: u32 },
     /// Tiled elements of a size whose order is not known. The chip's
     /// variants order 4-byte elements in two ways.
     ElementBytes(u32),
@@ -138,7 +136,6 @@ impl fmt::Display for OrderRefusal {
             Self::Dimension(dimension) => {
                 write!(f, "a resource of dimension {dimension}, not a 2D texture")
             }
-            Self::Slices(slices) => write!(f, "a texture array of {slices} slices, not 1"),
             Self::Samples(samples) => write!(f, "a texture of {samples} samples a texel, not 1"),
             Self::Format(format) => write!(f, "format {format}'s texel size is not known"),
             Self::Planes(format) => {
@@ -147,15 +144,12 @@ impl fmt::Display for OrderRefusal {
             Self::Level { level, levels } => {
                 write!(f, "level {level} of a texture of {levels} levels")
             }
+            Self::Slice { slice, slices } => {
+                write!(f, "slice {slice} of a texture of {slices} slices")
+            }
             Self::Layout(field) => {
                 write!(f, "texture layout {field:#x}'s element order is not known")
             }
-            Self::PaddedRows { levels, row_bytes } => write!(
-                f,
-                "the title's own linear layout with a level count of {levels} and rows of \
-                 {row_bytes:#x} bytes: only one level of rows of a multiple of \
-                 {ROW_ALIGNMENT:#x} bytes has no padding"
-            ),
             Self::ElementBytes(bytes) => {
                 write!(f, "the tiled order of {bytes}-byte elements is not known")
             }
@@ -179,13 +173,12 @@ impl fmt::Display for OrderRefusal {
 impl std::error::Error for OrderRefusal {}
 
 impl Order {
-    /// Where level `level` of the texture `desc` describes lies.
-    pub fn of(desc: &Description, level: u32) -> Result<Self, OrderRefusal> {
+    /// Where level `level` of slice `slice` of the texture `desc` describes
+    /// lies. Each slice is a whole chain of levels, one straight after
+    /// another.
+    pub fn of(desc: &Description, level: u32, slice: u32) -> Result<Self, OrderRefusal> {
         if desc.dimension != TEXTURE_2D {
             return Err(OrderRefusal::Dimension(desc.dimension));
-        }
-        if desc.depth_or_array != 1 {
-            return Err(OrderRefusal::Slices(desc.depth_or_array));
         }
         if desc.samples != 1 {
             return Err(OrderRefusal::Samples(desc.samples));
@@ -197,11 +190,16 @@ impl Order {
         {
             return Err(OrderRefusal::Planes(desc.format));
         }
-        let levels = desc.mip_count();
+        let (levels, slices) = (desc.mip_count(), desc.depth_or_array);
+        if level >= levels {
+            return Err(OrderRefusal::Level { level, levels });
+        }
+        if slice >= slices.into() {
+            return Err(OrderRefusal::Slice { slice, slices });
+        }
+        let subresource = level + slice * levels;
         let all_rows = Rows::new(desc, texel);
-        let rows = all_rows
-            .subresource(level)
-            .ok_or(OrderRefusal::Level { level, levels })?;
+        let rows = all_rows.subresource(subresource).expect("one it has");
         let (Ok(row_bytes), Ok(row_count)) =
             (u32::try_from(rows.row_bytes), u32::try_from(rows.rows))
         else {
@@ -222,19 +220,23 @@ impl Order {
             tiling: None,
         };
         match Layout::from_field(desc.layout) {
-            // The host's own answer to the title, which it keeps as rows.
-            Ok(Layout::Unspecified) => Ok(order),
-            Ok(Layout::Mode(ROWS_MODE)) if levels == 1 && row_bytes % ROW_ALIGNMENT == 0 => {
-                Ok(order)
-            }
-            Ok(Layout::Mode(ROWS_MODE)) => Err(OrderRefusal::PaddedRows { levels, row_bytes }),
-            Ok(Layout::Mode(TILES_64K_MODE)) => order.tiled(desc, texel, level),
+            // The title writes both where the host's texture computer tells
+            // it to. The console would pad the second's rows and put its
+            // smallest level first.
+            Ok(Layout::Unspecified | Layout::Mode(ROWS_MODE)) => Ok(order),
+            Ok(Layout::Mode(TILES_64K_MODE)) => order.tiled(desc, texel, [level, slice]),
             _ => Err(OrderRefusal::Layout(desc.layout)),
         }
     }
 
-    /// This level's place when `desc` is in 64 KiB blocks.
-    fn tiled(self, desc: &Description, texel: Texel, level: u32) -> Result<Self, OrderRefusal> {
+    /// The place of this level, `desc`'s level `level` of slice `slice`, when
+    /// that is in 64 KiB blocks.
+    fn tiled(
+        self,
+        desc: &Description,
+        texel: Texel,
+        [level, slice]: [u32; 2],
+    ) -> Result<Self, OrderRefusal> {
         let block = match self.element_bytes {
             1 => ELEMENTS_OF_1,
             2 => ELEMENTS_OF_2,
@@ -249,7 +251,14 @@ impl Order {
                 height: desc.height,
             });
         }
-        let tiles = Tiles::new(desc, texel).ok_or(OrderRefusal::size(desc))?;
+        // Every slice takes as many tiles as the first, in the same order.
+        let one = Description {
+            depth_or_array: 1,
+            ..*desc
+        };
+        let tiles = Tiles::new(&one, texel)
+            .filter(|one| one.count.checked_mul(desc.depth_or_array.into()).is_some())
+            .ok_or(OrderRefusal::size(desc))?;
         let place = tiles.subresources[level as usize];
         let elements = |texels: u32| texel.elements(texels.into()) as u32;
         let tiling = Equation::new(block.to_vec())
@@ -265,9 +274,10 @@ impl Order {
                 )
             })
             .expect("each table orders a whole 64 KiB block");
-        let (start, bytes) = match level.checked_sub(tiles.packed.standard.into()) {
+        let (tile, inside, bytes) = match level.checked_sub(tiles.packed.standard.into()) {
             None => (
-                u64::from(place.start) << TILE_LOG2,
+                place.start,
+                0,
                 (u64::from(place.width) * u64::from(place.height)) << TILE_LOG2,
             ),
             Some(slot) => {
@@ -276,11 +286,13 @@ impl Order {
                 let (width, height) = (self.row_bytes / self.element_bytes, self.row_count);
                 let last = tiling.offset(width - 1, height - 1, 0);
                 (
-                    (u64::from(tiles.packed.start) << TILE_LOG2) + TAIL_SLOTS[slot as usize],
+                    tiles.packed.start,
+                    TAIL_SLOTS[slot as usize],
                     last + u64::from(self.element_bytes),
                 )
             }
         };
+        let start = (u64::from(slice * tiles.count + tile) << TILE_LOG2) + inside;
         Ok(Self {
             start,
             bytes,
@@ -465,7 +477,7 @@ mod tests {
         let memory: Vec<u8> = memory.into_iter().map(|b| b.unwrap_or(0xee)).collect();
 
         for (level, &(start, _)) in places.iter().enumerate() {
-            let order = Order::of(&desc, level as u32).unwrap();
+            let order = Order::of(&desc, level as u32, 0).unwrap();
             let (across, down) = (side(width, level), side(height, level));
             let row_bytes = across * size;
             assert_eq!(
@@ -497,7 +509,7 @@ mod tests {
             (BC1, [0x8, 0x10, 0x80, 0xd8]),
             (BC7, [0x10, 0x20, 0x80, 0x2b0]),
         ] {
-            let order = Order::of(&elements.desc(64, 64, 1), 0).unwrap();
+            let order = Order::of(&elements.desc(64, 64, 1), 0, 0).unwrap();
             let tiling = order.tiling.unwrap();
             assert_eq!(
                 [(1, 0), (0, 1), (0, 2), (5, 3)].map(|(x, y)| tiling.offset(x, y, 0)),
@@ -513,7 +525,7 @@ mod tests {
         for elements in [R8, RG8, BC1, BC7] {
             let (across, down) = elements.block;
             let one_block = elements.desc(elements.texels(across), elements.texels(down), 1);
-            let order = Order::of(&one_block, 0).unwrap();
+            let order = Order::of(&one_block, 0, 0).unwrap();
             assert_eq!((order.start(), order.bytes()), (0, TILE as u64));
             let mut offsets = offsets(&order);
             offsets.sort_unstable();
@@ -609,7 +621,7 @@ mod tests {
         for (elements, width, height, first) in [(BC7, 4, 4, 0), (R8, 2, 1, 0), (BC7, 1024, 4, 3)] {
             let desc = elements.desc(width, height, 0);
             for level in first..desc.mip_count() {
-                let order = Order::of(&desc, level).unwrap();
+                let order = Order::of(&desc, level, 0).unwrap();
                 assert_eq!(order.start(), library((level - first).into()));
             }
         }
@@ -629,7 +641,7 @@ mod tests {
                 }
                 let mut taken = vec![false; TILE / elements.bytes()];
                 for level in 0..desc.mip_count() {
-                    let order = Order::of(&desc, level).unwrap();
+                    let order = Order::of(&desc, level, 0).unwrap();
                     let offsets = offsets(&order);
                     let last = offsets.iter().max().unwrap() + elements.bytes() as u64;
                     assert_eq!(order.bytes(), last, "{desc:?} level {level}");
@@ -646,13 +658,19 @@ mod tests {
     #[test]
     fn a_rows_layout_s_levels_are_its_packed_rows() {
         // 10 x 6 BC1, 3 levels: 3 x 2, 2 x 1 and 1 x 1 blocks of 8 bytes.
-        let desc = Description {
-            layout: 0,
+        let of = |layout| Description {
+            layout,
             ..BC1.desc(10, 6, 3)
         };
+        let desc = of(0);
+        for level in 0..3 {
+            let order = Order::of(&of(0x100), level, 0);
+            assert_eq!(order, Order::of(&desc, level, 0), "{level}");
+            assert!(order.unwrap().tiling.is_none());
+        }
         let bytes: Vec<u8> = (0..72).collect();
         for (level, start, row_bytes, row_count) in [(0, 0, 24, 2), (1, 48, 16, 1), (2, 64, 8, 1)] {
-            let order = Order::of(&desc, level).unwrap();
+            let order = Order::of(&desc, level, 0).unwrap();
             assert_eq!(
                 (order.start(), order.bytes()),
                 (start, u64::from(row_bytes * row_count))
@@ -662,7 +680,7 @@ mod tests {
                 (row_bytes, row_count)
             );
         }
-        let order = Order::of(&desc, 0).unwrap();
+        let order = Order::of(&desc, 0, 0).unwrap();
         let mut rows = [0x77; 60];
         order.to_rows(&bytes, &mut rows, 32).unwrap();
         assert_eq!(rows[..24], bytes[..24]);
@@ -696,32 +714,41 @@ mod tests {
     }
 
     #[test]
-    fn the_title_s_own_rows_are_known_only_where_they_have_no_padding() {
-        // 128 BC1 texels are a row of 0x100 bytes, 64 of 0x80.
-        let linear = |width, mips| {
-            let desc = Description {
-                layout: 0x100,
-                ..BC1.desc(width, 64, mips)
+    fn each_slice_is_a_whole_chain_after_the_one_before_it() {
+        let linear = |layout, desc| Description { layout, ..desc };
+        for (desc, slice_bytes) in [
+            // 3 x 2, 2 x 1 and 1 x 1 blocks of 8 bytes.
+            (linear(0, BC1.desc(10, 6, 3)), 72),
+            (linear(0, BC7.desc(4, 4, 1)), 16),
+            (linear(0x100, BC1.desc(10, 6, 3)), 72),
+            // The tail's tile, level 1's and level 0's four.
+            (BC7.desc(512, 512, 0), 6 * TILE),
+            // A tail alone, and no tail.
+            (BC7.desc(64, 64, 0), TILE),
+            (BC7.desc(512, 256, 1), 2 * TILE),
+        ] {
+            let array = Description {
+                depth_or_array: 3,
+                ..desc
             };
-            Order::of(&desc, 0)
-        };
-        let order = linear(128, 1).unwrap();
-        assert_eq!((order.start(), order.bytes()), (0, 0x1000));
-        assert_eq!((order.row_bytes(), order.tiling), (0x100, None));
-        for (width, mips, levels, row_bytes) in [(64, 1, 1, 0x80), (128, 2, 2, 0x100)] {
-            assert_eq!(
-                linear(width, mips),
-                Err(OrderRefusal::PaddedRows { levels, row_bytes })
-            );
+            for (slice, level) in (0..3).flat_map(|s| (0..desc.mip_count()).map(move |l| (s, l))) {
+                let first = Order::of(&desc, level, 0).unwrap();
+                let want = Order {
+                    start: first.start + u64::from(slice) * slice_bytes as u64,
+                    ..first
+                };
+                let order = Order::of(&array, level, slice);
+                assert_eq!(order, Ok(want), "{desc:?} level {level} slice {slice}");
+            }
         }
     }
 
     #[test]
     fn what_has_no_known_order_is_refused_by_name() {
         let good = BC7.desc(64, 64, 2);
-        assert!(Order::of(&good, 1).is_ok());
+        assert!(Order::of(&good, 1, 0).is_ok());
         let refusal = |desc: Description, level| {
-            let refusal = Order::of(&desc, level).unwrap_err();
+            let refusal = Order::of(&desc, level, 0).unwrap_err();
             (refusal, refusal.to_string())
         };
         let check = |desc, level, expected, text: &str| {
@@ -735,15 +762,6 @@ mod tests {
                 &format!("a resource of dimension {dimension}, not a 2D texture"),
             );
         }
-        check(
-            Description {
-                depth_or_array: 6,
-                ..good
-            },
-            0,
-            OrderRefusal::Slices(6),
-            "a texture array of 6 slices, not 1",
-        );
         check(
             Description { samples: 4, ..good },
             0,
@@ -769,7 +787,7 @@ mod tests {
             );
         }
         for format in [18, 23, 43, 48] {
-            let order = Order::of(&Description { format, ..good }, 0);
+            let order = Order::of(&Description { format, ..good }, 0, 0);
             assert!(!matches!(order, Err(OrderRefusal::Planes(_))), "{format}");
         }
         check(
@@ -781,6 +799,23 @@ mod tests {
             },
             "level 2 of a texture of 2 levels",
         );
+        // Not the next slice's first level, nor one past the last slice.
+        let of_6 = Description {
+            depth_or_array: 6,
+            ..good
+        };
+        let past = OrderRefusal::Level {
+            level: 2,
+            levels: 2,
+        };
+        assert_eq!(Order::of(&of_6, 2, 0), Err(past));
+        let past = Order::of(&of_6, 0, 6).unwrap_err();
+        let want = OrderRefusal::Slice {
+            slice: 6,
+            slices: 6,
+        };
+        assert_eq!(past, want);
+        assert_eq!(past.to_string(), "slice 6 of a texture of 6 slices");
         for layout in [1, 0x102, 0x105, 0x109, 0x10b] {
             check(
                 Description { layout, ..good },
@@ -812,7 +847,7 @@ mod tests {
                      powers of two"
                 ),
             );
-            assert!(Order::of(&BC7.desc(width, height, 1), 0).is_ok());
+            assert!(Order::of(&BC7.desc(width, height, 1), 0, 0).is_ok());
         }
         // 64 x 64 has 7 levels, in tiles and in rows.
         for layout in [0x10a, 0] {
@@ -830,19 +865,6 @@ mod tests {
                 "8 levels of 64 x 64 texels: too many levels, or too large",
             );
         }
-        check(
-            Description {
-                layout: 0x100,
-                ..BC1.desc(64, 64, 1)
-            },
-            0,
-            OrderRefusal::PaddedRows {
-                levels: 1,
-                row_bytes: 0x80,
-            },
-            "the title's own linear layout with a level count of 1 and rows of 0x80 bytes: \
-             only one level of rows of a multiple of 0x100 bytes has no padding",
-        );
     }
 
     #[test]
@@ -855,8 +877,17 @@ mod tests {
                     layout,
                     ..elements.desc(width, 64, 0)
                 };
-                assert_eq!(Order::of(&desc, level), Err(OrderRefusal::size(&desc)));
+                assert_eq!(Order::of(&desc, level, 0), Err(OrderRefusal::size(&desc)));
             }
+        }
+        // 2^17 tiles in each slice: 2^15 slices are 2^32 in all.
+        for (depth_or_array, taken) in [((1 << 15) - 1, true), (1 << 15, false)] {
+            let desc = Description {
+                layout: 0x10a,
+                depth_or_array,
+                ..BC7.desc(1 << 24, 512, 1)
+            };
+            assert_eq!(Order::of(&desc, 0, 1).is_ok(), taken);
         }
     }
 }

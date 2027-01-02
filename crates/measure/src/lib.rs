@@ -179,13 +179,15 @@ pub enum Hatch {
     /// A placeholder or neutral texture drawn instead of the real one.
     PlaceholderTexture,
     /// A texture the host loaded from title memory, where the title reads
-    /// its files' bytes (docs/shader-draw-form.md §12.4 step 89). Two things
-    /// are assumed: that its bytes lie in the order the GPU vendor's public
-    /// address library gives for the description's layout, which no run has
-    /// checked yet, and that they do not change between two views the title
-    /// makes of them, as nothing watches them. Counted once for each made
-    /// draw or dispatch that reads one. Removed when a run has checked the
-    /// order and the pool's write watch answers for the bytes.
+    /// its files' bytes or writes its own (docs/shader-draw-form.md §12.4
+    /// steps 89 and 139). Two things are assumed: that its bytes lie, tiled,
+    /// in the order the GPU vendor's public address library gives for the
+    /// description's layout, or in rows, where the host's own answers put
+    /// them, which no run has checked yet; and that they do not change
+    /// between two views the title makes of them, as nothing watches them.
+    /// Counted once for each made draw or dispatch that reads one. Removed
+    /// when a run has checked the order and the pool's write watch answers
+    /// for the bytes.
     TextureLoadAssumed,
     /// An `image_sample`, `image_sample_b` or `image_sample_l` whose level of
     /// detail and anisotropic taps are not shown to be the console's own

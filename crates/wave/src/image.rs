@@ -133,9 +133,9 @@
 //! counted in [`Wave64::lane_order_chosen`]. Only the image the wave was
 //! given for the T# changes, not the memory it may lie in.
 //!
-//! A texel of an integer format ([`INTEGER_FORMATS`]) is loaded and stored
-//! as the whole number it is, `SQ_SEL_1` giving 1 of it, and is not sampled,
-//! which D3D has no rule for. A number past what the format holds is stored
+//! A texel of an integer format ([`INTEGER_FORMATS`]) is loaded, and one of a
+//! single channel stored, as the whole numbers it holds, `SQ_SEL_1` giving 1
+//! of it, and is not sampled, which D3D has no rule for. A number past what the format holds is stored
 //! as the largest it does (the spec's §3.2.3.13).
 //!
 //! An `image_atomic_*` works on the one number of a 32_UINT texel, the
@@ -596,9 +596,9 @@ pub const COMPARED_FORMATS: [u32; 2] = [FORMAT_16_UNORM, 22];
 /// The image formats a sample is run through: the float and normalized
 /// ones of the views served (`anaconda-memory`'s `list::shader_view`,
 /// docs/shader-draw-form.md §12.4 step 83), by Mesa's `GFX10_FORMAT_*`
-/// values. No store runs to the sRGB and block ones
-/// ([`STORED_FORMATS`]).
-pub const KNOWN_FORMATS: [u32; 23] = [
+/// values. No store runs to the sRGB, the shared exponent and the block
+/// ones ([`STORED_FORMATS`]).
+pub const KNOWN_FORMATS: [u32; 24] = [
     1, // 8_UNORM
     FORMAT_16_UNORM,
     13, // 16_FLOAT
@@ -612,6 +612,7 @@ pub const KNOWN_FORMATS: [u32; 23] = [
     71,  // 16_16_16_16_FLOAT
     77,  // 32_32_32_32_FLOAT
     130, // 8_8_8_8_SRGB
+    132, // 5_9_9_9_FLOAT
     169, // BC1_UNORM
     170, // BC1_SRGB
     173, // BC3_UNORM
@@ -625,9 +626,12 @@ pub const KNOWN_FORMATS: [u32; 23] = [
 ];
 /// `GFX10_FORMAT_32_UINT`, the one format an atomic is run through.
 pub const FORMAT_32_UINT: u32 = 20;
-/// The integer formats a load and a store are run through, those of the
-/// views served: 8_UINT, 16_UINT and 32_UINT, each of one channel.
-pub const INTEGER_FORMATS: [u32; 3] = [5, 11, FORMAT_32_UINT];
+/// `GFX10_FORMAT_8_8_8_8_UINT`.
+pub const FORMAT_8_8_8_8_UINT: u32 = 60;
+/// The integer formats a load is run through, those of the views served:
+/// 8_UINT, 16_UINT and 32_UINT, each of one channel, which a store runs to
+/// too, and one of four channels.
+pub const INTEGER_FORMATS: [u32; 4] = [5, 11, FORMAT_32_UINT, FORMAT_8_8_8_8_UINT];
 /// The formats of single floats among [`KNOWN_FORMATS`].
 pub const SINGLE_FORMATS: [u32; 3] = [22, 64, 77];
 /// `SQ_TEX_WRAP`.
@@ -1441,7 +1445,10 @@ const SMALL10: Kept = Kept::Small {
 
 /// The formats an image store is run to, each with its channels: those of
 /// [`KNOWN_FORMATS`] Direct3D has an unordered-access view in, which leaves
-/// out the sRGB one and the blocks, then [`INTEGER_FORMATS`].
+/// out the sRGB one, the shared exponent one and the blocks, then
+/// those of [`INTEGER_FORMATS`] of one channel.
+// shortcut: no 8_8_8_8_UINT, as a host's program writes one channel of a whole
+// number; declare four there once a run's refused store names it.
 pub const STORED_FORMATS: [(u32, &[Kept]); 15] = [
     (1, &[UNORM8]),
     (FORMAT_16_UNORM, &[UNORM16]),

@@ -26,14 +26,15 @@
 //! so each view made counts `Hatch::GraphicsNotServed`.
 //!
 //! Slot 70 is also how the title views a streamed texture, whose bytes its
-//! storage requests put at the address (§12.4 step 89). A call that is no
-//! buffer view is tried as the 2D texture view slot 18 takes, of a texture
-//! of one slice (`TextureView::at_address`), gets the same T#, and the GPU
-//! is told of the texture, with no resource object to name. The title
-//! repeats the call after each streaming change, so each one fills the
-//! descriptor and tells the GPU, even one equal to the last: the bytes may
-//! have changed. They are not checked here, as the GPU checks the pages it
-//! loads a level from.
+//! storage requests put at the address (§12.4 step 89), and the small ones
+//! it writes there itself (step 139). A call that is no buffer view is tried
+//! as the view slot 18 takes of a 2D texture, of an array's slices or of
+//! cubes (`TextureView::at_address`), gets the same T#, and the GPU is told
+//! of the texture, with no resource object to name. The title repeats the
+//! call after each streaming change, so each one fills the descriptor and
+//! tells the GPU, even one equal to the last: the bytes may have changed.
+//! They are not checked here, as the GPU checks the pages it loads a level
+//! from.
 //!
 //! Run 86 read the one call site of slot 20 and of slot 21: each builds
 //! the PC's description on its stack, never passes a null description or

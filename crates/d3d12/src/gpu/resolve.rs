@@ -97,9 +97,10 @@
 //!   program's table ([`DrawResolver::image_table`]) and the T#'s words in
 //!   the launch block, so the program uses it only while it still loads
 //!   them. A view the title made at an address, with no resource object, is
-//!   of a texture it read from its files: the levels the T# names are loaded
-//!   from title memory into a host texture ([`LoadedTextures`], §12.4 step
-//!   89), which counts the draw or dispatch `Hatch::TextureLoadAssumed`.
+//!   of a texture whose bytes it put there itself: the levels and slices the
+//!   T# names are loaded from title memory into a host texture
+//!   ([`LoadedTextures`], §12.4 steps 89 and 139), which counts the draw or
+//!   dispatch `Hatch::TextureLoadAssumed`.
 //!   The T# of a view of no resource ([`null_shape`], §12.4 step 122) names
 //!   no texture: it is given as a null view, and is no placeholder.
 //!   Any of that failing leaves the image not given, logged once a
@@ -322,7 +323,7 @@ struct GivenImage {
     texture: Option<ID3D12Resource>,
     /// For a view the title made at an address, the views it has made there:
     /// its texture is loaded from title memory ([`LoadedTextures`]), and
-    /// holds `view`'s mip levels alone.
+    /// holds `view`'s mip levels and slices alone.
     views: Option<u64>,
 }
 
@@ -1104,13 +1105,6 @@ impl DrawResolver {
                     &"the title views memory there, no resource to store to",
                 ));
             }
-            // A T# of a resource the title laid there may name its one slice
-            // so.
-            if shape != Shape::Plane {
-                return Err(refused(
-                    &"the title views memory there, and only a 2D image is loaded from it",
-                ));
-            }
             let views = self.viewed.lock().unwrap().at_address.get(&named).copied();
             return Ok(GivenImage {
                 words,
@@ -1158,7 +1152,9 @@ impl DrawResolver {
             return Ok(image);
         };
         let address = image_base(image.words);
-        let levels = (desc, image.view.mip, image.view.levels);
+        let view = &image.view;
+        let slices = [view.first_slice, view.slices];
+        let levels = (desc, [view.mip, view.levels], slices);
         let texture = self.loaded.lock().unwrap().levels(address, levels, views);
         let texture =
             texture.map_err(|why| format!("the T# at {at:#x} for {address:#x}: {why}"))?;
@@ -2755,8 +2751,11 @@ fn view(
 fn host_view(image: Option<&GivenImage>, shape: Shape) -> (Option<&ID3D12Resource>, HostView) {
     match image.and_then(|image| Some((image.texture.as_ref()?, image))) {
         Some((texture, image)) => {
-            let mip = image.views.map_or(image.view.mip, |_| 0);
-            (Some(texture), HostView { mip, ..image.view })
+            let mut view = image.view;
+            if image.views.is_some() {
+                (view.mip, view.first_slice) = (0, 0);
+            }
+            (Some(texture), view)
         }
         None => (None, null_view(shape)),
     }
@@ -4346,7 +4345,7 @@ pub(super) mod tests {
     use anaconda_harness::require_gpu;
     use anaconda_memory::list::barrier::{HostBarrier, STATE_TEXTURE_READ};
     use anaconda_memory::list::shader_view::fixture::{
-        shaped_desc, shaped_unordered_desc, shaped_view_desc, texture_view_desc,
+        at_address, shaped_desc, shaped_unordered_desc, shaped_view_desc, texture_view_desc,
         texture_view_desc_at, unordered_texture_desc, DIMENSION, MIP_LEVELS, MOST_DETAILED_MIP,
     };
     use anaconda_memory::list::shader_view::TextureView;
@@ -5103,14 +5102,6 @@ pub(super) mod tests {
 
         let stored = given(0, STATE_UNORDERED_ACCESS).err().unwrap();
         assert!(stored.contains("no resource to store to"), "{stored}");
-        // The one slice as an array's: no view at an address is, but the T#
-        // of an older resource there may be.
-        let layers = shaped_view_desc(RGBA8, Shape::Layers, [0, 1], [0, 1]);
-        let layers = TextureView::checked(2, address, &layers, &desc).unwrap();
-        let used = (STATE_PIXEL_SHADER_RESOURCE, Shape::Layers);
-        let refused = given_as(&resolver, &layers, used).unwrap_err();
-        let want = "only a 2D image is loaded from it";
-        assert!(refused.ends_with(want), "{refused}");
 
         view(2);
         assert!(!any_loaded([&read(1).unwrap()]));
@@ -5127,6 +5118,53 @@ pub(super) mod tests {
         assert!(made(barrier(&resolver, 1, STATE_TEXTURE_READ)));
         let drawn = read(0).unwrap();
         assert_eq!((drawn.key.unwrap().0, any_loaded([&drawn])), (1, false));
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4, 139): the T# of an
+    /// array viewed at an address gives a shader a texture of the slices and
+    /// levels it names alone, loaded from there and viewed from its own first
+    /// slice on, and so does that of its cubes; and that of a resource object
+    /// the title had laid there before, of the same description, is the same
+    /// T# and is given the same, for an array of one slice too.
+    #[test]
+    fn a_view_of_slices_at_an_address_gives_a_shader_those_loaded_from_there() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let resolver = resolver(&gpu);
+        let memory = HostPages::new(5).unwrap();
+        let address = memory.at() as u64;
+        const CUBE_ARRAY: u32 = 10;
+        let slices = |first, count| shaped_view_desc(RGBA8, Shape::Layers, [1, 1], [first, count]);
+        let cubes = fixture::with(slices(6, 1), DIMENSION, CUBE_ARRAY);
+        for (of_slices, view, [first, count]) in [
+            (12, slices(3, 2), [3, 2]),
+            (12, cubes, [6, 6]),
+            (1, slices(0, 1), [0, 1]),
+        ] {
+            let desc = fixture::texture_desc(RGBA8, of_slices, 2);
+            for resource in [2, 0] {
+                resolver.texture_viewed(&Viewed {
+                    resource,
+                    address,
+                    desc: desc.clone().try_into().unwrap(),
+                });
+            }
+            let over = TextureView::checked(2, address, &view, &desc).unwrap();
+            let there = TextureView::at_address(&desc, &at_address(view, address)).unwrap();
+            assert_eq!(over.texture.words(), there.texture.words());
+            let used = (STATE_PIXEL_SHADER_RESOURCE, Shape::Layers);
+            let given = given_as(&resolver, &over, used).unwrap();
+            assert_eq!((given.view.first_slice, given.view.slices), (first, count));
+            let given = resolver.with_levels_loaded(0, given).unwrap();
+            assert!(any_loaded([&given]));
+            let (texture, seen) = host_view(Some(&given), Shape::Layers);
+            let own = (seen.mip, seen.first_slice, seen.slices);
+            assert_eq!(own, (0, 0, count));
+            // SAFETY: the texture is live.
+            let made = unsafe { texture.unwrap().GetDesc() };
+            let of_level_1 = (u64::from(fixture::SIDE / 2), 1);
+            assert_eq!((made.Width, made.MipLevels), of_level_1);
+            assert_eq!(u32::from(made.DepthOrArraySize), count);
+        }
     }
 
     /// `DXGI_FORMAT_R8G8B8A8_UNORM` and its sRGB form.

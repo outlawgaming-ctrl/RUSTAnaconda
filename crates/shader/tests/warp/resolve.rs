@@ -57,8 +57,8 @@ use anaconda_memory::list::resolve::{
     HANG_PIECES_LOGGED,
 };
 use anaconda_memory::list::shader_view::fixture::{
-    shaped_desc, shaped_unordered_desc, shaped_view_desc, streamed_desc, texture_view_desc_at,
-    unordered_texture_desc, MIP_LEVELS, MOST_DETAILED_MIP,
+    at_address, laid_out_desc, shaped_desc, shaped_unordered_desc, shaped_view_desc, streamed_desc,
+    texture_view_desc_at, unordered_texture_desc, DIMENSION, MIP_LEVELS, MOST_DETAILED_MIP,
 };
 use anaconda_memory::list::shader_view::{Shape, TextureView, Viewed};
 use anaconda_memory::list::table::{TableRead, WriteTargets, TABLE_READ_BYTES};
@@ -3487,6 +3487,176 @@ fn a_texture_streamed_into_title_memory_reaches_dispatches_and_draws() {
     let texels = dwords_at(second + TEXELS_AT as u64, TEXEL_LANES * CHANNELS * 4);
     let red = solid[2].2.map(f32::to_bits);
     assert!(texels.chunks_exact(CHANNELS).all(|texel| texel == red));
+}
+
+/// [`TEXELS`], but lane `l` reads the texel at x and y = `l % 8` times the
+/// table's first dword, of slice `l / 8` of an array.
+fn slice_texels() -> Vec<u32> {
+    let words = TEXELS.iter().flat_map(|&word| match word {
+        0x2c04_0083 => vec![0x2c06_0083], // v_lshrrev_b32_e32 v3, 3, v0
+        0xd569_0002 => vec![0x7e04_0301], // v_mov_b32_e32 v2, v1
+        0x0000_1502 => vec![],
+        // image_load v[4:7], v[1:3], s[40:47] dmask:0xf 2D_ARRAY unorm
+        0xf000_1f08 => vec![0xf000_1f28],
+        word => vec![word],
+    });
+    words.collect()
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 139): the textures
+/// the title lays in its own memory and views there reach a dispatch: the
+/// slices of an array and the faces of its cubes, each from the first the T#
+/// names on, at a later mip level too; a 2D view of an array, of its first
+/// slice; the levels of a texture in the title's own rows; and the three
+/// channels of an R9G9B9E5_SHAREDEXP texel and the four numbers of an
+/// R8G8B8A8_UINT one. On WARP.
+#[test]
+fn slices_cubes_and_rows_viewed_in_title_memory_reach_a_dispatch() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    const RGBA8: u32 = 28;
+    const RGBA8_UINT: u32 = 30;
+    const R32_FLOAT: u32 = 41;
+    const R9G9B9E5: u32 = 67;
+    /// The host's rows, and the title's own.
+    const ROWS: [u32; 2] = [0, 0x100];
+    const CUBE: u32 = 9;
+    const CUBE_ARRAY: u32 = 10;
+    const MEMORY_TILES: u32 = 4;
+    // Each dword of title memory is a texel of its own.
+    let texel = |format: u32, n: u32| match format {
+        R32_FLOAT => (n as f32).to_bits(),
+        RGBA8 | RGBA8_UINT => (n + 1).wrapping_mul(0x0102_0305),
+        _ => n.wrapping_mul(0x9e37_79b9),
+    };
+    let channels = |format: u32, texel: u32| match format {
+        R32_FLOAT => [f32::from_bits(texel), 0.0, 0.0, 1.0],
+        RGBA8 => texel.to_le_bytes().map(|byte| f32::from(byte) / 255.0),
+        RGBA8_UINT => texel.to_le_bytes().map(f32::from),
+        _ => {
+            let unit = 2f32.powi((texel >> 27) as i32 - 24);
+            let [r, g, b] = [0, 9, 18].map(|at| (texel >> at & 0x1ff) as f32 * unit);
+            [r, g, b, 1.0]
+        }
+    };
+    let programs = [TEXELS, &slice_texels()]
+        .map(|program| counts_of(program, &lower_compute(program, STEP_LIMIT), GROUP_THREADS));
+    let title = Title::of(&gpu, Programs(programs.into()), BTreeSet::new(), |_| ());
+    let table = title.host as u64 + IMAGE_TABLE_AT as u64;
+    let mut memory = HostPages::new(MEMORY_TILES).unwrap();
+    let address = memory.at() as u64;
+
+    let array = |levels, slices| (Shape::Layers, None, levels, slices);
+    let cubes = |dimension, slices| (Shape::Layers, Some(dimension), [0, 1], slices);
+    let plane = |levels| (Shape::Plane, None, levels, [0, 1]);
+    // A texture's format, sides, slices, levels and layout; its views, each a
+    // shape, a cube's dimension, its levels and its slices; and the slices the
+    // lanes then read.
+    for (format, sides, (slices, mips), layout, views) in [
+        (
+            RGBA8,
+            [1, 1],
+            (12, 1),
+            ROWS[0],
+            vec![
+                (array([0, 1], [0, 12]), 0..8),
+                (array([0, 1], [5, 7]), 5..12),
+                (cubes(CUBE, [0, 0]), 0..6),
+                (cubes(CUBE_ARRAY, [6, 1]), 6..12),
+                (plane([0, 1]), 0..1),
+            ],
+        ),
+        (
+            RGBA8_UINT,
+            [1, 1],
+            (6, 1),
+            ROWS[1],
+            vec![(cubes(CUBE, [0, 0]), 0..6), (plane([0, 1]), 0..1)],
+        ),
+        (
+            R32_FLOAT,
+            [128, 72],
+            (1, 7),
+            ROWS[1],
+            [0, 1, 3].map(|at| (plane([at, 7 - at]), 0..1)).into(),
+        ),
+        (
+            R9G9B9E5,
+            [64, 32],
+            (3, 2),
+            ROWS[0],
+            vec![(array([1, 1], [1, 2]), 1..3), (plane([0, 1]), 0..1)],
+        ),
+    ] {
+        let dwords = memory.bytes().chunks_exact_mut(4);
+        for (n, dword) in (0..).zip(dwords) {
+            dword.copy_from_slice(&texel(format, n).to_le_bytes());
+        }
+        let desc = shaped_desc(format, Shape::Layers, slices, mips);
+        let desc = laid_out_desc(desc, sides, layout);
+        title.heaps().texture_viewed(&Viewed {
+            resource: 0,
+            address,
+            desc: desc.clone().try_into().unwrap(),
+        });
+        let texels_of = |level: u32| sides.map(|side| side >> level);
+        let level_texels = |level| texels_of(level).iter().product::<u32>();
+        let slice_texels: u32 = (0..mips.into()).map(level_texels).sum();
+        for ((shape, cube, levels, of), read) in views {
+            let view = shaped_view_desc(format, shape, levels, of);
+            let view = match cube {
+                Some(dimension) => with(view, DIMENSION, dimension),
+                None => view,
+            };
+            let view = TextureView::at_address(&desc, &at_address(view, address)).unwrap();
+            let [width, height] = texels_of(levels[0]);
+            // As far apart as the image's shorter side lets eight lie.
+            let step = width.min(height) / 8;
+            let t_sharp = view.texture.words();
+            for (at, words) in [(TEXEL_STEP_AT, &[step][..]), (IMAGES_IN_TABLE, &t_sharp)] {
+                let to = (table + at as u64) as *mut u32;
+                // SAFETY: inside the allocation, which no list now uses.
+                unsafe { std::ptr::copy_nonoverlapping(words.as_ptr(), to, words.len()) };
+            }
+            let program = usize::from(shape == Shape::Layers);
+            let executed = title.execute(&dispatch_list(program, Some(table), [1, 1, 1]));
+            let want = Executed {
+                dispatches_made: 1,
+                dispatches_loaded: 1,
+                ..Executed::default()
+            };
+            assert_eq!(executed, want);
+            let left = dwords_at(table + TEXELS_AT as u64, TEXEL_LANES * CHANNELS * 4);
+            let level_at: u32 = (0..levels[0]).map(level_texels).sum();
+            for (lane, got) in (0..).zip(left.chunks_exact(CHANNELS)) {
+                // Each eight lanes are a row of the 2D program's texels, and a
+                // slice of the array's.
+                let (x, eight) = (lane % 8 * step, lane / 8);
+                let (slice, y) = match shape {
+                    Shape::Plane => (read.start, eight * step),
+                    _ => (read.start + eight, x),
+                };
+                if !read.contains(&slice) {
+                    continue;
+                }
+                let at = slice * slice_texels + level_at + y * width + x;
+                let want = channels(format, texel(format, at));
+                let got = [0, 1, 2, 3].map(|c| match format {
+                    RGBA8_UINT => got[c] as f32,
+                    _ => f32::from_bits(got[c]),
+                });
+                // A host may be a unit in the last place off for a byte.
+                let close = (want.iter().zip(got)).all(|(want, got)| (want - got).abs() < 1e-6);
+                assert!(
+                    close,
+                    "format {format}, {view:?}: slice {slice}, lane {lane}: {got:?}, not {want:?}"
+                );
+            }
+        }
+    }
 }
 
 /// Loads into the eight SGPRs from `first` on, for each `(first, byte)` of
