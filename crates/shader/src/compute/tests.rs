@@ -663,6 +663,11 @@ fn eight_typed_accesses_share_their_functions() {
     }
     // A load of the instruction's format counts as its text.
     assert!(!shares(&TLOAD_8_8_UNORM, 8));
+    // So does every one in a vertex's or pixel's lane, which shares from
+    // `LANE_SHARE_LEAST_BYTES` of text.
+    let most = crate::LANE_SHARE_LEAST_BYTES / crate::TYPED_CASE_BYTES;
+    let lane = lower_lane(&program(&LOAD_FORMAT.repeat(most)), STEP_LIMIT);
+    assert!(!own_text(&lane).contains("shape_args["));
 }
 
 #[test]

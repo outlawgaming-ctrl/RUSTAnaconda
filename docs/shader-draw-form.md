@@ -7877,9 +7877,11 @@ sample, and for a log line worded anew.
     KB of other cases that compile to as much, rounded up): eight of
     them share, and 35 come to 46,880 bytes. Typed loads are not
     weighed: the programs that hold most of them came to 384 KB or less.
-    Since step 119 the function is called once and a store adds 8 to 15 KB,
-    a load 10. The constant is `TYPED_CASE_BYTES`, and a load in the
-    descriptor's format counts as it too.
+    Since steps 119 and 137 the function is called once and a store or a load
+    adds 6 to 9 KB. The constant is `TYPED_CASE_BYTES`, and a load in the
+    descriptor's format counts as it too. Both count so for whole waves alone:
+    in a vertex's or pixel's lane, which pays for sharing in indexed
+    temporaries, each counts as its text.
 
     No switch and no hatch: each case runs the same statements with the
     same values.
@@ -11171,7 +11173,8 @@ sample, and for a log line worded anew.
      The run compiles with DXC (step 42), which writes a function out at each
      call. Bytes and CPU seconds of a pass that holds nothing but accesses in
      the descriptor's format, each with a function of its own, with the bytes
-     from before this step:
+     from before this step, all as HLSL 2021, which the run was told until
+     step 137:
 
      | DXC | before | two conversions | one |
      |---|---|---|---|
@@ -11183,20 +11186,24 @@ sample, and for a log line worded anew.
      | 1 `buffer_load_format_xyzw` | 23,924 | 30,332, 0.2 s | 14,728, 0.1 s |
      | 16 | 334,632 | 444,916, 6.4 s | 163,308, 1.4 s |
 
-     Told to read HLSL 2018, which takes both sides of a choice, and not 2021,
-     DXC took 2.1 s over the 7 `buffer_store_format_xyzw` of two conversions
-     and 0.5 s over those of one, 339,608 and 67,592 bytes.
+     As HLSL 2018, which takes both sides of a choice, DXC took 2.1 s over the
+     7 `buffer_store_format_xyzw` of two conversions and 0.5 s over those of
+     one, 339,608 and 67,592 bytes. With step 137's one loop over the regions
+     they come to 65,680, one of them to 14,076, and 7
+     `buffer_load_format_xyzw` to 56,592.
 
      By step 73's rule, a case counts as the text of other cases that compiles
      to as much. A typed access now compiles to as much as 3 to 5 KB of them,
      but counts as 16 KiB, as a store did before this step, and so does a load
-     in the descriptor's format: eight of either share a function. Over eight
-     `buffer_store_format_xyzw` that share FXC took 2.4 s and DXC 0.1, and with
-     a function each 46 and 0.8. With two conversions a store counted twice, so
-     that four shared; now seven have a function each, and take DXC 0.7 s and
-     87,024 bytes where they took 0.4 s and 68,052. What the shared form costs
-     the graphics card is not known, as step 73 says, nor is what a loop over
-     the channels costs it against four copies of the loop's body.
+     in the descriptor's format: eight of either share a function in whole
+     waves. In a vertex's or pixel's lane each counts as its text: step 137's
+     bound there stands for the code that the text comes to, and sharing costs
+     a lane indexed temporaries. Over eight `buffer_store_format_xyzw` that
+     share FXC took 2.4 s and DXC 0.1, and with a function each 46 and 0.8.
+     With two conversions a store counted twice, so that four shared; now
+     seven have a function each. What the shared form costs the graphics card
+     is not known, as step 73 says, nor is what a loop over the channels costs
+     it against four copies of the loop's body.
 
      **Proof:** unit tests without the game check each of the 24 formats, its
      channels' order and widths against the name the disassembler prints for
@@ -11215,8 +11222,10 @@ sample, and for a log line worded anew.
      review then found three rules that no test saw, and each was seen failing
      since: the select of 1 for `USCALED` by itself, in the interpreter and in
      the shader; the shader's refusal to store -0.0 as 0; and the order of the
-     channels' bits in a format's facts. So were the two of what a typed access
-     counts as: the load and the store.
+     channels' bits in a format's facts. So were the three of what a typed
+     access counts as: the load, the store, and neither in a lane. So was, with
+     the learned commits of step 123, that a typed load reports the address it
+     was not given and none past its buffer's bound.
 
      39 programs went into the corpus that compares the shaders with the
      interpreter: 20 that load and 19 that store. Under Wine, over vkd3d-proton

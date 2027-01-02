@@ -203,10 +203,11 @@ pub const COMPUTE_SHARE_LEAST_BYTES: usize = 1 << 17;
 pub const STATIC_ARRAY_BYTES: usize = 62 << 10;
 /// What a typed load of the descriptor's format counts for towards
 /// [`COMPUTE_SHARE_LEAST_BYTES`], and every typed store (`case_bytes`). Each
-/// is some 2 KB of text and 8 to 15 KB of compiled code, as much as 3 to 5 KB
+/// is some 2 KB of text and 6 to 9 KB of compiled code, as much as 3 to 5 KB
 /// of other cases. It counts for more, so that eight share, as they have since
 /// each was 20 KB or more (§12.4 steps 73 and 119): eight that share take FXC
-/// a tenth of the time or less, and DXC about a seventh.
+/// a tenth of the time or less, and DXC about a seventh. A vertex's or pixel's
+/// lane, which pays for sharing in indexed temporaries, counts the text alone.
 pub const TYPED_CASE_BYTES: usize = 1 << 14;
 /// The SRV register (`t5`) of `shape_rows` in a compute entry whose shape
 /// tables are read from buffers; t0 to t4 are the other entries'.
@@ -593,8 +594,8 @@ fn indexed_refusal(refusal: anaconda_wave::Refusal) -> usize {
         .expect("an indexed refusal")
 }
 
-/// What a case of this `text` counts for towards the bound its entry
-/// shares functions from: its length, but for the typed accesses that
+/// What a case of this `text` counts for towards the bound whole waves
+/// share functions from: its length, but for the typed accesses that
 /// compile to more than theirs ([`TYPED_CASE_BYTES`]).
 fn case_bytes(text: &str) -> usize {
     let typed = ["TYPED_FACTS[", "typed_store("];
@@ -606,7 +607,6 @@ fn case_bytes(text: &str) -> usize {
 
 /// The shader of `emitter`'s `cases`.
 fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limit: u32) -> Lowered {
-    let case_bytes: usize = cases.values().map(|r| case_bytes(&r.case.text)).sum();
     let needs_quad = quad::needs_quad(&emitter, cases);
     let written = emitter.stores.then(|| written_buffer(cases)).flatten();
     let holds_quads = emitter.holds_quads();
@@ -628,11 +628,12 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
     // A compute program's default and wide entries have the same cases, so
     // they choose the same form, which the shape tables a dispatch binds
     // rest on.
-    let least = if launched == emitter.wave.lanes() {
-        COMPUTE_SHARE_LEAST_BYTES
+    let (least, counted): (_, fn(&str) -> usize) = if launched == emitter.wave.lanes() {
+        (COMPUTE_SHARE_LEAST_BYTES, case_bytes)
     } else {
-        LANE_SHARE_LEAST_BYTES
+        (LANE_SHARE_LEAST_BYTES, str::len)
     };
+    let case_bytes: usize = cases.values().map(|r| counted(&r.case.text)).sum();
     let shaped = |share| {
         shape::shaped(
             cases.iter().map(|(at, r)| (*at, r.case.text.as_str())),

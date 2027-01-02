@@ -524,8 +524,9 @@ fn lanes_load_apart([stride, size, word3]: [u32; 3], numbered: u32, load: u32) -
 /// that its load was not given, a held commit's last dword, which is learned:
 /// not that of the dword after, past the bound or in it, nor of another lane,
 /// all in no held commit, also where that lane, past the bound, comes first
-/// and stops or reads 0. Of a dispatch, which runs whole waves through the
-/// same text as a mesh stage does.
+/// and stops or reads 0. So does a load in the descriptor's format, whose
+/// helpers look at the memory by themselves. Of a dispatch, which runs whole
+/// waves through the same text as a mesh stage does.
 #[test]
 fn a_wave_reports_the_first_address_its_load_was_not_given() {
     let _turn = turn();
@@ -540,11 +541,17 @@ fn a_wave_reports_the_first_address_its_load_was_not_given() {
     let from_last = 0x4c04_00bf; // v_sub_nc_u32_e32 v2, 63, v0
     let by_bytes = 0xe034_1000; // buffer_load_dwordx2 offen
     let by_records = 0xe034_2000; // buffer_load_dwordx2 idxen
+    let typed = 0xe004_1000; // buffer_load_format_xy offen
+
+    // BUF_FMT_32_32_UINT in place of the format a raw V# names.
+    let of_two = |bytes| [0, bytes, RAW_BOUNDED & !(0x7f << 12) | 62 << 12];
     for (v_sharp, numbered, load) in [
         (raw(DWORD as u32), from_first, by_bytes),
         (raw(1 << 26), from_first, by_bytes),
         (raw(DWORD as u32), from_last, by_bytes),
         (record, from_last, by_records),
+        (of_two(1 << 26), from_first, typed),
+        (of_two(2 * DWORD as u32), from_last, typed),
     ] {
         // Made first, so freed after the heaps.
         let target = Allocation::of(STORE_PATTERN);
