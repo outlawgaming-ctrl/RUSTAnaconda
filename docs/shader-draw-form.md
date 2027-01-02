@@ -2434,8 +2434,8 @@ level and the taps its footprint asks for.
   last bound as a target, cleared, put in unordered access, stored to or copied
   onto there, by a refused copy too, if the T# is one of it, else that of the
   newest texture view the title made there (device methods 18, 19 and 70,
-  `Resolve::texture_viewed`). The newest view comes first for a read once the
-  title has viewed the address itself (method 70) since. The T# must
+  `Resolve::texture_viewed`). That view comes first for a read where it is of
+  the address itself (method 70) and newer. The T# must
   be the one those methods write for it (`shader_view::sampled`, and `stored`
   for a store, whose format the host must store to) and of the shape the
   program declares, and the title's barriers must have left each level and
@@ -2458,7 +2458,9 @@ level and the taps its footprint asks for.
   title's memory there into a host texture of their own (`gpu::loaded`), once
   for each view the title makes. A draw or dispatch
   that reads one counts `Hatch::TextureLoadAssumed`. It is no placeholder,
-  though a made draw still counts one for its targets.
+  though a made draw still counts one for its targets, and a read counts one
+  where the host also drew, stored or copied at the address, or refused a copy
+  onto it, as the bytes lack that (step 139).
 - **Textures nothing wrote.** Only a store, or a copy onto it (§12.4 step
   128), makes the texture of a resource that was never a target; a read of one
   gets a null view, whose every channel is 0, also one the T# fixes at 1. A
@@ -2488,9 +2490,9 @@ level and the taps its footprint asks for.
   place in the lists. What is stored to a texture or drawn to it stays in the
   host's texture: a buffer the title lays over the same memory reads what was
   there before, and so does a view the title then makes of the address itself
-  (method 70). A texture the title streams into a resource of its own and
-  views through that (methods 18 and 19) is not loaded: it reads as 0, counted
-  as a placeholder.
+  (method 70), whose reads count as a placeholder's. A texture the title
+  streams into a resource of its own and views through that (methods 18 and 19)
+  is not loaded: it reads as 0, counted as a placeholder.
 
 ### 11.9 Open questions that need a run on the PC
 
@@ -11954,8 +11956,11 @@ sample, and for a log line worded anew.
      89 and 139), but no copy is made from there. What is known of the texels
      goes with them: each level of the destination is then written if the
      source's was, and otherwise a placeholder's, also where a draw had
-     written it before. A T# at the destination's address means the
-     destination from then on, until something else comes there (step 139).
+     written it before. None is written where the title viewed the source's
+     address itself (method 70) since the host last wrote there: the copy takes
+     the host's texels, and the title's own may stand there (step 139). A T# at
+     the destination's address means the destination from then on, until
+     something else comes there (step 139).
 
      Refused by name, and logged with the size and format of both: a box, an
      offset or rows in a buffer; two resources that differ in dimension, in
@@ -11974,11 +11979,13 @@ sample, and for a log line worded anew.
      as not written, so a draw or dispatch that samples it counts
      `Hatch::PlaceholderTexture`. That holds too where the title made no view
      of the destination and viewed its memory by the address alone: a T# there
-     is given the destination, not the older bytes. As every made draw counts
-     that one today, the copy itself counts `Hatch::CopySkipped`, in a list
-     that is reset unexecuted too. A copy into a buffer, or to or from what is
-     no live resource, still marks: nothing else would say that its bytes are
-     missing. No switch.
+     is given the destination, not the older bytes, until the title views the
+     address again. From then on it is given those bytes, which lack the copy,
+     and the read still counts (step 139). As every made draw counts that one
+     today, the copy itself counts `Hatch::CopySkipped`, in a list that is
+     reset unexecuted too. A copy into a buffer, or to or from what is no live
+     resource, still marks: nothing else would say that its bytes are missing.
+     No switch.
 
      Slot 85's source in run 334 has a barrier that names a part of it. Step
      125 applies it, so those copies should be made. What stays: a clear does
@@ -11996,10 +12003,11 @@ sample, and for a log line worded anew.
      into a smaller texture and the texels of both read back; one of a level
      and one of a slice onto another of its texture, while the rest is in
      other states, and their texels; the states, and that what the destination
-     is owed is recorded before the copy; the levels written and not;
-     unordered access for a destination made by a copy, where the title allows
-     it; the texture an address means, after a refused copy too, of one slice
-     and of an array; and the two reasons for a source with no host texture.
+     is owed is recorded before the copy; the levels written and not, also
+     after a view of the source's address; unordered access for a destination
+     made by a copy, where the title allows it; the texture an address means,
+     after a refused copy too, of one slice and of an array; and the two
+     reasons for a source with no host texture.
      Each of these was seen failing with its rule taken out. Not tested: the
      log's totals by reason. Not yet run on WARP. Not run in the game.
 
@@ -12722,16 +12730,30 @@ sample, and for a log line worded anew.
 
      A T# names what came last at its address: a resource bound as a target,
      cleared, stored to, put in unordered access or copied onto, by a refused
-     copy too, or the title's view of the address itself. The T# of a resource
-     object laid there before that view, of the same description, is the same
-     T#, so it is then given what the address holds, for one slice and for an
-     array. Only a read means the view: a store still names the resource, and so
-     does a read by a T# of another description. A view counts from the title's
-     call, not from its place in the lists.
+     copy too, or the title's newest view there, where that is of the address
+     itself. The T# of a resource object laid there before that view, of the
+     same description, is the same T#, so it is then given what the address
+     holds, for one slice and for an array. Only a read means the view: a store
+     still names the resource, and so does a read by a T# of another
+     description. A view counts from the title's call, not from its place in the
+     lists.
 
-     A limit: what the host drew, stored or copied there is not in the title's
-     memory, so a view made after it gives the older bytes, which
-     `Hatch::TextureLoadAssumed` counts.
+     A limit: a view after the host's work there may mean bytes the title wrote
+     since, or what that work left, and nothing says which. The host takes it
+     for the title's bytes. They lack what the host drew, stored or copied, so
+     each read of them counts `Hatch::PlaceholderTexture` too, also where the
+     host's work came after the view. That counts too many, as the bytes are
+     right where the title did write them since; and too few where the work was
+     at another address of the same memory or of a resource released since, as
+     the host then knows of none there.
+
+     Two uses still take the host's older texture after the title viewed the
+     address: a read by a T# the newest view is not of, as where the title
+     views the memory there in two descriptions, or views a resource there that
+     nothing has used yet; and a copy from that resource (step 128). The title's
+     newer bytes, if it wrote any, are missed. Such a read, and one of what such
+     a copy wrote, count `Hatch::PlaceholderTexture` too, until the host binds,
+     clears, stores to or copies onto the resource again, any level of it.
 
      No switch. Each draw or dispatch that reads one counts
      `Hatch::TextureLoadAssumed`, as since step 89: that the bytes lie in this
@@ -12755,9 +12777,11 @@ sample, and for a log line worded anew.
      On a software adapter in a container: each level of each slice loaded,
      from the first slice and from a later one on; the texture a T# of slices
      or cubes is given; what a T# names after a view of the address, a copy
-     refused and made, a store and a target of another format, of one slice and
-     of an array; the loads of whole numbers, of four too, against the
-     interpreter; and end to end, a dispatch that reads the slices of a 1x1
+     refused and made, a view of a resource nothing used, a store and a target
+     of another format, of one slice and of an array, and which of those reads
+     count as a placeholder's, with the line said of them; the loads of whole
+     numbers, of four too, against the interpreter; and end to end, a dispatch
+     that reads the slices of a 1x1
      texture of 12 from the first and from the sixth, its two cubes and its
      first slice alone, a cube of R8G8B8A8_UINT, three of the 7 levels of a
      texture of 128 by 72 floats in layout 0x100, and a later level of two
@@ -12769,7 +12793,14 @@ sample, and for a log line worded anew.
      address, which name a layout whose order is not known; the lines of an
      image not given because no store runs through its format, as a refused
      view of either new format no longer shows that; and the `textures loaded
-     so far` line, whose levels now count each slice's.
+     so far` line, whose levels now count each slice's. And the lines `the
+     texture at ..: resource .. was ..`, for each address at most one of a read
+     given title memory's bytes and one of a read given a host texture: what the
+     host did there, and whether before or after the title's last view by
+     address. One `copied onto there before` it and given title memory's bytes
+     is a texture the title moved by a copy and then viewed by its address,
+     unless it wrote there since: if there are such, a copy has to outlast a
+     later view.
 
 140. Built, the textures in 64 KiB tiles (layout 0x10a) whose elements have 4
      bytes: R8G8B8A8, R10G10B10A2, R11G11B10, R16G16, R32 and the others of

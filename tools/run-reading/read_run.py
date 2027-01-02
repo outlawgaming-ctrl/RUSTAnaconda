@@ -662,6 +662,8 @@ ROWS = [
      "view creation by method {=70} not served: {_}refused: {why}", ()),
     ("139 140", "layouts and element sizes not known", forms,
      "the T# at {_} for {_}: {why} is not known", ()),
+    ("139", "textures where both the host and the title may have put texels", forms,
+     "the texture at {_}: resource {_} was {why}", ()),
 ]
 
 

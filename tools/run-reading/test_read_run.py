@@ -28,6 +28,8 @@ LITERAL = re.compile(
     re.S,
 )
 PLACEHOLDER = re.compile(r"\{[^{}]*\}")
+# The most lines a report of one log has: it is read by eye.
+MOST_LINES = 160
 # Ways of reading whose names are texts of the log; of the others they are
 # our labels.
 LOOKS_FOR_NAMES = (
@@ -268,7 +270,7 @@ class Report(unittest.TestCase):
     def test_a_survey_with_none_left_is_one_line(self):
         said = list(read_run.report([(*self.LOG, "x survey: stage 1, 9 dwords | load: s_load x1")]))
         self.assertEqual(sum(read_run.SURVEY_OK in line for line in said), 1)
-        self.assertLessEqual(len(said), 150)
+        self.assertLessEqual(len(said), MOST_LINES)
 
     def test_a_damaged_byte_is_printed_as_ascii(self):
         said = list(read_run.report([[refused("draws", "Inven\ufffded 5")]]))
@@ -276,7 +278,7 @@ class Report(unittest.TestCase):
 
     def test_lines_stay_few_and_short(self):
         said = list(read_run.report([self.LOG]))
-        self.assertLessEqual(len(said), 150)
+        self.assertLessEqual(len(said), MOST_LINES)
         long = "x: a wave was not given 0x5: " + "invented " * 99
         self.assertLess(max(map(len, read_run.report([[long] * 2]))), 300)
 
@@ -675,6 +677,12 @@ SAMPLES = [
      {"layouts and element sizes not known": "1: 1 x texture layout 0x105's element order"}),
     (not_known("the tiled order of {bytes}-byte elements is not known", 12),
      {"layouts and element sizes not known": "1: 1 x the tiled order of 12-byte elements"}),
+    (("the texture at {address:#x}: resource {resource:#x} was {by} there {order} the title's last "
+      "view by address; given {given}", "0x5", "0x6", ("put in unordered access",), ("before",),
+      ("title memory's bytes",)),
+     {"textures where both the host and the title may have put texels":
+      "1: 1 x put in unordered access there before the title's last view by address; given title "
+      "memory's bytes"}),
     *[(("{h:?} {}\\n", re.findall(r"\w+", template)[0], 3),
        {what: "3 LEFT" if how is read_run.hatch_gone else "3"})
       for _, what, how, template, _ in read_run.ROWS
