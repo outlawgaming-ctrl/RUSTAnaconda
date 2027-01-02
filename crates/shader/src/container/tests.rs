@@ -1895,11 +1895,12 @@ fn a_draw_entry_learns_when_its_rows_name_the_view_heap() {
 
 #[test]
 fn a_wide_draw_entry_that_does_not_learn_is_what_it_was_before_any_did() {
-    // Pinned on the text before step 134.
+    // Pinned on the text before step 134, and again when step 119's typed
+    // helpers left the prelude: the texts diffed to differ in that alone.
     let texts = wide_entries([3, 16, 1, 0, 0x109]).map(|(_, text)| text);
     assert_eq!(
         crate::tests::digest(&texts.concat()),
-        7_543_136_744_315_222_675,
+        7_810_137_630_724_491_939,
         "{texts:?}"
     );
 }

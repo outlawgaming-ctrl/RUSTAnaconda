@@ -477,8 +477,8 @@ invalid ones), a channel select that is reserved or names a channel the
 format lacks, an element not aligned to its channel size or straddling
 the stride or `num_records` it is checked against, and a NaN of 16 bits
 or fewer. The lowering reads a MUBUF load's format through a table of
-128 entries (`TYPED_FACTS`) and an MTBUF load's as a constant, and
-normalizes whole channels by constant shifts only.
+128 entries (`TYPED_FACTS`) and an MTBUF load's as a constant, and makes
+the four channels at once, by the same arithmetic for every format.
 
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources
 plan's D5) runs when it writes only MODE bits 7:0, leaves single floats
@@ -7874,9 +7874,9 @@ sample, and for a log line worded anew.
     KB of other cases that compile to as much, rounded up): eight of
     them share, and 35 come to 46,880 bytes. Typed loads are not
     weighed: the programs that hold most of them came to 384 KB or less.
-    Since step 119 the constant is `TYPED_CASE_BYTES`, a store in the
-    descriptor's format counts twice, so that four share, and a load in the
-    descriptor's format counts once.
+    Since step 119 the function is called once and a store adds 8 to 15 KB,
+    a load 10. The constant is `TYPED_CASE_BYTES`, and a load in the
+    descriptor's format counts as it too.
 
     No switch and no hatch: each case runs the same statements with the
     same values.
@@ -11119,49 +11119,75 @@ sample, and for a log line worded anew.
      was. No switch and no new hatch: a `d16` load counts as approximate as
      before, and nothing else is.
 
-     **The shader.** An access that may meet one of these formats calls
-     `packed_lane` or `packed_typed_store` (`packed.hlsl`,
-     `packed_store.hlsl`). They have the functions that were there move the
-     element as one dword, or as integers, and make the channels from that,
-     four at once. A `buffer_load_format_*` takes its format from the
-     descriptor as it runs, so every program with one holds them and its text
-     changed; an access whose instruction names a plain format, and every
-     program without a typed access, kept theirs byte for byte. Compared in two
-     trees with a target folder each: 361 texts of 38 programs of the corpus
-     changed, every one of them with the helpers, and the texts of the other
-     12,329 pairs of a program and an entry did not. By FXC a wave's entry with
-     one `buffer_load_format_xyzw` went from 41,240 to 46,640 bytes, a pass
-     with one `buffer_store_format_x` from 40,260 to 47,204 and with one
-     `buffer_store_format_xyzw` from 71,412 to 82,340, and a store took it
-     about half as long again.
+     **The shader.** One function loads every format and one stores it,
+     `typed_lane` (`typed.hlsl`) and `typed_store` (`store.hlsl`). Each finds
+     the element, then goes over its channels, a packed element's one dword
+     counting as one, in a loop that names no channel by its number: a loop
+     that indexes a vector FXC unrolls, and the memory's regions are read by
+     four copies of its body. The values are made from the channels' bits, and
+     the bits from the values, four at once and in one way for every format
+     (`field_channels`, `fields_stored`). A store's lanes are checked and then
+     written by two turns of one loop, so its function is called once. A
+     format's facts hold the bits of each channel, and a number of at most 16
+     bits is made a float by one conversion, which is exact; the rest is
+     arithmetic on integers, as before. No side of a choice reads memory or
+     state, so the text means the same where a compiler takes both.
 
-     The run compiles with DXC (step 42), which writes the helpers out at each
-     call, and there more is added. Bytes of a pass that holds nothing but
-     accesses in the descriptor's format, before this step and with it, each
-     with a function of its own:
+     These helpers and the table of the formats left the prelude, which every
+     program holds, and a program with a typed access adds them. So the text of
+     every program changed once more. The 5,858 texts of the corpus's 1,195
+     programs without a typed access lost those lines and one comment and are
+     otherwise the same, and ten of them gave the same bytes by either
+     compiler.
 
-     | accesses | before | now |
+     This step was first built with the functions of the plain formats as they
+     were and a second conversion around them, as a `buffer_load_format_*`
+     takes its format from the descriptor as it runs. Each access then paid for
+     both conversions, a channel at a time and four at once, and a store for
+     each of them twice. CPU seconds and bytes of that text and of this one by
+     FXC, under Wine, on a machine shared with other work, where one text took
+     up to twice as long from one time to the next:
+
+     | FXC | two conversions | one |
      |---|---|---|
-     | 1 `buffer_store_format_x` | 48,612 | 59,220 |
-     | 7 | 324,572 | 401,984 |
-     | 1 `buffer_store_format_xyzw` | 48,864 | 67,088 |
-     | 7 | 326,536 | 462,236 |
-     | 7 `buffer_store_format_d16_xyzw` | 368,068 | 503,776 |
-     | 1 `buffer_load_format_xyzw` | 23,924 | 30,332 |
-     | 16 | 334,632 | 445,120 |
+     | 1 `buffer_load_format_xyzw`, a wave | 15.5 s, 46,640 | 1.0 s, 22,336 |
+     | the same, a vertex | 2.4 s, 38,628 | 0.4 s, 14,568 |
+     | the same, a pixel | 2.5 s, 38,620 | 0.5 s, 14,560 |
+     | 1 `buffer_store_format_x`, a pass | 45.8 s, 47,204 | 1.1 s, 15,584 |
+     | 1 `buffer_store_format_xyzw`, a pass | 67.1 s, 82,340 | 1.4 s, 16,872 |
+     | 3, a pass | 427 s, 229,396 | 7.6 s, 34,924 |
+     | 1 `tbuffer_store_format_xy`, a wave | 13.1 s, 21,164 | 1.3 s, 9,832 |
+     | the corpus's 8 slowest that write | 1,078 s, 1,353,424 | 64 s, 482,144 |
 
-     DXC took about twice as long or more over 7 of the stores and over the 16
-     loads; the machine was shared, so that is rough. So seven stores came past
-     the 450 KB from which a driver's time rises faster than the size (step
-     73), and the title's programs that hold most loads, 384 KB at the most
-     then, would have grown by about a third. By step 73's rule, a case counts
-     as the text of other cases that compiles to as much: a store in the
-     descriptor's format now as 32 KiB, twice what it did, and a load in it as
-     16 KiB and not its 2 KB of text. Four such stores or eight such loads
-     share a function, and come to 68,096 and 31,120 bytes. An access whose
-     instruction names the format counts as before. What the shared form costs
-     the graphics card is not known, as step 73 says. No text of the corpus
-     changed by this.
+     The run compiles with DXC (step 42), which writes a function out at each
+     call. Bytes and CPU seconds of a pass that holds nothing but accesses in
+     the descriptor's format, each with a function of its own, with the bytes
+     from before this step:
+
+     | DXC | before | two conversions | one |
+     |---|---|---|---|
+     | 1 `buffer_store_format_x` | 48,612 | 59,220, 0.7 s | 13,696, 0.1 s |
+     | 7 | 324,572 | 401,960, 18.8 s | 67,168, 1.1 s |
+     | 1 `buffer_store_format_xyzw` | 48,864 | 67,088, 0.5 s | 16,528, 0.1 s |
+     | 7 | 326,536 | 462,148, 6.1 s | 87,024, 0.7 s |
+     | 7 `_d16_xyzw` | 368,068 | 503,732, 8.9 s | 106,228, 0.9 s |
+     | 1 `buffer_load_format_xyzw` | 23,924 | 30,332, 0.2 s | 14,728, 0.1 s |
+     | 16 | 334,632 | 444,916, 6.4 s | 163,308, 1.4 s |
+
+     Told to read HLSL 2018, which takes both sides of a choice, and not 2021,
+     DXC took 2.1 s over the 7 `buffer_store_format_xyzw` of two conversions
+     and 0.5 s over those of one, 339,608 and 67,592 bytes.
+
+     By step 73's rule, a case counts as the text of other cases that compiles
+     to as much. A typed access now compiles to as much as 3 to 5 KB of them,
+     but counts as 16 KiB, as a store did before this step, and so does a load
+     in the descriptor's format: eight of either share a function. Over eight
+     `buffer_store_format_xyzw` that share FXC took 2.4 s and DXC 0.1, and with
+     a function each 46 and 0.8. With two conversions a store counted twice, so
+     that four shared; now seven have a function each, and take DXC 0.7 s and
+     87,024 bytes where they took 0.4 s and 68,052. What the shared form costs
+     the graphics card is not known, as step 73 says, nor is what a loop over
+     the channels costs it against four copies of the loop's body.
 
      **Proof:** unit tests without the game check each of the 24 formats, its
      channels' order and widths against the name the disassembler prints for
@@ -11173,13 +11199,15 @@ sample, and for a log line worded anew.
      (each new format's number kind, each packed one's order, each scaled one's
      width; 11 bits read as 10 and 10 as 11; the signs; subnormals, infinity
      and NaN; the select of 1; the alignment; the `d16` refusal; the store's
-     exactness), 10 in which text an access gets, and 43 in the shader's
-     helpers, run on the graphics adapter below. A review then found three
-     rules that no test saw, and each was seen failing since: the select of 1
-     for `USCALED` by itself, in the interpreter and in the shader; the
-     shader's refusal to store -0.0 as 0; and the order of the channels' bits
-     in a format's facts. So were the three of what a typed access counts as:
-     the load, the store, and the store counted twice.
+     exactness), and 90 in the shader's helpers and their calls as they are
+     now, run on the graphics adapter below. One more, the rounding of a stored
+     quotient, no test can see: of every quotient of 16 bits or fewer the
+     product is the whole number already, and no other value is stored. A
+     review then found three rules that no test saw, and each was seen failing
+     since: the select of 1 for `USCALED` by itself, in the interpreter and in
+     the shader; the shader's refusal to store -0.0 as 0; and the order of the
+     channels' bits in a format's facts. So were the two of what a typed access
+     counts as: the load and the store.
 
      39 programs went into the corpus that compares the shaders with the
      interpreter: 20 that load and 19 that store. Under Wine, over vkd3d-proton
@@ -11188,15 +11216,33 @@ sample, and for a log line worded anew.
      does, and the 82 that write the memory too; so do the 39 compiled by DXC.
      Two of the 39 were changed after that, for the review's first two rules,
      and run again, with the parts of the corpus that hold them; eight loads
-     that share a function were run there by FXC. As the corpus grew and FXC
-     takes longer over it, its tests went from 8 parts to 12 (16 since the
-     join with the steps after this one), and those of the programs that write
-     from 24 to 40 (60 since that join, as one of the 40 took 252 s of CI's
-     300 with no shader compiled before). The tests pass on WARP in Windows
-     CI. Part 7 of the 16 first ran into CI's 300 s there, with no shader
-     compiled before: the new programs had moved two of step 121's into it
-     that summed fourteen pairs of doubles each, and FXC's time grows with the
-     square of the sums in a program. They are now programs of two pairs.
+     that share a function were run there by FXC.
+
+     That was with two conversions. With one, every value of a channel of 16
+     bits or fewer, and some 4,000 of one of 32, was loaded there in each of
+     the 63 formats, and what each gives was stored, with the floats next to
+     it, its negative and others: 5,774,480 loads and 24,540,968 stores of a
+     channel, by FXC and by DXC, each as the interpreter has it. The corpus's
+     111 programs with a typed access that are given no memory to write, and
+     its 49 that are, leave each wave and the memory as the interpreter does,
+     by FXC and by DXC told to read HLSL 2021 and then 2018. Six of them are
+     new: no program had shown the refusals of a channel not given before one
+     that is, of an element past its stride or a raw bound, of a NaN before a
+     channel not given and of an SGPR offset that leaves the range, nor an
+     offset of 4 GiB. One more stopped at its third store of six, whose SGPR
+     offset was a constant, and now goes through them all. The whole corpus
+     passes there by FXC as well, and its slowest test took 122 s.
+
+     As the corpus grew and FXC took longer over it, its tests went from 8
+     parts to 12 (16 since the join with the steps after this one), and those
+     of the programs that write from 24 to 40 (60 since that join, as one of
+     the 40 took 252 s of CI's 300 with no shader compiled before). With the
+     two conversions they pass on WARP in Windows CI. Part 7 of the 16 first
+     ran into CI's 300 s there, with no shader compiled before: the new
+     programs had moved two of step 121's into it that summed fourteen pairs of
+     doubles each, and FXC's time grows with the square of the sums in a
+     program. They are now programs of two pairs. With one conversion FXC takes
+     less, the parts stay as many, and the tests are not yet run on WARP.
      Nothing here was run on a real card. Not run in the game.
 
      **To read from the next run:** no stop should say `a typed buffer format
@@ -11207,7 +11253,7 @@ sample, and for a log line worded anew.
      format does not hold exactly` mean that the title needs a rule that was
      read nowhere. Read how long the compute pipelines take to make, and the
      largest of them, against the run before: this step makes each typed access
-     in the descriptor's format larger, and more programs share functions.
+     smaller, and the loads in the descriptor's format share functions too.
 
 120. Built, the image reads that steps 84 to 114 left out and run 82's survey
      holds, all in compute shaders: `image_gather4_lz_o` (55 times in 6

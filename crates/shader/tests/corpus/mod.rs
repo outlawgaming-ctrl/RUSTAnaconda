@@ -1563,8 +1563,8 @@ pub const FLOWS: &[&[u32]] = &[
         0x0000_01fc,
         0xea46_1000, // tbuffer_store_format_d16_xyz v[6:7], v2, s[0:3], 0 format:[BUF_FMT_32_32_32_UINT] offen
         0x8020_0602,
-        0xe8b4_1000, // tbuffer_store_format_d16_x v8, v1, s[0:3], 4 format:[BUF_FMT_32_FLOAT] offen
-        0x8420_0801,
+        0xe8b4_1004, // tbuffer_store_format_d16_x v8, v1, s[0:3], 0 format:[BUF_FMT_32_FLOAT] offen offset:4
+        0x8020_0801,
         0x3612_12ff, // v_and_b32 v9, 0xbfffbfff, v9
         0xbfff_bfff,
         0xe8ed_1200, // tbuffer_store_format_d16_xy v9, v2, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen offset:512
@@ -1854,7 +1854,8 @@ pub const FLOWS: &[&[u32]] = &[
         0x8000_0401,
         ENDPGM,
     ],
-    // 2_10_10_10_UINT with the same selects, whose 1 is 1.
+    // 2_10_10_10_UINT, or, where s4 is odd, _SINT, with the same selects,
+    // whose 1 is 1.
     &[
         0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
         0xffff_ff00,
@@ -1863,9 +1864,87 @@ pub const FLOWS: &[&[u32]] = &[
         0xbe82_03c1, // s_mov_b32 s2, -1
         0xbe83_03ff, // s_mov_b32 s3, 0x1103614f
         0x1103_614f,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8c04, // s_lshl_b32 s4, s4, 12
+        0x8803_0403, // s_or_b32 s3, s3, s4
         0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
         0x0000_03fc,
         0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 16_16_16_16_UINT at the first dword given or, where s4 is odd, at the one
+    // before it: the refusal of its first two channels (NOT_GIVEN) stands,
+    // though the others are given.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x8080_0400, // s_sub_u32 s0, s0, s4
+        0xea2b_0000, // tbuffer_load_format_xyzw v[4:7], off, s[0:3], 0 format:[BUF_FMT_16_16_16_16_UINT]
+        0x8000_0400,
+        ENDPGM,
+    ],
+    // 8_UINT at byte 16 or, where s4 is odd, at 4 GiB, -16 and 16, where none is
+    // given (NOT_GIVEN).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8505_80d0, // s_cselect_b32 s5, -16, 0
+        0x7e02_0205, // v_mov_b32 v1, s5
+        0xe828_1010, // tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_8_UINT] offen offset:16
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 16_16_16_16_UINT in the second half of a record of 16 bytes (OOB_SELECT 0)
+    // or, where s4 is odd, from its last dword on, past its end
+    // (ELEMENT_STRADDLES).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_03c0, // s_mov_b32 s2, 64
+        0xbe83_03ff, // s_mov_b32 s3, 0x1014fac
+        0x0101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x3602_00bf, // v_and_b32 v1, 63, v0
+        0x7e04_0204, // v_mov_b32 v2, s4
+        0xea2b_3008, // tbuffer_load_format_xyzw v[4:7], v[1:2], s[0:3], 0 format:[BUF_FMT_16_16_16_16_UINT] idxen offen offset:8
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // Through a bound of 0x102 bytes (OOB_SELECT 3): 16_UINT with an index
+    // past it gives 0; then 16_16_UINT without one, of the last whole element
+    // within it or, where s4 is odd, the one after, which is refused
+    // (NOT_GIVEN), though its memory is given.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_03ff, // s_mov_b32 s2, 0x102
+        0x0000_0102,
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x7e02_0204, // v_mov_b32 v1, s4
+        0xe858_2104, // tbuffer_load_format_x v6, v1, s[0:3], 0 format:[BUF_FMT_16_UINT] idxen offset:260
+        0x8000_0601,
+        0xe8d9_10fc, // tbuffer_load_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_UINT] offen offset:252
         0x8000_0401,
         ENDPGM,
     ],
@@ -2561,6 +2640,51 @@ pub const FLOWS: &[&[u32]] = &[
         0x7e0a_0205, // v_mov_b32 v5, s5
         0xea27_1000, // tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SSCALED] offen
         0x8000_0401,
+        ENDPGM,
+    ],
+    // -2.0 and -0.0 stored by 16_16_FLOAT, then 16_16_16_16_FLOAT loaded from
+    // there or, where s4 is odd, from the last dword given, a NaN then: the NaN
+    // (HALF_NAN) comes before the last two channels, at none (NOT_GIVEN).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8505_80ff, // s_cselect_b32 s5, 0x7e00, 0
+        0x0000_7e00,
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x7e02_0204, // v_mov_b32 v1, s4
+        0x7e08_02f5, // v_mov_b32 v4, -2.0
+        0x7e0a_02ff, // v_mov_b32 v5, 0x80000000
+        0x8000_0000,
+        0x7e0c_0205, // v_mov_b32 v6, s5
+        0xe8ed_13f8, // tbuffer_store_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_FLOAT] offen offset:1016
+        0x8000_0401,
+        0xe070_03fc, // buffer_store_dword v6, off, s[0:3], 0 offset:1020
+        0x8000_0600,
+        0xea3b_13f8, // tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_FLOAT] offen offset:1016
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 32_UINT stored at the last whole element within a bound of 0x102 bytes
+    // (OOB_SELECT 3) or, where s4 is odd, at the one after, which the SGPR
+    // offset alone moves past the bound (SOFFSET_RANGE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_03ff, // s_mov_b32 s2, 0x102
+        0x0000_0102,
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0xe8a4_00fc, // tbuffer_store_format_x v4, off, s[0:3], s4 format:[BUF_FMT_32_UINT] offset:252
+        0x0400_0400,
         ENDPGM,
     ],
     // A packed element out of range stores nothing, whatever it is given: v4 to
