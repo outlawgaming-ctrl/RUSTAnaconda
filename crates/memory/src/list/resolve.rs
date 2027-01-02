@@ -2125,21 +2125,23 @@ fn given_at(address: u64, regions: impl Iterator<Item = (u64, u64)>, low: usize)
 /// size, the depth target, what is drawn (`work`: [`draw_work`] or
 /// [`mesh_work`]), and the first viewport and scissor.
 pub fn made_line(draw: &Bindings, work: &str) -> String {
-    let target = |t: &Target| {
-        let d = resource_description(&t.resource);
-        format!(
-            "{:#x} format {} {}x{}",
-            t.view.resource, t.view.format, d.width, d.height
-        )
-    };
-    let targets: Vec<String> = draw.targets.iter().map(target).collect();
+    let targets: Vec<String> = draw.targets.iter().map(target_said).collect();
     format!(
         "description {}: first made draw: targets [{}], depth {}, {work}, viewport {:?}, scissor {:?}",
         draw.description,
         targets.join(", "),
-        draw.depth.as_ref().map_or("none".to_string(), target),
+        draw.depth.as_ref().map_or("none".to_string(), target_said),
         draw.viewports.first(),
         draw.scissors.first(),
+    )
+}
+
+/// `target` as a draw's lines say it: its resource, format and size.
+pub(super) fn target_said(target: &Target) -> String {
+    let d = resource_description(&target.resource);
+    format!(
+        "{:#x} format {} {}x{}",
+        target.view.resource, target.view.format, d.width, d.height
     )
 }
 

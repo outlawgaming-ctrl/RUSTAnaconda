@@ -95,10 +95,10 @@ use anaconda_memory::list::query::{Queries, Query, ReadSamples, Resolve as Query
 use anaconda_memory::list::replay::{
     indirect_empty_said, mesh_stale_said, passed_log_mark, refuse_all, replay, sample_masks_said,
     ArgumentRead, Barrier, Bindings, Clear, ComputeDispatch, DepthStencilClear, Dispatch, Draw,
-    Executed, FirstDispatches, FirstMeshIndirects, Frame, Host, IndirectKind, Made, MadeDispatch,
-    MeshDraw, MeshIndirectRefused, MeshRead, Stale, Tally, Unresolved, COMPUTE_STALE_BY,
-    MARKED_DISPATCHES, MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS, MESH_STALE_BY, STATE_REFUSED,
-    VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
+    DrawRefused, Executed, FirstDispatches, FirstDraws, FirstMeshIndirects, Frame, Host,
+    IndirectKind, Made, MadeDispatch, MeshDraw, MeshIndirectRefused, MeshRead, Stale, Tally,
+    Unresolved, COMPUTE_STALE_BY, MARKED_DISPATCHES, MARKED_MESH, MARKED_REFUSED, MARKED_SLOTS,
+    MESH_STALE_BY, STATE_REFUSED, VIEWPORT_BOUNDS_MAX, VIEWPORT_BOUNDS_MIN,
 };
 use anaconda_memory::list::resolve::{
     differing_texels, draw_passes, list_takes_passes, probe_points, texels_line, StopsRead,
@@ -967,9 +967,10 @@ fn log_totals(
 
 /// Logs the run's `refused` `what` by reason, most first, with the
 /// [`Unresolved::State`] ones of draws split by kind and the
-/// [`Unresolved::Marked`] ones split by the list slot `marked` counts them
-/// by: which gap drops the most work (run 140: 75,778 dropped, each reason
-/// logged once). The line ends with `also`.
+/// [`Unresolved::Marked`] ones counted at each list slot that marked before
+/// them, so those counts may add up to more than the refusals (§12.4 step
+/// 129): which gap drops the most work (run 140: 75,778 dropped, each
+/// reason logged once). The line ends with `also`.
 fn log_refused_totals(
     what: &str,
     refused: &Tally,
@@ -1078,9 +1079,12 @@ pub struct Replayer {
     /// Indirect mesh reads of an x not 0 logged so far in the run: of
     /// counts the CPU left, and after GPU work.
     mesh_reads_logged: [u32; 2],
-    /// How many refused dispatches of each compute program were logged.
+    /// How many refused dispatches of each compute program were logged for
+    /// each reason.
     dispatches_logged: FirstDispatches,
-    /// How many refused indirect mesh dispatches were logged.
+    /// The draws refused before the host that were logged.
+    draws_logged: FirstDraws,
+    /// The descriptions whose refused indirect mesh dispatch was logged.
     mesh_indirects_logged: FirstMeshIndirects,
     /// Indirect arguments refused so far in the run, by reason: each
     /// reason is logged the first time.
@@ -1182,6 +1186,7 @@ impl Replayer {
             indirect_empty: (0, 0),
             mesh_reads_logged: [0; 2],
             dispatches_logged: FirstDispatches::default(),
+            draws_logged: FirstDraws::default(),
             mesh_indirects_logged: FirstMeshIndirects::default(),
             indirect_refused: Tally::default(),
             empty_logged: BTreeSet::new(),
@@ -1305,6 +1310,7 @@ impl Replayer {
             probes: Vec::new(),
             copies_logged: &mut self.copies_logged,
             dispatches_logged: &mut self.dispatches_logged,
+            draws_logged: &mut self.draws_logged,
             mesh_indirects_logged: &mut self.mesh_indirects_logged,
             mesh_reads_logged: &mut self.mesh_reads_logged,
             indirect_refused: &mut self.indirect_refused,
@@ -1977,11 +1983,14 @@ struct Recorder<'a> {
     probes: Vec<Probed>,
     /// The texture copies logged, across the replayer's executes.
     copies_logged: &'a mut FirstCopies,
-    /// How many refused dispatches of each compute program were logged,
-    /// across the replayer's executes.
+    /// How many refused dispatches of each compute program were logged for
+    /// each reason, across the replayer's executes.
     dispatches_logged: &'a mut FirstDispatches,
-    /// How many refused indirect mesh dispatches were logged, across the
+    /// The draws refused before the host that were logged, across the
     /// replayer's executes.
+    draws_logged: &'a mut FirstDraws,
+    /// The descriptions whose refused indirect mesh dispatch was logged,
+    /// across the replayer's executes.
     mesh_indirects_logged: &'a mut FirstMeshIndirects,
     /// How many indirect mesh reads of an x not 0 were logged of each kind,
     /// across the replayer's executes.
@@ -2599,11 +2608,11 @@ impl Host for Recorder<'_> {
         }
     }
 
-    /// Logs each compute program's first refused dispatches: which programs
-    /// run, with what groups and root arguments (docs/shader-draw-form.md
-    /// §12.4 step 7), and its first refused for a store through a read-only
-    /// view, with the slot (step 118); and keeps the program of one refused for stale
-    /// indirect arguments, whose pipeline replay never asks for (step 39).
+    /// Logs each compute program's first refused dispatches of each reason:
+    /// which programs run, with what groups and root arguments
+    /// (docs/shader-draw-form.md §12.4 steps 7 and 129); and keeps the
+    /// program of one refused for stale indirect arguments, whose pipeline
+    /// replay never asks for (step 39).
     fn refused_dispatch(&mut self, dispatch: &Dispatch) {
         if let (Unresolved::ComputeIndirectStale, Some(program)) =
             (dispatch.why, dispatch.program())
@@ -2618,12 +2627,21 @@ impl Host for Recorder<'_> {
         }
     }
 
-    /// Logs the first refused indirect mesh dispatches, each with the
-    /// compute dispatches and buffer barriers its list holds before it:
-    /// which pass may write its count (docs/shader-draw-form.md §12.4 step
-    /// 7).
+    /// Logs a draw refused before [`Host::draw`] or [`Host::mesh`] was
+    /// asked, whose lines name the ones they refuse
+    /// (docs/shader-draw-form.md §12.4 step 129).
+    fn refused_draw(&mut self, draw: &DrawRefused) {
+        if self.draws_logged.take(draw) {
+            eprintln!("[graphics] replay: {draw}");
+        }
+    }
+
+    /// Logs each description's first refused indirect mesh dispatch, with
+    /// the compute dispatches and buffer barriers its list holds before it:
+    /// which pass may write its count (docs/shader-draw-form.md §12.4 steps
+    /// 7 and 129).
     fn refused_mesh_indirect(&mut self, mesh: &MeshIndirectRefused) {
-        if self.mesh_indirects_logged.take(mesh) {
+        if self.mesh_indirects_logged.take(mesh.description, 1) {
             eprintln!("[graphics] replay: {mesh}");
         }
     }
@@ -2677,8 +2695,8 @@ impl Host for Recorder<'_> {
         }
     }
 
-    /// Logs each writer of unknown writes once, as running over every open
-    /// buffer, for its first writers ([`FirstUnknownWriters`]): one line,
+    /// Logs each writer of unknown writes once for each reason, as running
+    /// over every open buffer ([`FirstUnknownWriters`]): one line,
     /// not one per buffer (docs/shader-draw-form.md §12.4 step 20); marks
     /// it urgent once a mesh draw waits on any buffer
     /// ([`UrgentMarks::staled_every_open`], step 39).
@@ -2690,13 +2708,6 @@ impl Host for Recorder<'_> {
             let program = program.map_or("none".to_string(), |p| p.to_string());
             eprintln!("[graphics] replay: program {program} ({why:?}) ran with writes unknown over every open buffer");
         }
-    }
-
-    /// Takes the log slot the queue took for an indirect mesh dispatch
-    /// replay did not refuse, so the ones logged are the ones whose
-    /// tables the queue read.
-    fn unshown_mesh_indirect(&mut self, buffer: u64) {
-        self.mesh_indirects_logged.take_buffer(buffer);
     }
 }
 

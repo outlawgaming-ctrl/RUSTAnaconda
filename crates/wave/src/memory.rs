@@ -605,7 +605,8 @@ fn nearest(float: f64, max: u32, low: f64) -> u32 {
 /// What it gives a pointer load whose base pair is not a canonical
 /// address: upper 16 bits set or not dword-aligned. How the hardware reads
 /// through one is not established here.
-pub const LOAD_POINTER: Refusal = Refusal::Operand;
+pub const LOAD_POINTER: Refusal =
+    Refusal::Unestablished("a pointer load through a pair that is not a canonical address");
 
 /// SGPRs a buffer descriptor takes.
 const DESCRIPTOR_SGPRS: u8 = 4;

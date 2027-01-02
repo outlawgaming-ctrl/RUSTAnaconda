@@ -508,11 +508,7 @@ impl Wave64 {
     ) -> Result<Stepped, Error> {
         let (program, at) = (code.run(place.run), place.at);
         let (inst, len) = decode_wave(program, at, self.wave).map_err(Error::Decode)?;
-        let refused = |refusal| Error::Refused {
-            offset: at,
-            instruction: inst.to_string(),
-            refusal,
-        };
+        let refused = |refusal| Error::refused(program, at, &inst, refusal);
         let next = at + len;
         let within = |at| jump::Place { run: place.run, at };
         // Code::new gave a fetch only to a main run whose first instruction

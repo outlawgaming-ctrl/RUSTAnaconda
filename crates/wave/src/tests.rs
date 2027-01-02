@@ -7917,11 +7917,20 @@ fn what_is_not_run_exactly_is_refused_by_name_and_writes_nothing() {
         }
         let before = snapshot(&wave);
         let result = run(&mut wave, &[NOP, line, ENDPGM]);
+        // A modifier's or an operand's has the words, as its text may leave
+        // out the bit it is refused for.
+        let instruction = match want {
+            Refusal::Modifier(_) | Refusal::Operand => {
+                let words: Vec<_> = line.1.iter().map(|w| format!("{w:#010x}")).collect();
+                format!("{} ({})", line.0, words.join(" "))
+            }
+            _ => line.0.to_string(),
+        };
         assert_eq!(
             result,
             Err(Error::Refused {
                 offset: 1,
-                instruction: line.0.to_string(),
+                instruction,
                 refusal: want,
             }),
             "{}",

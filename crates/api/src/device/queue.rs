@@ -649,14 +649,16 @@ fn seen_written(recording: &mut Recording, targets: &WriteTargets) {
     recording.set_arguments(found);
 }
 
-/// How many dispatches of each compute program had their tables read, so
-/// that the reads match the dispatches the replayer logs
-/// ([`FirstDispatches`], the same cap in the same order).
+/// How many dispatches of each compute program had their tables read for
+/// the lines of the ones the replayer refuses ([`FirstDispatches`]). The
+/// queue cannot tell the reasons, so a line of a later reason has no tables
+/// when its dispatch came after a mark. The tables of every other are read,
+/// but the line may say that their buffers were not checked.
 static TABLES_READ: Mutex<FirstDispatches> = Mutex::new(FirstDispatches::new());
 
-/// How many refused indirect mesh dispatches had their graphics tables
-/// read, so that the reads match the ones the replayer logs
-/// ([`FirstMeshIndirects`], the same caps in the same order).
+/// How many indirect mesh dispatches of each description had their graphics
+/// tables read, for the line of the first the replayer refuses
+/// ([`FirstMeshIndirects`]).
 static MESH_TABLES_READ: Mutex<FirstMeshIndirects> = Mutex::new(FirstMeshIndirects::new());
 
 /// Compute root signatures already described for a logged dispatch.
@@ -664,14 +666,14 @@ static ROOT_SIGNATURES_SAID: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// Reads, from title memory now, the first descriptors of each compute
 /// root table of the dispatches `recording` holds that are logged, and of
-/// each graphics root table of the refused indirect mesh dispatches that
-/// are logged, and keeps them for this execute's replay to log
-/// (docs/shader-draw-form.md §12.4 step 7, compute replay plan E). For
-/// each logged dispatch it also logs its compute root signature's
-/// parameters, once a root signature, and an indirect one's argument with
-/// its program. Evidence only: the bytes are read unordered with the
-/// title's GPU work. Read after the mesh counts, which decide which mesh
-/// dispatches are logged.
+/// each graphics root table of the first indirect mesh dispatches of each
+/// description that may be refused, and keeps them for this execute's
+/// replay to log (docs/shader-draw-form.md §12.4 step 7, compute replay
+/// plan E). For each logged dispatch it also logs its compute root
+/// signature's parameters, once a root signature, and an indirect one's
+/// argument with its program. Evidence only: the bytes are read unordered
+/// with the title's GPU work. Read after the mesh counts, which decide
+/// which mesh dispatches may be refused.
 ///
 /// The tables of every dispatch, direct or indirect, of a program that has
 /// an entry are read too, once each with the logged ones: the host
@@ -1290,8 +1292,8 @@ mod tests {
         let mut table = [[0u32; 8]; anaconda_memory::list::table::DESCRIPTORS_READ];
         table[0][0] = 0x98;
         let handle = table.as_mut_ptr() as u64;
-        // A buffer marked GPU-written, so replay shows the dispatch, at an
-        // address no other test names, so the buffer's cap is this test's.
+        // A buffer marked GPU-written, so replay shows the dispatch, under a
+        // description no other test names, so its one read is this test's.
         let held = [0u32; 3];
         let arguments = argument_buffer(held.as_ptr() as u64);
         // SAFETY: a resource object `argument_buffer` made.
@@ -1300,13 +1302,26 @@ mod tests {
         let mesh = Command::DispatchMeshIndirect {
             arguments,
             offset: 0,
-            buffer: u64::MAX - 0xe0,
+            buffer: 0,
         };
-        let commands = [Command::GraphicsRootTable { index: 3, handle }, mesh];
+        let pipeline = Command::Pipeline(anaconda_memory::list::Pipeline {
+            description: usize::MAX - 0xe0,
+            state_carried: true,
+            topology_type: anaconda_pipeline::TOPOLOGY_TRIANGLE,
+            plan_changed: None,
+            mesh: true,
+            depth_unnamed: false,
+            rectangle_cull_ignored: false,
+        });
+        let commands = [
+            pipeline,
+            Command::GraphicsRootTable { index: 3, handle },
+            mesh,
+        ];
         let l = list(&commands);
         hand_over(&Fake::default(), &[l], &HatchTally::new());
         let recording = l.recording();
-        let read = recording.dispatch_tables(1).unwrap();
+        let read = recording.dispatch_tables(2).unwrap();
         assert_eq!(read.len(), 1);
         assert!(
             read[0].to_string().starts_with(&format!(

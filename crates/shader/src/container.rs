@@ -54,6 +54,7 @@ use anaconda_wave::export::ColourFormat;
 use anaconda_wave::launch::QUAD_NOT_READ;
 use anaconda_wave::store::READ_ONLY;
 use anaconda_wave::{Error, VGPRS};
+use std::collections::BTreeMap;
 use std::fmt::{self, Write};
 use std::ops::Range;
 
@@ -2056,15 +2057,33 @@ pub(crate) fn vertex_lowering(
 }
 
 /// `stops` by name ([`crate::stop_name`]) and count, or that the program runs
-/// whole.
+/// whole. A name refused for how its instruction is written has the first
+/// such instruction, with its words (docs/shader-draw-form.md §12.4 step
+/// 129).
 fn stops_said(stops: &[Stop]) -> String {
     let counts = crate::stops_by_name(stops);
     if counts.is_empty() {
         return "runs whole".to_string();
     }
+    let mut written = BTreeMap::new();
+    for stop in stops {
+        if let Stop::Program(Error::Refused {
+            instruction,
+            refusal,
+            ..
+        }) = stop
+        {
+            if refusal.of_the_form() {
+                written.entry(crate::stop_name(stop)).or_insert(instruction);
+            }
+        }
+    }
     let mut line = "stops at:".to_string();
     for (name, count) in counts {
         let _ = write!(line, " {name} x{count}");
+        if let Some(first) = written.get(&name) {
+            let _ = write!(line, " [{first}]");
+        }
     }
     line
 }

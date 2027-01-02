@@ -816,7 +816,8 @@ impl<'a> Emitter<'a> {
         next: usize,
         successors: &mut Vec<usize>,
     ) -> String {
-        let refused = |refusal| refused(at, inst, refusal);
+        let program = self.program;
+        let refused = |refusal| refused(program, at, inst, refusal);
         // The interpreter runs a fetch in place of the call before it asks
         // anything else of the instruction (`Wave64::step`).
         let fetch = self.fetching.filter(|_| at == 0);
@@ -929,7 +930,7 @@ impl<'a> Emitter<'a> {
         let advance = format!("go = {next}u;\n");
         let mut tail = String::new();
         for (number, refusal) in (1..).zip(body.refusals) {
-            let stop = self.stop(refused(at, inst, refusal));
+            let stop = self.stop(refused(self.program, at, inst, refusal));
             tail += &format!("if (refused == {number}u)\n{{\n{stop}}}\nelse ");
         }
         tail += &format!("\n{{\n{}{advance}}}\n", body.commit);
@@ -994,7 +995,7 @@ impl<'a> Emitter<'a> {
             Ok(destination) => destination,
             Err(refusal) => {
                 self.stops_always(at, inst, next, successors);
-                return self.stop(refused(at, inst, refusal));
+                return self.stop(refused(self.program, at, inst, refusal));
             }
         };
         let token = link(0, next);
@@ -1061,7 +1062,7 @@ impl<'a> Emitter<'a> {
             }
             Ok(Control::Alloc) => {
                 successors.push(next);
-                let second = self.stop(refused(at, inst, SECOND_ALLOC));
+                let second = self.stop(refused(self.program, at, inst, SECOND_ALLOC));
                 return format!("if (ld({ALLOC_SENT}u) != 0u)\n{{\n{second}}}\nelse\n{{\nst({ALLOC}u, ld({M0}u));\nst({ALLOC_SENT}u, 1u);\ngo = {next}u;\n}}\n");
             }
             Ok(Control::Branch { when, dwords }) => (when, dwords),
@@ -2935,7 +2936,7 @@ uint source = ((lane - position) ^ {other_row}) + select;
             );
         }
         self.barriers
-            .push((next, refused(at, inst, SHARED_BARRIER)));
+            .push((next, refused(self.program, at, inst, SHARED_BARRIER)));
         format!("go = {next}u;\nstop = AT_BARRIER;\n")
     }
 
@@ -3220,13 +3221,9 @@ lds_written[index / LDS_MARKED] |= lds_words(index * DWORD_BYTES, DWORD_BYTES);
     )
 }
 
-/// The stop of `inst`, at dword `at`, refused for `refusal`.
-fn refused(at: usize, inst: &Instruction, refusal: Refusal) -> Stop {
-    Stop::Program(Error::Refused {
-        offset: at,
-        instruction: inst.to_string(),
-        refusal,
-    })
+/// The stop of `inst`, at dword `at` of `program`, refused for `refusal`.
+fn refused(program: &[u32], at: usize, inst: &Instruction, refusal: Refusal) -> Stop {
+    Stop::Program(Error::refused(program, at, inst, refusal))
 }
 
 /// What the lowered fetch refuses, in the interpreter's order for a lane:
