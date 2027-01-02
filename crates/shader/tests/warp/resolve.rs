@@ -3966,9 +3966,14 @@ fn lowered_program(program: &[u32], launch: StageMap, slots: Vec<(u8, u16)>) -> 
 /// as [`TABLE_STORES`] stores at byte offsets (`offen`), bounded by its
 /// bytes.
 fn store_record(address: u64) -> [u8; DESCRIPTOR_BYTES] {
-    let dwords = (STORE_BYTES / std::mem::size_of::<u32>()) as u32;
+    store_record_of(address, STORE_BYTES as u64)
+}
+
+/// As [`store_record`], of the `bytes` at `address`.
+fn store_record_of(address: u64, bytes: u64) -> [u8; DESCRIPTOR_BYTES] {
+    let dwords = (bytes / std::mem::size_of::<u32>() as u64) as u32;
     let desc = unordered_desc(R32_TYPELESS, 0, dwords, 0, UNORDERED_RAW);
-    BufferView::unordered(address, STORE_BYTES as u64, &desc)
+    BufferView::unordered(address, bytes, &desc)
         .unwrap()
         .descriptor()
 }
@@ -4066,6 +4071,66 @@ fn a_dispatch_writes_the_buffer_its_slot_names_in_a_second_region() {
         dwords_at(title.host as u64, HOST_BYTES) == before,
         "the table's region is unchanged"
     );
+}
+
+/// The bytes of a buffer [`TABLE_STORES`] stores through that lie before
+/// the end of a commit, the rest in the next: the record of one element
+/// lies on both sides, two dwords in each.
+const STORED_BEFORE: u64 = STORE_BYTES as u64 / 2 + 8;
+
+/// What this proves (§12.4 step 127): a dispatch whose slot names a buffer
+/// that runs through adjacent commits is given each as a region of its own,
+/// and writes each: every thread's record lands, one of them over the
+/// boundary, and no other byte of the commits changes. Over two commits the
+/// default entry's three regions hold them with the table's; over three the
+/// program is widened. One that runs on into no held commit is refused
+/// `Memory` and writes nothing.
+#[test]
+fn a_dispatch_writes_its_buffer_through_adjacent_commits() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Declared first, so freed after the heaps.
+    let run: Vec<Allocation>;
+    let title = Title::of(&gpu, stores(vec![(0, 0)]), BTreeSet::new(), |dwords| {
+        dwords.fill(UNTOUCHED);
+    });
+    run = adjacent_clear_of_title(&title, 3, STORE_PATTERN);
+    for allocation in &run {
+        allocation.commit(title.heaps());
+    }
+    let table = title.host as u64 + STORE_TABLE_AT as u64;
+    let all = run.len() * ALLOCATION_BYTES;
+    let before = ALLOCATION_BYTES - STORED_BEFORE as usize;
+    let target = run[0].address() + before as u64;
+    let after = STORED_BEFORE + ALLOCATION_BYTES as u64;
+    for (bytes, wide) in [(after, 0), (after + 4, 1)] {
+        run.iter().for_each(|a| a.fill(STORE_PATTERN));
+        write_table(table, &[store_record_of(target, bytes)]);
+        let executed = title.execute(&store_list(table));
+        let made = Executed {
+            dispatches_made: 1,
+            ..Executed::default()
+        };
+        assert_eq!(executed, made, "{bytes:#x} bytes");
+        assert_eq!(widened(&title), wide, "{bytes:#x} bytes");
+        let dwords = dwords_at(run[0].address(), all);
+        let (stored, rest) = dwords[before / 4..].split_at(STORE_BYTES / 4);
+        assert_stored(stored);
+        let mut around = dwords[..before / 4].iter().chain(rest);
+        assert!(around.all(|&d| d == STORE_PATTERN), "{bytes:#x} bytes");
+    }
+    // Four bytes past the last commit.
+    run.iter().for_each(|a| a.fill(STORE_PATTERN));
+    let bytes = (all - before) as u64 + 4;
+    write_table(table, &[store_record_of(target, bytes)]);
+    let executed = title.execute(&store_list(table));
+    assert_eq!(executed.dispatches_made, 0, "{executed:?}");
+    assert_eq!(executed.dispatches_refused.of(Unresolved::Memory), 1);
+    let untouched = dwords_at(run[0].address(), all);
+    assert!(untouched.iter().all(|&d| d == STORE_PATTERN));
 }
 
 /// What this proves: with the table and the buffer in one region the
@@ -4658,12 +4723,7 @@ fn a_heap_record_through_two_adjacent_allocations_is_given_both() {
     for allocation in &run {
         allocation.commit(title.heaps());
     }
-    let span_bytes = 2 * ALLOCATION_BYTES as u64;
-    let dwords = (span_bytes / std::mem::size_of::<u32>() as u64) as u32;
-    let desc = unordered_desc(R32_TYPELESS, 0, dwords, 0, UNORDERED_RAW);
-    let record = BufferView::unordered(run[0].address(), span_bytes, &desc)
-        .unwrap()
-        .descriptor();
+    let record = store_record_of(run[0].address(), 2 * ALLOCATION_BYTES as u64);
     write_heap_record_at(heap.start, HEAP_LOADS_INDEX, record);
     let table = title.host as u64 + STORE_TABLE_AT as u64;
     assert_eq!(widened(&title), 0);
@@ -4978,6 +5038,11 @@ fn table_mesh_sources() -> Vec<Source> {
 /// A title of [`mesh_group_of_table`]'s description, its rows naming the
 /// first two slots of table [`READ_TABLE`], and of [`counts`]' program.
 fn table_mesh_title(gpu: &Arc<GpuContext>) -> Title {
+    table_mesh_title_with(gpu, counts())
+}
+
+/// As [`table_mesh_title`], with the compute programs of `programs`.
+fn table_mesh_title_with(gpu: &Arc<GpuContext>, programs: impl Descriptions + 'static) -> Title {
     let slots = &[(READ_TABLE, 0), (READ_TABLE, 1)];
     let described = Listed {
         pipelines: vec![mesh_pipeline_of(
@@ -4988,7 +5053,7 @@ fn table_mesh_title(gpu: &Arc<GpuContext>) -> Title {
         )],
         asked: AtomicUsize::new(0),
     };
-    let described = DrawsAndCounts(described, counts());
+    let described = DrawsAndCounts(described, programs);
     Title::of(gpu, described, [MESH].into(), |dwords| {
         dwords.fill(UNTOUCHED)
     })
@@ -5761,6 +5826,58 @@ fn a_mesh_draws_buffer_over_two_adjacent_commits_is_read_in_both() {
     };
     assert_eq!(executed, made);
     assert_scene_drawn(&gpu, &title);
+}
+
+/// What this proves (§12.4 step 127): a dispatch that writes a buffer over
+/// two adjacent commits is kept apart, commit by commit, from what reaches
+/// the same bytes through other buffers. Of its regions a mesh draw before
+/// it read the last alone, which puts it in a host list of its own. In one
+/// list, the dispatch after it, whose table lies in the second commit, adds
+/// to a dword it stored, and the draw after both draws as before.
+#[test]
+fn a_dispatch_over_adjacent_commits_is_kept_apart_from_others_of_one_commit() {
+    let _turn = turn();
+    let gpu =
+        require_gpu!(Adapter::enumerate(AdapterKind::Warp, false)
+            .and_then(|adapter| GpuContext::new(&adapter)));
+    let gpu = Arc::new(gpu);
+    // Made or declared first, so freed after the heaps.
+    let stored = Allocation::of(UNTOUCHED);
+    let run: Vec<Allocation>;
+    let programs = Programs(vec![stores(vec![(0, 0)]), counts()]);
+    let title = table_mesh_title_with(&gpu, programs);
+    run = adjacent_clear_of_title(&title, 2, STORE_PATTERN);
+    for allocation in run.iter().chain([&stored]) {
+        allocation.commit(title.heaps());
+    }
+    let second = run[1].address();
+    // The mesh scene lies past the stored bytes, in the second commit.
+    let scene = write_mesh_scene(second + STORE_BYTES as u64);
+    let drawn = title.host as u64 + STORE_TABLE_AT as u64;
+    write_table(drawn, &[scene, [0; DESCRIPTOR_BYTES]]);
+    let draw = table_mesh_list(&title, drawn);
+    assert_eq!(title.execute(&draw).draws_made, 1);
+    let pixels = assert_scene_drawn(&gpu, &title);
+
+    write_table(stored.address(), &[store_record(second - STORED_BEFORE)]);
+    let store = store_list(stored.address());
+    // The first element that lies whole in the second commit.
+    let element = u64::from(STORE_STRIDE) - 8;
+    let add = dispatch_list(1, Some(second + element), [1, 1, 1]);
+    for (lists, made, sends) in [
+        (vec![&draw, &store], (1, 1), 2),
+        (vec![&store, &add, &draw], (1, 2), 1),
+    ] {
+        let sent = gpu.queue().timeline().sent();
+        let executed = title.execute_all(&lists);
+        assert_eq!((executed.draws_made, executed.dispatches_made), made);
+        assert_eq!(executed.stops_reached, 0, "{executed:?}");
+        assert_eq!(gpu.queue().timeline().sent(), sent + sends);
+        assert_eq!(assert_scene_drawn(&gpu, &title), pixels);
+    }
+    let mut dwords = dwords_at(second - STORED_BEFORE, STORE_BYTES);
+    dwords[((STORED_BEFORE + element) / 4) as usize] -= GROUP_LANES;
+    assert_stored(&dwords);
 }
 
 /// What this proves (§12.4 steps 46 and 80), compiled in line: a dispatch

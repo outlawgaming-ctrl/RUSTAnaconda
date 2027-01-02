@@ -3402,7 +3402,8 @@ compute, and drawn from what the waves exported.
    region, then for each named buffer no region given holds the region
    at its address, and refuses a buffer past the third
    (`RegionRefusal::PastMost`, naming its slot and the regions) or one
-   that runs past the region opened at it (`Straddles`), each as
+   that runs past the region opened at it (`Straddles`; since step 127 it
+   gets a region for each commit it runs through), each as
    `Memory`. The third region's header follows the group's SGPR in the
    launch block (`LAUNCH_REGION2`), all zero for draws and mesh passes;
    a compute program binds it writable as `memory2` (u4, root parameter
@@ -4920,8 +4921,9 @@ compute, and drawn from what the waves exported.
 
     **A buffer that runs past the commit at its start stays refused**
     (`Straddles`; a run showed a buffer of many megabytes whose first
-    byte lay in a 64 KiB commit). A held region is one host allocation,
-    and a heap is opened over one whole allocation; a wave region is one
+    byte lay in a 64 KiB commit), until step 127, which gives it a region
+    for each commit, as far as eight hold it. A held region is one host
+    allocation, and a heap is opened over one whole allocation; a wave region is one
     buffer at one root UAV, so two allocations cannot be one region.
     `XMemMapPhysicalPages` maps each run of consecutive page numbers as
     one view, so one allocation, however long; `XMemMapPhysicalPagesScatter`
@@ -8677,10 +8679,11 @@ compute, and drawn from what the waves exported.
     plus its named bytes crosses 4 GiB; one whose named slots, by their low
     halves, land in a region before its own; tables that need more than eight
     regions; a named slot whose 32 bytes cannot be read; and a named buffer
-    based below 4 GiB in a held commit that does not hold all of it or cannot
-    be opened, or that is past the eight, or one, held or not, that a region
-    given for another address would serve. A mesh stage whose rows name a slot
-    past 64 Ki is refused as `LaunchSgprs`. None of the 11 mesh descriptions
+    based below 4 GiB in a held commit that cannot be opened, or that runs on
+    into none or into one that cannot be (until step 127, any that ran past
+    its first commit), or that is past the eight, or one, held or not, that a
+    region given for another address would serve. A mesh stage whose rows name
+    a slot past 64 Ki is refused as `LaunchSgprs`. None of the 11 mesh descriptions
     first made in those four runs is one of these, by their log lines. Whether
     a table lands in an earlier region depends on where the title's commits
     lie in a run, so some runs may refuse draws others make; such a draw read
@@ -11366,3 +11369,77 @@ compute, and drawn from what the waves exported.
      discards, gives its depth or writes an image, which would settle it; the
      count of the stop `a memory write by lanes while a lane the wave does not
      hold is active`; and how many draws are refused for having no target.
+
+127. Built, a dispatch is given a region for each held commit that a buffer its
+     table slots name runs through, as a draw is since steps 86 and 93.
+     **Why:** in run 334, 20 compute programs were refused `Memory` with
+     `Straddles`: the commit at the buffer's first byte did not hold all of it.
+     14 of them, about 497 dispatches a frame, name the same buffer of
+     0xae00000 bytes, which lies in three commits side by side (0x1b00000,
+     0x2f00000 and 0x6400000 bytes), and may write it.
+
+     **The rule.** `dispatch_regions` walks the buffer's bytes as
+     `table_regions` walks a table's: a byte that a given region holds moves on
+     to that region's end, and at any other the commit there is opened and
+     given, in order. So a commit given before, for a table or another buffer,
+     is not opened twice, wherever in the buffer it lies. A held commit is one
+     heap and one host buffer, so two of them cannot be one region; the wave
+     picks the region dword by dword, and no dword lies in two, as commits
+     start at multiples of 64 KiB. A program that needs more than three regions asks for its
+     wide entry as before (step 46). A buffer of no bytes takes no region.
+
+     A buffer based below 4 GiB is walked too, and each piece of it is checked
+     against the regions given before the one that holds it: one of those that
+     would answer its low half refuses it (`BufferShadowed`), as before. A
+     draw's buffers based below 4 GiB go through the same function (step 86)
+     and are given their commits by the same rule.
+
+     **What writing it needs was there**, a region at a time, as a view heap
+     record's buffer over two commits is given to a dispatch since step 52. The
+     host splits its list before a dispatch that writes any region a draw in
+     the list read, puts a barrier on each after every dispatch, and opens each
+     to write, which takes its card memory twin (step 67) or its pool chunk's
+     away. All of these go by the commit, not by the buffer, so two buffers
+     over the same bytes meet on the same one. What a refused dispatch leaves
+     stale goes by the bytes of its views. The commits of step 123's table
+     leave out every region given, these too.
+
+     **What stays refused:** a buffer that runs on into no held commit, or into
+     one that cannot be opened (`Straddles`, whose line now names the byte and
+     why); and one whose commits do not fit in the eight regions with the rest
+     (`PastMost`, whose line now says that the buffer `is not whole in` the
+     regions, as some may hold a part of it). The other six programs of run 334
+     start in commits of 64 KiB and need more than eight. A dispatch refused so
+     has by then opened up to eight commits to write, where it opened one
+     before. One of the six had no wide entry in that run and will now have one
+     compiled, and be refused on it. As before, two views of one pool page are
+     two host buffers, and a barrier names the one written. No switch, and no
+     new hatch, as nothing is skipped or approximated.
+
+     **Proof:** unit tested without the game: a buffer from inside the first of
+     three commits to inside the third given each, in order; each of the three
+     given before, and not opened again; one commit past the most, which asks
+     for the wide entry; one that runs into a gap, refused by its byte; a
+     buffer below 4 GiB over two commits, given both, and refused only when a
+     region before one of them would answer that one's part of it, for a
+     dispatch and for a draw; a buffer of no bytes; and the line. On a software
+     adapter in a container, with FXC: a dispatch stores through a buffer over
+     two commits, one record lying over the boundary, and over three, on the
+     wide entry, with no stop and no other byte changed, and is refused when
+     the buffer runs on past the last; a mesh draw that read the second commit
+     through another buffer puts such a dispatch in a list of its own, a
+     dispatch after it in one list adds to what it stored, and the draw after
+     both draws as before. Each rule was taken out in turn and a test seen
+     failing. That adapter cannot show a missing barrier, and no test writes
+     such a buffer with twins on or in the title's page pool. Not yet run on
+     WARP. Not run in the game or on a real card, so its cost is not measured.
+
+     **To read from the next run:** `first made dispatch` for the 14 programs,
+     with the three commits among its regions, or a `PastMost` line that names
+     a later slot of theirs: that all their buffers fit in eight regions is
+     read from a program with the same kind of table, not seen; any `runs on
+     past the regions given for it` line, with its reason; `Memory` refusals of
+     dispatches, which should fall by about 497 a frame; the count of list
+     splits, 4 in run 334, and the bytes of the twins, as the commit in the
+     middle is now written by the GPU and stays in system RAM; and
+     `ShaderStopped`.
