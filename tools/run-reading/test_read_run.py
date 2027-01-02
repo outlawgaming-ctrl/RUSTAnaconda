@@ -28,6 +28,8 @@ LITERAL = re.compile(
     re.S,
 )
 PLACEHOLDER = re.compile(r"\{[^{}]*\}")
+# The most lines a report of one log has: it is read by eye.
+MOST_LINES = 160
 # Ways of reading whose names are texts of the log; of the others they are
 # our labels.
 LOOKS_FOR_NAMES = (
@@ -277,7 +279,7 @@ class Report(unittest.TestCase):
     def test_a_survey_with_none_left_is_one_line(self):
         said = list(read_run.report([(*self.LOG, "x survey: stage 1, 9 dwords | load: s_load x1")]))
         self.assertEqual(sum(read_run.SURVEY_OK in line for line in said), 1)
-        self.assertLessEqual(len(said), 150)
+        self.assertLessEqual(len(said), MOST_LINES)
 
     def test_a_damaged_byte_is_printed_as_ascii(self):
         said = list(read_run.report([[refused("draws", "Inven\ufffded 5")]]))
@@ -285,7 +287,7 @@ class Report(unittest.TestCase):
 
     def test_lines_stay_few_and_short(self):
         said = list(read_run.report([self.LOG]))
-        self.assertLessEqual(len(said), 150)
+        self.assertLessEqual(len(said), MOST_LINES)
         long = "x: a wave was not given 0x5: " + "invented " * 99
         self.assertLess(max(map(len, read_run.report([[long] * 2]))), 300)
 
@@ -375,6 +377,10 @@ def missed(subject, address, what):
 def unserved_view(method, refused):
     return ("view creation by method {slot} not served: {}", method,
             ["resource 0x50, ", ("refused: {refused}", (refused,))])
+
+
+def not_known(why, value):
+    return ("the T# at {at:#x} for {address:#x}: {why}", "0x5", "0x6", (why, value))
 
 
 def compiled_by_dxc(profile, took=5):
@@ -538,7 +544,7 @@ SAMPLES = [
       "staging ring; {} replaced after a newer view, {} let go for room; {} MiB held",
       1, 2, 3, 4, 5, 6, 7, 8),
      {"textures loaded so far":
-      "levels 1, of 2, MiB 3, ms 4, ring waits 5, replaced 6, let go 7, MiB held 8"}),
+      "textures 1, levels 2, MiB 3, ms 4, ring waits 5, replaced 6, let go 7, MiB held 8"}),
     ((["[shader] ", ("survey: {place}, {found}", ("hardware stage {}, {} dwords", 1, 9),
        [("{} instructions reached", 9),
         ("{before}{name}{item}", " | ", ("first stops: ",),
@@ -668,12 +674,25 @@ SAMPLES = [
      {"tables whose rows name slots past the read ones": "1 LEFT"}),
     (compiled_by_dxc("cs_6_0", 9999),
      {"cs_6_0 compiles": "1 lines: ms 9999, most 9999",
-      "cs_6_0 compiles of 10 s or more": read_run.NO_LINE}),
+      "compiles by DXC of 10 s or more": read_run.NO_LINE}),
     (compiled_by_dxc("cs_6_0", 10000),
      {"cs_6_0 compiles": "1 lines: ms 10000, most 10000",
-      "cs_6_0 compiles of 10 s or more": "1 lines: ms 10000, most 10000"}),
+      "compiles by DXC of 10 s or more": "1 lines: ms 10000, most 10000"}),
+    (compiled_by_dxc("ps_6_0", 37000),
+     {"ps_6_0 compiles": "1 lines: ms 37000, most 37000",
+      "compiles by DXC of 10 s or more": "1 lines: ms 37000, most 37000"}),
     (unserved_view(70, "form not taken"),
      {"views by method 70 not served (run 339: 30)": "1: 1 x form not taken"}),
+    (not_known("texture layout {field:#x}'s element order is not known", "0x105"),
+     {"layouts and element sizes not known": "1: 1 x texture layout 0x105's element order"}),
+    (not_known("the tiled order of {bytes}-byte elements is not known", 12),
+     {"layouts and element sizes not known": "1: 1 x the tiled order of 12-byte elements"}),
+    (("the texture at {address:#x}: resource {resource:#x} was {by} there {order} the title's last "
+      "view by address; given {given}", "0x5", "0x6", ("put in unordered access",), ("before",),
+      ("title memory's bytes",)),
+     {"textures where both the host and the title may have put texels":
+      "1: 1 x put in unordered access there before the title's last view by address; given title "
+      "memory's bytes"}),
     *[(("{h:?} {}\\n", re.findall(r"\w+", template)[0], 3),
        {what: "3 LEFT" if how is read_run.hatch_gone else "3"})
       for _, what, how, template, _ in read_run.ROWS

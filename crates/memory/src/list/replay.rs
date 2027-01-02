@@ -416,9 +416,14 @@ pub enum Unresolved {
     /// ([`super::copy::CopyRefusal`], docs/shader-draw-form.md §12.4 step
     /// 128).
     CopyForm,
-    /// A texture copy from a resource the host has no texture of: nothing
-    /// it made wrote it, so there are no texels to copy (§12.4 step 128).
+    /// A texture copy from a resource the host has no texture of: nothing it
+    /// made wrote it, so the host holds none of its texels; the title's
+    /// memory may (§12.4 step 128).
     CopySource,
+    /// As [`Unresolved::CopySource`], of a source whose address the title
+    /// viewed with no resource object (device method 70): its texels are
+    /// likely the bytes there, which no copy is made from.
+    CopySourceAtAddress,
     /// This GPU replays nothing, or a host graphics call failed (logged).
     Host,
 }
@@ -486,6 +491,7 @@ impl Unresolved {
         Unresolved::MeshFaultGuard,
         Unresolved::CopyForm,
         Unresolved::CopySource,
+        Unresolved::CopySourceAtAddress,
         Unresolved::Host,
     ];
 }
@@ -792,9 +798,10 @@ pub struct Executed {
     /// an LDS of the assumed size (`MadeDispatch::lds_assumed`,
     /// `Hatch::LdsSizeAssumed`, docs/shader-draw-form.md §12.4 step 35).
     pub dispatches_lds_assumed: u64,
-    /// Made dispatches that read an image nothing on the host had written
-    /// (`MadeDispatch::placeholder`, `Hatch::PlaceholderTexture`,
-    /// docs/shader-draw-form.md §12.4 step 87).
+    /// Made dispatches that read an image nothing on the host had written, or
+    /// one that may lack texels (`MadeDispatch::placeholder`,
+    /// `Hatch::PlaceholderTexture`, docs/shader-draw-form.md §12.4 steps 87
+    /// and 139).
     pub dispatches_placeholder: u64,
     /// Made dispatches that read a texture loaded from title memory
     /// (`MadeDispatch::loaded`, `Hatch::TextureLoadAssumed`,
@@ -1497,8 +1504,8 @@ pub struct MadeDispatch {
     /// Whether it runs LDS instructions on an LDS of the assumed size
     /// (`Hatch::LdsSizeAssumed`, step 35).
     pub lds_assumed: bool,
-    /// Whether it read an image nothing on the host had written
-    /// (`Hatch::PlaceholderTexture`, step 87).
+    /// Whether it read an image nothing on the host had written, or one that
+    /// may lack texels (`Hatch::PlaceholderTexture`, steps 87 and 139).
     pub placeholder: bool,
     /// Whether it read a texture loaded from title memory
     /// (`Hatch::TextureLoadAssumed`, step 89).

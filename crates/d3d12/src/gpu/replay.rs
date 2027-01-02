@@ -439,10 +439,17 @@ pub trait Resolve: Send + Sync {
 
     /// Sees that the title put the texture of its resource object
     /// `resource`, or a part of it, in unordered access, before
-    /// [`Resolve::resource`] and when that is not asked; or that a copy onto
-    /// it was refused. What it holds may not be what the title has there.
+    /// [`Resolve::resource`] and when that is not asked. What it holds may
+    /// not be what the title has there.
     fn opened_unordered(&self, resource: u64) {
         let _ = resource;
+    }
+
+    /// Sees that a copy onto `dst` was refused: what the title means to read
+    /// there is not there, as after a write of its dispatches, and its memory
+    /// has older bytes.
+    fn refused_copy(&self, dst: &Viewed) {
+        let _ = dst;
     }
 
     /// The legacy state each of `parts` of the host texture of the title
@@ -558,6 +565,10 @@ impl<R: Resolve + ?Sized> Resolve for Arc<R> {
 
     fn opened_unordered(&self, resource: u64) {
         (**self).opened_unordered(resource)
+    }
+
+    fn refused_copy(&self, dst: &Viewed) {
+        (**self).refused_copy(dst)
     }
 
     fn states(&self, resource: u64, parts: Parts) -> Vec<Option<u32>> {
@@ -2542,10 +2553,8 @@ impl Host for Recorder<'_> {
         Ok(())
     }
 
-    /// What the title means to read there is not there, as after a write
-    /// of its dispatches.
     fn refused_copy(&mut self, copy: &TextureCopy, why: Unresolved) {
-        self.resolve.opened_unordered(copy.dst.resource);
+        self.resolve.refused_copy(&copy.dst);
         self.log_copy(copy, Err(why));
     }
 
@@ -3313,7 +3322,8 @@ mod tests {
 
     /// A resolver that keeps the last program and description marked
     /// urgent, each plus one so 0 is none, the last tier each got, the last
-    /// resource put in unordered access and the last viewed, and counts the
+    /// resource put in unordered access, those the last copy and the last
+    /// refused one were onto and the last viewed, and counts the
     /// times it is asked for the moves owed; each subresource is in the
     /// state its barrier's resource is numbered as.
     #[derive(Default)]
@@ -3325,6 +3335,7 @@ mod tests {
         viewed: AtomicUsize,
         owed: AtomicUsize,
         copied: AtomicUsize,
+        refused_copy: AtomicUsize,
     }
 
     impl Resolve for Marks {
@@ -3357,6 +3368,11 @@ mod tests {
             self.opened.store(resource as usize, Ordering::Relaxed);
         }
 
+        fn refused_copy(&self, dst: &Viewed) {
+            let dst = dst.resource as usize;
+            self.refused_copy.store(dst, Ordering::Relaxed);
+        }
+
         fn texture_viewed(&self, viewed: &Viewed) {
             self.viewed
                 .store(viewed.resource as usize, Ordering::Relaxed);
@@ -3387,9 +3403,9 @@ mod tests {
 
     /// The product hands the replayer its resolver as an `Arc` behind a
     /// box (§12.4 step 39): an urgent mark, a resource put in unordered
-    /// access, one viewed, a texture copy, and what is asked of the states
-    /// and of the moves owed (step 125) must reach the resolver, not the
-    /// trait's default that does nothing.
+    /// access, one viewed, a texture copy, a refused one, and what is asked
+    /// of the states and of the moves owed (step 125) must reach the
+    /// resolver, not the trait's default that does nothing.
     #[test]
     fn a_shared_resolver_is_handed_its_urgent_marks() {
         let marks = Arc::new(Marks::default());
@@ -3424,6 +3440,8 @@ mod tests {
         };
         assert_eq!(resolve.copied(&copy).err(), Some(Unresolved::Resource));
         assert_eq!(marks.copied.load(Ordering::Relaxed), 12);
+        resolve.refused_copy(&viewed(14));
+        assert_eq!(marks.refused_copy.load(Ordering::Relaxed), 14);
     }
 
     /// A draw's or mesh dispatch's refusal while its pipeline compiles

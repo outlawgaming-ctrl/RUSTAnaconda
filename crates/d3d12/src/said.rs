@@ -350,6 +350,16 @@ pub enum Said {
     /// An image a draw's or dispatch's program names and was not given
     /// (docs/shader-draw-form.md §12.4 step 87), once for each such image.
     ImageNotGiven(Subject, ImageUse),
+    /// A read of a texture at this address, where both the host and the title
+    /// may have put texels (docs/shader-draw-form.md §12.4 step 139): the
+    /// first given the bytes `loaded` from title memory, and the first given
+    /// the host's texture.
+    ImageDoubted {
+        /// The title address.
+        address: u64,
+        /// Whether it was given the bytes loaded from there.
+        loaded: bool,
+    },
 }
 
 impl fmt::Display for Said {
@@ -383,6 +393,9 @@ impl fmt::Display for Said {
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
             Said::WrittenNotGiven(description) => write!(f, "written region {description}"),
             Said::ImageNotGiven(subject, image) => write!(f, "{subject}: {image:?} not given"),
+            Said::ImageDoubted { address, loaded } => {
+                write!(f, "doubted image {address:#x}, loaded {loaded}")
+            }
             Said::Arguments(subject, why) => write!(f, "{subject}: arguments refused: {why}"),
         }
     }

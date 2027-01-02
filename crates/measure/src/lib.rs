@@ -175,22 +175,29 @@ pub enum Hatch {
     /// 8-bit RGBA sample, or a host failure; first-draw PR L), or a copy
     /// into a texture of the title (list slots 85 and 86) not made: what its
     /// destination holds is then counted as `PlaceholderTexture` by each
-    /// read (docs/shader-draw-form.md §12.4 step 128).
+    /// read, also one given the older bytes of title memory there
+    /// (docs/shader-draw-form.md §12.4 steps 128 and 139).
     CopySkipped,
     /// A CPU read of GPU-written memory that was not read back.
     ReadbackDropped,
-    /// A placeholder or neutral texture drawn instead of the real one.
+    /// A placeholder or neutral texture drawn instead of the real one, or one
+    /// that may lack what the host or the title last put at its address
+    /// (docs/shader-draw-form.md §12.4 step 139).
     PlaceholderTexture,
     /// A texture the host loaded from title memory, where the title reads
     /// its files' bytes or writes its own (docs/shader-draw-form.md §12.4
-    /// steps 89 and 139). Two things are assumed: that its bytes lie, tiled,
+    /// steps 89 and 139). Three things are assumed: that its bytes lie, tiled,
     /// in the order the GPU vendor's public address library gives for the
     /// description's layout, or in rows, where the host's own answers put
-    /// them, which no run has checked yet; and that they do not change
-    /// between two views the title makes of them, as nothing watches them.
+    /// them, which no run has checked yet; that they do not change between
+    /// two views the title makes of them, as nothing watches them; and that
+    /// they lack nothing the host drew, stored or copied over them: a read
+    /// where the host noted such work at their address counts
+    /// `PlaceholderTexture` too, but none is noted at another address of the
+    /// same memory, or of a resource released since.
     /// Counted once for each made draw or dispatch that reads one. Removed
-    /// when a run has checked the order and the pool's write watch answers
-    /// for the bytes.
+    /// when a run has checked the order, the pool's write watch answers for
+    /// the bytes, and what the host writes there reaches them.
     TextureLoadAssumed,
     /// An `image_sample`, `image_sample_b` or `image_sample_l` whose level of
     /// detail and anisotropic taps are not shown to be the console's own
