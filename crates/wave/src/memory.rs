@@ -59,10 +59,15 @@
 //! (the machine-readable ISA specification's descriptions of the two), by
 //! the gfx10 unified numbering llvm-mc prints for gfx1030
 //! ([`TYPED_FORMATS`]): 8-, 16- and 32-bit channels, one to four, as
-//! UNORM, SNORM, UINT, SINT or FLOAT. Each channel is made a dword by the
-//! Direct3D 11.3 functional specification's integer conversions (§3.2.3,
-//! which asks for the exact quotient) and its float16 widening (§3.1.5,
-//! §3.2.2: a subnormal half float becomes a normal single float); a
+//! UNORM, SNORM, UINT, SINT or FLOAT, and the 8- and 16-bit ones as USCALED
+//! or SSCALED too; and the packed elements, one dword that holds channels of
+//! 2, 10 and 11 bits (docs/shader-draw-form.md §12.4 step 119). Each channel
+//! is made a dword by the Direct3D 11.3 functional specification's integer
+//! conversions (§3.2.3, which asks for the exact quotient) and its float16
+//! widening (§3.1.5, §3.2.2: a subnormal half float becomes a normal single
+//! float), which its 10- and 11-bit floats share, as each is a half float
+//! that has no sign and ends in zeros (§3.1.6); a scaled channel is its whole
+//! number as a float; a
 //! 32-bit channel is kept as it is (recalled, not read: the format names
 //! no conversion). The descriptor's channel selects (`DST_SEL_X..W`) then
 //! give each result dword: 0, 1 (1.0 for a float or normalized format) or
@@ -70,10 +75,11 @@
 //! and their refusals are those of the dword loads, applied to the whole
 //! element. Refused by name: another format ([`FORMAT`]); a select that is
 //! reserved or names a channel the format lacks ([`SELECT`]); an element
-//! not aligned to its channel size ([`UNALIGNED`]), or that straddles the
+//! not aligned to its channel size, or a packed one not to its dword
+//! ([`UNALIGNED`]), or that straddles the
 //! stride or `num_records` it is checked against ([`ELEMENT_STRADDLES`]);
-//! and a 16-bit float NaN, whose widened payload is not established
-//! ([`HALF_NAN`]).
+//! and a 16-, 11- or 10-bit float NaN, whose widened payload is not
+//! established ([`HALF_NAN`]).
 //!
 //! The `d16` forms of the typed loads (docs/shader-draw-form.md §12.4 step
 //! 103) write 16 bits a result, two results to a VGPR, the first in its low
@@ -84,7 +90,9 @@
 //! 32-bit float rounded toward zero and a normalized value to the nearest
 //! half float (the RDNA3 guide's §9.3.1), an integer clamped to 16 bits
 //! (Mesa). This generation's guide says none of the three, so the lowering
-//! counts the instruction as approximate.
+//! counts the instruction as approximate. How a 16-bit scaled value rounds
+//! was not read anywhere, so those formats are refused ([`Typed::loaded`]);
+//! a half float holds every narrower one.
 //!
 //! A global load (`global_load_dword` to `x4`, [`GlobalLoad`], step 103
 //! too) names no descriptor: each active lane reads the dwords at a 64-bit
@@ -235,10 +243,13 @@ pub const SELECTS_ONE: Refusal =
 pub const STRADDLES: Refusal =
     Refusal::Unestablished("an OOB_SELECT 3 dword that straddles num_records");
 
-/// What it gives a typed load of a format it does not read: scaled,
-/// packed, invalid or past the table.
+/// What it gives a typed load or store of a format it does not read:
+/// invalid, past the table, or one of the 14 that llvm-mc names for gfx1030
+/// and the vendor's RDNA 2 table of formats leaves out (30 to 35, 37 to 42,
+/// 46 and 47); and a `d16` load of a 16-bit scaled format
+/// ([`Typed::loaded`]).
 pub const FORMAT: Refusal = Refusal::Unestablished(
-    "a typed buffer format other than 8-, 16- or 32-bit UNORM, SNORM, UINT, SINT or FLOAT channels",
+    "a typed buffer format the vendor's RDNA 2 table does not list, or a 16-bit scaled one loaded as 16 bits",
 );
 /// What it gives a typed load whose channel select is reserved (2 or 3) or
 /// names a channel its format lacks, for a dword it writes.
@@ -246,16 +257,17 @@ pub const SELECT: Refusal = Refusal::Unestablished(
     "a typed load's channel select that is reserved or names a missing channel",
 );
 /// What it gives a typed element whose address is not a multiple of its
-/// channel size.
+/// channel size, a packed one's its dword's.
 pub const UNALIGNED: Refusal =
     Refusal::Unestablished("a typed element not aligned to its channel size");
 /// What it gives an indexed typed element that starts inside the stride
 /// (`OOB_SELECT` 0) or below `num_records` bytes (3) and ends past it.
 pub const ELEMENT_STRADDLES: Refusal =
     Refusal::Unestablished("a typed element that straddles its stride or num_records");
-/// What it gives a 16-bit float channel that is a NaN: the specification
-/// asks for a NaN, not which.
-pub const HALF_NAN: Refusal = Refusal::Unestablished("a 16-bit float NaN widened by a typed load");
+/// What it gives a 16-, 11- or 10-bit float channel that is a NaN: the
+/// specification asks for a NaN, not which.
+pub const HALF_NAN: Refusal =
+    Refusal::Unestablished("a 16-, 11- or 10-bit float NaN widened by a typed load");
 /// What it gives a typed store of a dword its format does not hold
 /// exactly: one a typed load of no channel bits gives back. How the
 /// console rounds, clamps or wraps such a value is not established.
@@ -276,45 +288,81 @@ pub enum Number {
     Uint,
     /// Sign-extended.
     Sint,
-    /// A single float: a 32-bit channel as it is, a 16-bit one widened.
+    /// A single float: a 32-bit channel as it is, a narrower one widened.
     Float,
+    /// The unsigned whole number, as a single float.
+    Uscaled,
+    /// The signed whole number, as a single float.
+    Sscaled,
 }
 
-/// A format a typed load reads: `channels` channels of `bytes` each, the
-/// first at the element's first byte, each read as `number`.
+/// A format a typed load reads: an element of `channels` channels, the
+/// first in its lowest bits, each read as `number`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Typed {
-    /// Bytes of a channel: 1, 2 or 4.
+    /// Bytes an element is aligned to: a channel's 1, 2 or 4, or the 4 of a
+    /// packed element's dword.
     pub bytes: u8,
     /// Channels of an element: 1 to 4.
     pub channels: u8,
     /// How each is made a dword.
     pub number: Number,
+    /// Bits of each channel, 0 past the last.
+    pub bits: [u8; 4],
 }
 
+/// A channel's dword's address, its first bit there, and its mask once
+/// shifted down to bit 0.
+pub(crate) type ChannelPlace = (u64, u32, u32);
+
 const fn typed(bytes: u8, channels: u8, number: Number) -> Typed {
+    let mut bits = [0; 4];
+    let mut c = 0;
+    while c < channels {
+        bits[c as usize] = bytes * u8::BITS as u8;
+        c += 1;
+    }
     Typed {
         bytes,
         channels,
         number,
+        bits,
+    }
+}
+
+/// The packed format whose dword holds channels of `bits` from bit 0 up:
+/// its name lists them from the last.
+const fn packed(bits: [u8; 4], number: Number) -> Typed {
+    Typed {
+        bytes: DWORD_BYTES as u8,
+        channels: if bits[3] == 0 { 3 } else { 4 },
+        number,
+        bits,
     }
 }
 
 /// The formats a typed load reads, by their gfx10 unified number (the
 /// `BUF_FMT_*` names llvm-mc prints for gfx1030, `anaconda_rdna`'s table;
-/// 1 is `8_UNORM`, which llvm-mc leaves unprinted as MTBUF's default).
-pub const TYPED_FORMATS: [(u32, Typed); 39] = [
+/// 1 is `8_UNORM`, which llvm-mc leaves unprinted as MTBUF's default): all
+/// that the vendor's RDNA 2 guide lists for buffers ([`FORMAT`]).
+pub const TYPED_FORMATS: [(u32, Typed); 63] = [
     (1, typed(1, 1, Number::Unorm)),
     (2, typed(1, 1, Number::Snorm)),
+    (3, typed(1, 1, Number::Uscaled)),
+    (4, typed(1, 1, Number::Sscaled)),
     (5, typed(1, 1, Number::Uint)),
     (6, typed(1, 1, Number::Sint)),
     (7, typed(2, 1, Number::Unorm)),
     (8, typed(2, 1, Number::Snorm)),
+    (9, typed(2, 1, Number::Uscaled)),
+    (10, typed(2, 1, Number::Sscaled)),
     (11, typed(2, 1, Number::Uint)),
     (12, typed(2, 1, Number::Sint)),
     (13, typed(2, 1, Number::Float)),
     (14, typed(1, 2, Number::Unorm)),
     (15, typed(1, 2, Number::Snorm)),
+    (16, typed(1, 2, Number::Uscaled)),
+    (17, typed(1, 2, Number::Sscaled)),
     (18, typed(1, 2, Number::Uint)),
     (19, typed(1, 2, Number::Sint)),
     (20, typed(4, 1, Number::Uint)),
@@ -322,11 +370,27 @@ pub const TYPED_FORMATS: [(u32, Typed); 39] = [
     (22, typed(4, 1, Number::Float)),
     (23, typed(2, 2, Number::Unorm)),
     (24, typed(2, 2, Number::Snorm)),
+    (25, typed(2, 2, Number::Uscaled)),
+    (26, typed(2, 2, Number::Sscaled)),
     (27, typed(2, 2, Number::Uint)),
     (28, typed(2, 2, Number::Sint)),
     (29, typed(2, 2, Number::Float)),
+    (36, packed([11, 11, 10, 0], Number::Float)),
+    (43, packed([10, 11, 11, 0], Number::Float)),
+    (44, packed([2, 10, 10, 10], Number::Unorm)),
+    (45, packed([2, 10, 10, 10], Number::Snorm)),
+    (48, packed([2, 10, 10, 10], Number::Uint)),
+    (49, packed([2, 10, 10, 10], Number::Sint)),
+    (50, packed([10, 10, 10, 2], Number::Unorm)),
+    (51, packed([10, 10, 10, 2], Number::Snorm)),
+    (52, packed([10, 10, 10, 2], Number::Uscaled)),
+    (53, packed([10, 10, 10, 2], Number::Sscaled)),
+    (54, packed([10, 10, 10, 2], Number::Uint)),
+    (55, packed([10, 10, 10, 2], Number::Sint)),
     (56, typed(1, 4, Number::Unorm)),
     (57, typed(1, 4, Number::Snorm)),
+    (58, typed(1, 4, Number::Uscaled)),
+    (59, typed(1, 4, Number::Sscaled)),
     (60, typed(1, 4, Number::Uint)),
     (61, typed(1, 4, Number::Sint)),
     (62, typed(4, 2, Number::Uint)),
@@ -334,6 +398,8 @@ pub const TYPED_FORMATS: [(u32, Typed); 39] = [
     (64, typed(4, 2, Number::Float)),
     (65, typed(2, 4, Number::Unorm)),
     (66, typed(2, 4, Number::Snorm)),
+    (67, typed(2, 4, Number::Uscaled)),
+    (68, typed(2, 4, Number::Sscaled)),
     (69, typed(2, 4, Number::Uint)),
     (70, typed(2, 4, Number::Sint)),
     (71, typed(2, 4, Number::Float)),
@@ -355,60 +421,96 @@ impl Typed {
             .ok_or(FORMAT)
     }
 
-    /// Bytes of an element.
-    pub fn element_bytes(&self) -> u64 {
-        u64::from(self.bytes) * u64::from(self.channels)
-    }
-
-    /// What a channel select of 1 gives: 1.0 for a float or normalized
-    /// format, else 1.
-    pub fn one(&self) -> u32 {
-        match self.number {
-            Number::Uint | Number::Sint => 1,
-            Number::Unorm | Number::Snorm | Number::Float => 1.0f32.to_bits(),
+    /// The format numbered `format` for a load, its `d16` form if `d16`:
+    /// [`FORMAT`] too for a 16-bit scaled format's `d16` load, as half
+    /// floats hold few of its values and how the rest round was not read
+    /// anywhere.
+    pub fn loaded(format: u32, d16: bool) -> Result<Typed, Refusal> {
+        let typed = Typed::of(format)?;
+        match typed.number {
+            Number::Uscaled | Number::Sscaled if d16 && typed.bits[0] == u16::BITS as u8 => {
+                Err(FORMAT)
+            }
+            _ => Ok(typed),
         }
     }
 
-    /// The dword channel bits `raw` (its low `bytes` bytes) give, or
-    /// [`HALF_NAN`].
-    pub fn channel(&self, raw: u32) -> Result<u32, Refusal> {
-        let bits = u32::from(self.bytes) * u8::BITS;
+    /// Bytes of an element.
+    pub fn element_bytes(&self) -> u64 {
+        u64::from(self.bits_before(usize::from(self.channels)) / u8::BITS)
+    }
+
+    /// Bits of the element's channels before channel `c`.
+    fn bits_before(&self, c: usize) -> u32 {
+        self.bits[..c].iter().map(|bits| u32::from(*bits)).sum()
+    }
+
+    /// Where channel `c` of the element at `address`, aligned to its
+    /// `bytes`, lies. No channel straddles a dword.
+    pub(crate) fn place(&self, address: u64, c: usize) -> ChannelPlace {
+        let bit = (address % DWORD_BYTES) as u32 * u8::BITS + self.bits_before(c);
+        (
+            (address & !(DWORD_BYTES - 1)) + u64::from(bit / u32::BITS) * DWORD_BYTES,
+            bit % u32::BITS,
+            self.mask(c),
+        )
+    }
+
+    /// The bits of channel `c`, set.
+    fn mask(&self, c: usize) -> u32 {
+        u32::MAX >> (u32::BITS - u32::from(self.bits[c]))
+    }
+
+    /// What a channel select of 1 gives: 1.0 for a format read as floats,
+    /// else 1.
+    pub fn one(&self) -> u32 {
+        match self.number {
+            Number::Uint | Number::Sint => 1,
+            _ => 1.0f32.to_bits(),
+        }
+    }
+
+    /// The dword the bits `raw` of channel `c` give, or [`HALF_NAN`].
+    pub fn channel(&self, c: usize, raw: u32) -> Result<u32, Refusal> {
+        let bits = u32::from(self.bits[c]);
         let sign = 1u32 << (bits - 1);
         let signed = (raw ^ sign).wrapping_sub(sign);
         Ok(match self.number {
             Number::Uint => raw,
             Number::Sint => signed,
+            Number::Uscaled => (raw as f32).to_bits(),
+            Number::Sscaled => (signed as i32 as f32).to_bits(),
             Number::Float if bits == u32::BITS => raw,
             Number::Float => {
-                let single = half_to_single(raw as u16);
+                let single = half_to_single((raw << unsigned_half_shift(bits)) as u16);
                 if float::is_nan(single) {
                     return Err(HALF_NAN);
                 }
                 single
             }
-            Number::Unorm => quotient(f64::from(raw), u32::MAX >> (u32::BITS - bits)),
+            Number::Unorm => quotient(f64::from(raw), self.mask(c)),
             Number::Snorm => quotient(f64::from(signed as i32), sign - 1),
         })
     }
 
-    /// The channel bits a typed store writes for dword `value`: the bits
-    /// whose [`channel`](Typed::channel) is `value`, or [`STORE_VALUE`]
+    /// The bits a typed store writes to channel `c` for dword `value`: the
+    /// bits whose [`channel`](Typed::channel) is `value`, or [`STORE_VALUE`]
     /// when no bits are. A value the format holds exactly is the nearest
     /// bits' by any rounding, and the only one taken; which is written
-    /// for any other is not established. A normalized format's -0.0 is
-    /// refused, as its bits read +0.0.
-    pub fn stored(&self, value: u32) -> Result<u32, Refusal> {
-        let bits = u32::from(self.bytes) * u8::BITS;
-        let mask = u32::MAX >> (u32::BITS - bits);
+    /// for any other is not established. A normalized or scaled format's
+    /// -0.0 is refused, as its bits read +0.0.
+    pub fn stored(&self, c: usize, value: u32) -> Result<u32, Refusal> {
+        let (bits, mask) = (u32::from(self.bits[c]), self.mask(c));
         let float = f64::from(f32::from_bits(value));
         let candidate = match self.number {
             _ if bits == u32::BITS => value,
             Number::Uint | Number::Sint => value & mask,
+            Number::Uscaled | Number::Sscaled => float as i32 as u32 & mask,
             Number::Unorm => nearest(float, mask, 0.0),
             Number::Snorm => nearest(float, mask >> 1, -1.0) & mask,
-            Number::Float => half_rounded(value, true),
+            Number::Float => half_rounded(value, true) >> unsigned_half_shift(bits) & mask,
         };
-        match self.channel(candidate) {
+        match self.channel(c, candidate) {
             Ok(read) if read == value => Ok(candidate),
             _ => Err(STORE_VALUE),
         }
@@ -428,8 +530,11 @@ impl Typed {
             // `value` is the exact quotient rounded once. Halfway between
             // two half floats it was rounded up to there, so the quotient's
             // nearest is the lower one; a unit off moves no other value's
-            // nearest (a test checks every quotient).
-            Number::Unorm | Number::Snorm => half_rounded(value.saturating_sub(1), false),
+            // nearest (a test checks every quotient), nor a scaled value's,
+            // which a half float holds ([`Typed::loaded`]).
+            Number::Unorm | Number::Snorm | Number::Uscaled | Number::Sscaled => {
+                half_rounded(value.saturating_sub(1), false)
+            }
         }
     }
 
@@ -440,7 +545,7 @@ impl Typed {
         match self.number {
             Number::Uint => half,
             Number::Sint => half as u16 as i16 as u32,
-            Number::Unorm | Number::Snorm | Number::Float => vector::widened(half),
+            _ => vector::widened(half),
         }
     }
 
@@ -473,6 +578,13 @@ impl Typed {
 /// The channel selects of word 3 `format` for the first `count` dwords.
 pub fn selects(format: u32, count: u8) -> impl Iterator<Item = u32> {
     (0..u32::from(count)).map(move |j| format >> (j * SELECT_BITS) & SELECT_MASK)
+}
+
+/// How far a float of `bits` bits, 16 or fewer, is moved up to be a half
+/// float: one of 11 or 10 bits has no sign and the half float's exponent,
+/// then the first bits of its fraction (D3D11.3 §3.1.6).
+fn unsigned_half_shift(bits: u32) -> u32 {
+    (u16::BITS - 1).saturating_sub(bits)
 }
 
 /// `c / max` as a single float's bits, -1.0 at the least: the exact
@@ -1135,7 +1247,10 @@ impl LaneLoad {
         let typed = match (dword, m.format) {
             (Some(_), _) => None,
             (None, None) => Some(TypedFrom::Descriptor),
-            (None, Some(format)) => Some(TypedFrom::Instruction(Typed::of(u32::from(format))?)),
+            (None, Some(format)) => Some(TypedFrom::Instruction(Typed::loaded(
+                u32::from(format),
+                d16,
+            )?)),
         };
         Ok(LaneLoad {
             dst: place.data,
@@ -1398,7 +1513,7 @@ impl Wave64 {
         let buffer = lane_buffer(words, load.index_vgpr.is_some(), typed_descriptor)?;
         let format = words[3];
         let typed = match from {
-            TypedFrom::Descriptor => Typed::of(format >> FORMAT_SHIFT & FORMAT_BITS)?,
+            TypedFrom::Descriptor => Typed::loaded(format >> FORMAT_SHIFT & FORMAT_BITS, load.d16)?,
             TypedFrom::Instruction(typed) => typed,
         };
         typed.check_selects(format, load.dwords)?;
@@ -1439,23 +1554,16 @@ impl Wave64 {
 
     /// The channels of the `typed` element at `address`, each made a
     /// dword, or the first refusal: [`UNALIGNED`], then channel by channel
-    /// [`NOT_GIVEN`] and [`HALF_NAN`]. Aligned to its size, a channel lies
-    /// in one dword.
+    /// [`NOT_GIVEN`] and [`HALF_NAN`].
     fn typed_element(&self, typed: Typed, address: u64) -> Result<[u32; 4], Refusal> {
-        let bytes = u64::from(typed.bytes);
-        if address % bytes != 0 {
+        if address % u64::from(typed.bytes) != 0 {
             return Err(UNALIGNED);
         }
-        let mask = u32::MAX >> (u32::BITS - u32::from(typed.bytes) * u8::BITS);
         let mut channels = [0; 4];
-        for (c, channel) in (0..u64::from(typed.channels)).zip(&mut channels) {
-            let at = address + c * bytes;
-            let dword = self
-                .memory
-                .dword(at & !(DWORD_BYTES - 1))
-                .ok_or(NOT_GIVEN)?;
-            let shift = at % DWORD_BYTES * u64::from(u8::BITS);
-            *channel = typed.channel(dword >> shift & mask)?;
+        for (c, channel) in (0..usize::from(typed.channels)).zip(&mut channels) {
+            let (at, shift, mask) = typed.place(address, c);
+            let dword = self.memory.dword(at).ok_or(NOT_GIVEN)?;
+            *channel = typed.channel(c, dword >> shift & mask)?;
         }
         Ok(channels)
     }

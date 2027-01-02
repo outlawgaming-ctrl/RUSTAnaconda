@@ -1371,6 +1371,791 @@ pub const FLOWS: &[&[u32]] = &[
         0x0501_1506, // dst_unused:UNUSED_PRESERVE src0_sel:BYTE_1 src1_sel:WORD_1
         ENDPGM,
     ],
+    // Packed normalized channels, each a program of few loads, as the host's
+    // compiler takes longer on a load the more there are: 2_10_10_10_UNORM by
+    // the descriptor.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11032fac
+        0x1103_2fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 2_10_10_10_SNORM by the descriptor.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11033fac
+        0x1103_3fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 10_10_10_2_UNORM and _SNORM by the instruction.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe963_1000, // tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_UNORM] offen
+        0x8000_0401,
+        0xe96b_1000, // tbuffer_load_format_xyzw v[8:11], v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_SNORM] offen
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // Packed integers, as floats and as they are: the descriptor's
+    // 2_10_10_10_SSCALED, which selects w, 1 (1.0), y and 0.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1103514f
+        0x1103_514f,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 2_10_10_10_UINT with the same selects, whose 1 is 1.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1103614f
+        0x1103_614f,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // The instruction's formats of the same channels, in order.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe9a3_1000, // tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_2_10_10_10_USCALED] offen
+        0x8000_0401,
+        0xe9bb_1000, // tbuffer_load_format_xyzw v[8:11], v1, s[0:3], 0 format:[BUF_FMT_2_10_10_10_SINT] offen
+        0x8000_0801,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe983_1000, // tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_UINT] offen
+        0x8000_0401,
+        0xe98b_1000, // tbuffer_load_format_xyzw v[8:11], v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_SINT] offen
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // Whole channels as floats: 8_8_8_8_SSCALED by the descriptor, then the
+    // scaled formats of one byte.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1103bfac
+        0x1103_bfac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe00c_1000, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        0xe818_1000, // tbuffer_load_format_x v8, v1, s[0:3], 0 format:[BUF_FMT_8_USCALED] offen
+        0x8000_0801,
+        0xe820_1001, // tbuffer_load_format_x v9, v1, s[0:3], 0 format:[BUF_FMT_8_SSCALED] offen offset:1
+        0x8000_0901,
+        ENDPGM,
+    ],
+    // The scaled formats of two bytes and of one half.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe881_1000, // tbuffer_load_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_8_8_USCALED] offen
+        0x8000_0401,
+        0xe889_1001, // tbuffer_load_format_xy v[6:7], v1, s[0:3], 0 format:[BUF_FMT_8_8_SSCALED] offen offset:1
+        0x8000_0601,
+        0xe848_1000, // tbuffer_load_format_x v8, v1, s[0:3], 0 format:[BUF_FMT_16_USCALED] offen
+        0x8000_0801,
+        0xe850_1002, // tbuffer_load_format_x v9, v1, s[0:3], 0 format:[BUF_FMT_16_SSCALED] offen offset:2
+        0x8000_0901,
+        ENDPGM,
+    ],
+    // The scaled formats of two halves and of four bytes.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe8c9_1000, // tbuffer_load_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_USCALED] offen
+        0x8000_0401,
+        0xe8d1_1000, // tbuffer_load_format_xy v[6:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_SSCALED] offen
+        0x8000_0601,
+        0xe9d3_1000, // tbuffer_load_format_xyzw v[8:11], v1, s[0:3], 0 format:[BUF_FMT_8_8_8_8_USCALED] offen
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // The scaled formats of four halves.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3f8, v0
+        0x0000_03f8,
+        0xea1b_1000, // tbuffer_load_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_USCALED] offen
+        0x8000_0401,
+        0xea23_1000, // tbuffer_load_format_xyzw v[8:11], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SSCALED] offen
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // Floats of 11 and 10 bits: 10_11_11_FLOAT by the descriptor, its fourth
+    // result 1.0, and the instruction's 11_11_10_FLOAT, from dwords 132 to
+    // 147, which hold subnormal ones and no NaN.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x110243ac
+        0x1102_43ac,
+        0x3602_00bc, // v_and_b32 v1, 0x3c, v0
+        0xe00c_1210, // buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen offset:528
+        0x8000_0401,
+        0xe95a_1210, // tbuffer_load_format_xyz v[8:10], v1, s[0:3], 0 format:[BUF_FMT_11_11_10_FLOAT] offen offset:528
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // The same from every dword: a NaN among them stops the wave (HALF_NAN).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11024fac
+        0x1102_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe008_1000, // buffer_load_format_xyz v[4:6], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // A packed element is aligned to its dword (UNALIGNED).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11032fac
+        0x1103_2fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3ff, v0
+        0x0000_03ff,
+        0xe004_1000, // buffer_load_format_xy v[4:5], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // Packed elements of records: s1 = 0x100001 (stride 16), s2 = 48 records,
+    // 2_10_10_10_SNORM through OOB_SELECT 0; v1 = v0 & 63 (records from 48 out
+    // of range), v2 = v0 & 28 (bytes past the stride out of range).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_03b0, // s_mov_b32 s2, 48
+        0xbe83_03ff, // s_mov_b32 s3, 0x1033fac
+        0x0103_3fac,
+        0x3602_00bf, // v_and_b32 v1, 63, v0
+        0x3604_009c, // v_and_b32 v2, 28, v0
+        0xe00c_3000, // buffer_load_format_xyzw v[4:7], v[1:2], s[0:3], 0 idxen offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // d16 loads of packed and scaled channels: the descriptor's
+    // 2_10_10_10_UNORM.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11032fac
+        0x1103_2fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe20c_1000, // buffer_load_format_d16_xyzw v[4:5], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // The descriptor's 2_10_10_10_SSCALED.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11035fac
+        0x1103_5fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe20c_1000, // buffer_load_format_d16_xyzw v[4:5], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // The instruction's 2_10_10_10_SNORM and 8_8_8_8_SSCALED.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x3fc, v0
+        0x0000_03fc,
+        0xe99b_1000, // tbuffer_load_format_d16_xyzw v[4:5], v1, s[0:3], 0 format:[BUF_FMT_2_10_10_10_SNORM] offen
+        0x8020_0401,
+        0xe9db_1000, // tbuffer_load_format_d16_xyzw v[6:7], v1, s[0:3], 0 format:[BUF_FMT_8_8_8_8_SSCALED] offen
+        0x8020_0601,
+        ENDPGM,
+    ],
+    // And its 10_11_11_FLOAT, from dwords 132 to 147.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00bc, // v_and_b32 v1, 0x3c, v0
+        0xe922_1210, // tbuffer_load_format_d16_xyz v[4:5], v1, s[0:3], 0 format:[BUF_FMT_10_11_11_FLOAT] offen offset:528
+        0x8020_0401,
+        ENDPGM,
+    ],
+    // A d16 load by the descriptor's 16_USCALED, which is refused (FORMAT),
+    // or, where s4 is odd, 16_UINT.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11009fac
+        0x1100_9fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x8f04_8d04, // s_lshl_b32 s4, s4, 13
+        0x8803_0403, // s_or_b32 s3, s3, s4
+        0x3602_00ff, // v_and_b32 v1, 0x3fe, v0
+        0x0000_03fe,
+        0xe200_1000, // buffer_load_format_d16_x v4, v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // The ends of each float, stored as dwords and then loaded: infinities, the
+    // least and the greatest subnormals and the greatest numbers, as
+    // 10_11_11_FLOAT.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e08_02ff, // v_mov_b32 v4, 0xf7c00fc0
+        0xf7c0_0fc0,
+        0x7e0a_02ff, // v_mov_b32 v5, 0xf83df83f
+        0xf83d_f83f,
+        0xe9f5_0000, // tbuffer_store_format_xy v[4:5], off, s[0:3], 0 format:[BUF_FMT_32_32_UINT]
+        0x8000_0400,
+        0xe922_0000, // tbuffer_load_format_xyz v[6:8], off, s[0:3], 0 format:[BUF_FMT_10_11_11_FLOAT]
+        0x8000_0600,
+        0xe922_0004, // tbuffer_load_format_xyz v[9:11], off, s[0:3], 0 format:[BUF_FMT_10_11_11_FLOAT] offset:4
+        0x8000_0900,
+        ENDPGM,
+    ],
+    // And the floats they are, stored.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e08_02ff, // v_mov_b32 v4, 0x7f800000
+        0x7f80_0000,
+        0x7e0a_02ff, // v_mov_b32 v5, 0x35800000
+        0x3580_0000,
+        0x7e0c_02ff, // v_mov_b32 v6, 0x477c0000
+        0x477c_0000,
+        0x7e0e_02ff, // v_mov_b32 v7, 0x387c0000
+        0x387c_0000,
+        0x7e10_02ff, // v_mov_b32 v8, 0x477e0000
+        0x477e_0000,
+        0x7e12_02ff, // v_mov_b32 v9, 0x7f800000
+        0x7f80_0000,
+        0xe926_0000, // tbuffer_store_format_xyz v[4:6], off, s[0:3], 0 format:[BUF_FMT_10_11_11_FLOAT]
+        0x8000_0400,
+        0xe926_0004, // tbuffer_store_format_xyz v[7:9], off, s[0:3], 0 format:[BUF_FMT_10_11_11_FLOAT] offset:4
+        0x8000_0700,
+        ENDPGM,
+    ],
+    // The ends of 11_11_10_FLOAT.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e08_02ff, // v_mov_b32 v4, 0x2103e0
+        0x0021_03e0,
+        0x7e0a_02ff, // v_mov_b32 v5, 0x7ff001f
+        0x07ff_001f,
+        0xe9f5_0000, // tbuffer_store_format_xy v[4:5], off, s[0:3], 0 format:[BUF_FMT_32_32_UINT]
+        0x8000_0400,
+        0xe95a_0000, // tbuffer_load_format_xyz v[6:8], off, s[0:3], 0 format:[BUF_FMT_11_11_10_FLOAT]
+        0x8000_0600,
+        0xe95a_0004, // tbuffer_load_format_xyz v[9:11], off, s[0:3], 0 format:[BUF_FMT_11_11_10_FLOAT] offset:4
+        0x8000_0900,
+        ENDPGM,
+    ],
+    // And the floats they are.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e08_02ff, // v_mov_b32 v4, 0x7f800000
+        0x7f80_0000,
+        0x7e0a_02ff, // v_mov_b32 v5, 0x38800000
+        0x3880_0000,
+        0x7e0c_02ff, // v_mov_b32 v6, 0x35800000
+        0x3580_0000,
+        0x7e0e_02ff, // v_mov_b32 v7, 0x38780000
+        0x3878_0000,
+        0x7e10_02ff, // v_mov_b32 v8, 0x7f800000
+        0x7f80_0000,
+        0x7e12_02ff, // v_mov_b32 v9, 0x387c0000
+        0x387c_0000,
+        0xe95e_0000, // tbuffer_store_format_xyz v[4:6], off, s[0:3], 0 format:[BUF_FMT_11_11_10_FLOAT]
+        0x8000_0400,
+        0xe95e_0004, // tbuffer_store_format_xyz v[7:9], off, s[0:3], 0 format:[BUF_FMT_11_11_10_FLOAT] offset:4
+        0x8000_0700,
+        ENDPGM,
+    ],
+    // The ends of each signed channel, stored as dwords and then loaded: -512,
+    // 511, -511 and -2, then 1, -1, 0 and -1, as 2_10_10_10_SNORM.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e08_02ff, // v_mov_b32 v4, 0xa017fe00
+        0xa017_fe00,
+        0x7e0a_02ff, // v_mov_b32 v5, 0xc00ffc01
+        0xc00f_fc01,
+        0xe9f5_0000, // tbuffer_store_format_xy v[4:5], off, s[0:3], 0 format:[BUF_FMT_32_32_UINT]
+        0x8000_0400,
+        0xe99b_0000, // tbuffer_load_format_xyzw v[6:9], off, s[0:3], 0 format:[BUF_FMT_2_10_10_10_SNORM]
+        0x8000_0600,
+        0xe99b_0004, // tbuffer_load_format_xyzw v[10:13], off, s[0:3], 0 format:[BUF_FMT_2_10_10_10_SNORM] offset:4
+        0x8000_0a00,
+        ENDPGM,
+    ],
+    // The first of them as 2_10_10_10_SSCALED.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e08_02ff, // v_mov_b32 v4, 0xa017fe00
+        0xa017_fe00,
+        0xe8a4_0000, // tbuffer_store_format_x v4, off, s[0:3], 0 format:[BUF_FMT_32_UINT]
+        0x8000_0400,
+        0xe9ab_0000, // tbuffer_load_format_xyzw v[5:8], off, s[0:3], 0 format:[BUF_FMT_2_10_10_10_SSCALED]
+        0x8000_0500,
+        ENDPGM,
+    ],
+    // Packed integers stored: 2_10_10_10_UINT of v4 to v7 cut to their bits, by
+    // the descriptor.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11036fac
+        0x1103_6fac,
+        0x3608_08ff, // v_and_b32 v4, 0x3ff, v4
+        0x0000_03ff,
+        0x360a_0aff, // v_and_b32 v5, 0x3ff, v5
+        0x0000_03ff,
+        0x360c_0cff, // v_and_b32 v6, 0x3ff, v6
+        0x0000_03ff,
+        0x360e_0e83, // v_and_b32 v7, 3, v7
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0xe01c_1000, // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 2_10_10_10_USCALED of the same as floats.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11034fac
+        0x1103_4fac,
+        0x3608_08ff, // v_and_b32 v4, 0x3ff, v4
+        0x0000_03ff,
+        0x360a_0aff, // v_and_b32 v5, 0x3ff, v5
+        0x0000_03ff,
+        0x360c_0cff, // v_and_b32 v6, 0x3ff, v6
+        0x0000_03ff,
+        0x360e_0e83, // v_and_b32 v7, 3, v7
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0x7e0c_0d06, // v_cvt_f32_u32 v6, v6
+        0x7e0e_0d07, // v_cvt_f32_u32 v7, v7
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0xe01c_1000, // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // By the instruction: 10_10_10_2_SINT of the channels less their greatest
+    // halves, which -2 to 1 and -512 to 511 are, then 2_10_10_10_SSCALED of
+    // floats of them, each where its channel of 2 bits is 0.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x1f8, v0
+        0x0000_01f8,
+        0x3608_0883, // v_and_b32 v4, 3, v4
+        0x4a08_08c2, // v_add_nc_u32 v4, -2, v4
+        0x360a_0aff, // v_and_b32 v5, 0x3ff, v5
+        0x0000_03ff,
+        0x360c_0cff, // v_and_b32 v6, 0x3ff, v6
+        0x0000_03ff,
+        0x360e_0eff, // v_and_b32 v7, 0x3ff, v7
+        0x0000_03ff,
+        0x4a0a_0aff, // v_add_nc_u32 v5, 0xfffffe00, v5
+        0xffff_fe00,
+        0x4a0c_0cff, // v_add_nc_u32 v6, 0xfffffe00, v6
+        0xffff_fe00,
+        0x4a0e_0eff, // v_add_nc_u32 v7, 0xfffffe00, v7
+        0xffff_fe00,
+        0xe98f_1000, // tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_SINT] offen
+        0x8000_0401,
+        0x7e08_0b04, // v_cvt_f32_i32 v4, v4
+        0x7e0a_0b05, // v_cvt_f32_i32 v5, v5
+        0x7e0c_0b06, // v_cvt_f32_i32 v6, v6
+        0x7e0e_0b07, // v_cvt_f32_i32 v7, v7
+        0x7e10_0304, // v_mov_b32 v8, v4
+        0xe9af_1004, // tbuffer_store_format_xyzw v[5:8], v1, s[0:3], 0 format:[BUF_FMT_2_10_10_10_SSCALED] offen offset:4
+        0x8000_0501,
+        ENDPGM,
+    ],
+    // Packed floats stored: 0.0 to 63.0 as 10_11_11_FLOAT by the descriptor,
+    // which takes nothing of v7.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11024fac
+        0x1102_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0x3608_08bf, // v_and_b32 v4, 63, v4
+        0x360a_0abf, // v_and_b32 v5, 63, v5
+        0x360c_0cbf, // v_and_b32 v6, 63, v6
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0x7e0c_0d06, // v_cvt_f32_u32 v6, v6
+        0xe01c_1000, // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // The same as 11_11_10_FLOAT, whose 10 bits hold 6 of a number.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0x3608_08bf, // v_and_b32 v4, 63, v4
+        0x360a_0abf, // v_and_b32 v5, 63, v5
+        0x360c_0cbf, // v_and_b32 v6, 63, v6
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0x7e0c_0d06, // v_cvt_f32_u32 v6, v6
+        0xe95e_1000, // tbuffer_store_format_xyz v[4:6], v1, s[0:3], 0 format:[BUF_FMT_11_11_10_FLOAT] offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // Packed quotients stored: 0.0 and 1.0 as 2_10_10_10_UNORM by the
+    // descriptor.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11032fac
+        0x1103_2fac,
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0x3608_0881, // v_and_b32 v4, 1, v4
+        0x360a_0a81, // v_and_b32 v5, 1, v5
+        0x360c_0c81, // v_and_b32 v6, 1, v6
+        0x360e_0e81, // v_and_b32 v7, 1, v7
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0x7e0c_0d06, // v_cvt_f32_u32 v6, v6
+        0x7e0e_0d07, // v_cvt_f32_u32 v7, v7
+        0xe01c_1000, // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // -1.0 and 0.0 as 10_10_10_2_SNORM.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0x3608_0881, // v_and_b32 v4, 1, v4
+        0x360a_0a81, // v_and_b32 v5, 1, v5
+        0x360c_0c81, // v_and_b32 v6, 1, v6
+        0x360e_0e81, // v_and_b32 v7, 1, v7
+        0x4a08_08c1, // v_add_nc_u32 v4, -1, v4
+        0x4a0a_0ac1, // v_add_nc_u32 v5, -1, v5
+        0x4a0c_0cc1, // v_add_nc_u32 v6, -1, v6
+        0x4a0e_0ec1, // v_add_nc_u32 v7, -1, v7
+        0x7e08_0b04, // v_cvt_f32_i32 v4, v4
+        0x7e0a_0b05, // v_cvt_f32_i32 v5, v5
+        0x7e0c_0b06, // v_cvt_f32_i32 v6, v6
+        0x7e0e_0b07, // v_cvt_f32_i32 v7, v7
+        0xe96f_1000, // tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_SNORM] offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // d16 halves of 10_10_10_2_UINT, then v8 cut to 10 bits and v9 to v11 as
+    // they are, which 2_10_10_10_UINT holds in no world (STORE_VALUE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x1f8, v0
+        0x0000_01f8,
+        0x3618_10ff, // v_and_b32 v12, 0x3ff0003, v8
+        0x03ff_0003,
+        0x361a_12ff, // v_and_b32 v13, 0x3ff03ff, v9
+        0x03ff_03ff,
+        0x3610_10ff, // v_and_b32 v8, 0x3ff, v8
+        0x0000_03ff,
+        0xe987_1000, // tbuffer_store_format_d16_xyzw v[12:13], v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_UINT] offen
+        0x8020_0c01,
+        0xe9b7_1004, // tbuffer_store_format_xyzw v[8:11], v1, s[0:3], 0 format:[BUF_FMT_2_10_10_10_UINT] offen offset:4
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // Scaled bytes stored: 8_8_8_8_USCALED by the descriptor.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x1103afac
+        0x1103_afac,
+        0x3602_00ff, // v_and_b32 v1, 0x1fc, v0
+        0x0000_01fc,
+        0x3608_08ff, // v_and_b32 v4, 0xff, v4
+        0x0000_00ff,
+        0x360a_0aff, // v_and_b32 v5, 0xff, v5
+        0x0000_00ff,
+        0x360c_0cff, // v_and_b32 v6, 0xff, v6
+        0x0000_00ff,
+        0x360e_0eff, // v_and_b32 v7, 0xff, v7
+        0x0000_00ff,
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0x7e0c_0d06, // v_cvt_f32_u32 v6, v6
+        0x7e0e_0d07, // v_cvt_f32_u32 v7, v7
+        0xe01c_1000, // buffer_store_format_xyzw v[4:7], v1, s[0:3], 0 offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 8_SSCALED of bytes less 128 and 16_16_SSCALED of bytes as floats, then
+    // the floats v8 and v9 are, which 16_16_USCALED holds in no world
+    // (STORE_VALUE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x3602_00ff, // v_and_b32 v1, 0x1f0, v0
+        0x0000_01f0,
+        0x3608_08ff, // v_and_b32 v4, 0xff, v4
+        0x0000_00ff,
+        0x360a_0aff, // v_and_b32 v5, 0xff, v5
+        0x0000_00ff,
+        0x4a14_08ff, // v_add_nc_u32 v10, 0xffffff80, v4
+        0xffff_ff80,
+        0x7e14_0b0a, // v_cvt_f32_i32 v10, v10
+        0x7e08_0d04, // v_cvt_f32_u32 v4, v4
+        0x7e0a_0d05, // v_cvt_f32_u32 v5, v5
+        0xe824_1001, // tbuffer_store_format_x v10, v1, s[0:3], 0 format:[BUF_FMT_8_SSCALED] offen offset:1
+        0x8000_0a01,
+        0xe8d5_1004, // tbuffer_store_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_SSCALED] offen offset:4
+        0x8000_0401,
+        0xe8cd_1008, // tbuffer_store_format_xy v[8:9], v1, s[0:3], 0 format:[BUF_FMT_16_16_USCALED] offen offset:8
+        0x8000_0801,
+        ENDPGM,
+    ],
+    // 16_16_16_16_SSCALED at the last dword given, so that its last two
+    // channels are at none: of 0.0, 1.0 and v6 and v7 that is the refusal
+    // (NOT_GIVEN), but a value the first two do not hold comes before it
+    // (STORE_VALUE).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e02_02ff, // v_mov_b32 v1, 0x3fc
+        0x0000_03fc,
+        0x7e08_0280, // v_mov_b32 v4, 0
+        0x7e0a_02f2, // v_mov_b32 v5, 1.0
+        0xea27_1000, // tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SSCALED] offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x10001
+        0x0001_0001,
+        0xbe82_03c1, // s_mov_b32 s2, -1
+        0xbe83_03ff, // s_mov_b32 s3, 0x11014fac
+        0x1101_4fac,
+        0x7e02_02ff, // v_mov_b32 v1, 0x3fc
+        0x0000_03fc,
+        0x7e08_0280, // v_mov_b32 v4, 0
+        0x7e0a_02f0, // v_mov_b32 v5, 0.5
+        0xea27_1000, // tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_16_16_16_16_SSCALED] offen
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // A packed element out of range stores nothing, whatever it is given: v4 to
+    // v7 as they are through 2_10_10_10_UINT and a stride of 16, of no records.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_0380, // s_mov_b32 s2, 0
+        0xbe83_03ff, // s_mov_b32 s3, 0x1014fac
+        0x0101_4fac,
+        0xe9b7_2000, // tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0 format:[BUF_FMT_2_10_10_10_UINT] idxen
+        0x8000_0401,
+        ENDPGM,
+    ],
 ];
 
 /// Every program: each instruction of the interpreter's tests followed by

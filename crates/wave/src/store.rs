@@ -29,6 +29,9 @@
 //! 16- or 32-bit integers or floats takes nearly every value, but a
 //! normalized one only the few half floats that are its quotients, 0 and 1
 //! among them.
+//! A packed or scaled format is stored by the same rule, which asks for no
+//! rounding of it: a dword takes each channel's own bits, and a float of 11
+//! or 10 bits no value below 0 (docs/shader-draw-form.md §12.4 step 119).
 //! A half NaN is widened as `v_cvt_f32_f16` widens it, its payload kept,
 //! which is assumed; every store is counted approximate in a lowered
 //! shader, so that is too.
@@ -69,8 +72,8 @@
 
 use crate::memory::{
     descriptor, lane_buffer, registers, selects, soffset_place, typed_descriptor, typed_named,
-    widened, LanePlace, Typed, TypedFrom, D16_VALUES, DWORD_BYTES, FORMAT_BITS, FORMAT_SHIFT,
-    NOT_GIVEN, SELECT_X, UNALIGNED,
+    widened, ChannelPlace, LanePlace, Typed, TypedFrom, D16_VALUES, DWORD_BYTES, FORMAT_BITS,
+    FORMAT_SHIFT, NOT_GIVEN, SELECT_X, UNALIGNED,
 };
 use crate::{Refusal, Wave64, LANES};
 use anaconda_rdna::{Instruction, Modifiers};
@@ -375,42 +378,39 @@ impl Wave64 {
 
     /// A typed store: each active lane's channels are found and made
     /// ([`Wave64::typed_targets`]) before any is written; then the lanes
-    /// write in ascending order, each channel's bytes alone in its dword.
+    /// write in ascending order, each channel's bits alone in its dword.
     fn typed_write(&mut self, write: &LaneWrite, from: TypedFrom) -> Result<(), Refusal> {
         let channels = self.typed_targets(write, from)?;
         let mut written = BTreeSet::new();
         let mut chosen = false;
-        for (address, bytes, bits) in channels {
-            // Channels of one format, aligned to their size, meet only
-            // where they start at one byte.
-            chosen |= !written.insert(widened(address, self.memory.base));
-            let at = address & !(DWORD_BYTES - 1);
+        for ((at, shift, mask), bits) in channels {
+            // Channels of one format, in elements aligned to their size,
+            // meet only where they start at one bit.
+            chosen |= !written.insert((widened(at, self.memory.base), shift));
             // Every dword was found given in `typed_targets`.
             let old = self.memory.dword(at).ok_or(NOT_GIVEN)?;
-            let shift = (address % DWORD_BYTES) as u32 * u8::BITS;
-            let mask = (u32::MAX >> (u32::BITS - u32::from(bytes) * u8::BITS)) << shift;
-            let value = old & !mask | bits << shift & mask;
+            let value = old & !(mask << shift) | bits << shift;
             self.memory.set_dword(at, value).ok_or(NOT_GIVEN)?;
         }
         self.lane_order_chosen += u64::from(chosen);
         Ok(())
     }
 
-    /// Each active lane's typed channels, as (address, bytes, bits), lane
-    /// by lane, or the first refusal: the descriptor's, the format's
-    /// ([`FORMAT`](crate::memory::FORMAT)), [`STORE_CHANNELS`] and
-    /// [`STORE_SELECT`]; then lane by lane the element's range, placed as
+    /// Each active lane's typed channels, as their place ([`Typed::place`])
+    /// and their bits, lane by lane, or the first refusal: the descriptor's,
+    /// the format's ([`FORMAT`](crate::memory::FORMAT)), [`STORE_CHANNELS`]
+    /// and [`STORE_SELECT`]; then lane by lane the element's range, placed as
     /// a typed load's (`Indexed::element`, [`NOT_GIVEN`] past a raw bound,
-    /// [`SOFFSET_RANGE`](crate::memory::SOFFSET_RANGE)), [`UNALIGNED`],
-    /// and channel by channel [`NOT_GIVEN`] and
-    /// [`STORE_VALUE`](crate::memory::STORE_VALUE). An element out of
-    /// range is not written (the guide's §8.1.5.1, note 2: an
-    /// out-of-range write writes nothing).
+    /// [`SOFFSET_RANGE`](crate::memory::SOFFSET_RANGE)), [`UNALIGNED`], and
+    /// channel by channel [`NOT_GIVEN`] and
+    /// [`STORE_VALUE`](crate::memory::STORE_VALUE). An element out of range is
+    /// not written (the guide's §8.1.5.1, note 2: an out-of-range write writes
+    /// nothing).
     fn typed_targets(
         &self,
         write: &LaneWrite,
         from: TypedFrom,
-    ) -> Result<Vec<(u64, u8, u32)>, Refusal> {
+    ) -> Result<Vec<(ChannelPlace, u32)>, Refusal> {
         let place = write.place;
         let words: [u32; 4] = std::array::from_fn(|i| self.sgprs[place.descriptor + i]);
         let buffer = lane_buffer(words, place.index_vgpr.is_some(), typed_descriptor)?;
@@ -425,7 +425,7 @@ impl Wave64 {
         if !selects(format, typed.channels).eq(SELECT_X..SELECT_X + u32::from(typed.channels)) {
             return Err(STORE_SELECT);
         }
-        let (bytes, size) = (typed.element_bytes(), u64::from(typed.bytes));
+        let bytes = typed.element_bytes();
         let soffset = self.soffset(&place);
         let mut channels = Vec::new();
         for lane in (0..LANES).filter(|lane| self.exec >> lane & 1 == 1) {
@@ -435,14 +435,12 @@ impl Wave64 {
             let Some(element) = element else {
                 continue;
             };
-            if element % size != 0 {
+            if element % u64::from(typed.bytes) != 0 {
                 return Err(UNALIGNED);
             }
             for c in 0..typed.channels {
-                let address = element + u64::from(c) * size;
-                self.memory
-                    .dword(address & !(DWORD_BYTES - 1))
-                    .ok_or(NOT_GIVEN)?;
+                let at = typed.place(element, usize::from(c));
+                self.memory.dword(at.0).ok_or(NOT_GIVEN)?;
                 let value = if write.d16 {
                     let pair = self.vgpr(place.data + c / D16_VALUES, lane);
                     let shift = u32::from(c % D16_VALUES) * u16::BITS;
@@ -450,8 +448,7 @@ impl Wave64 {
                 } else {
                     self.vgpr(place.data + c, lane)
                 };
-                let bits = typed.stored(value)?;
-                channels.push((address, typed.bytes, bits));
+                channels.push((at, typed.stored(usize::from(c), value)?));
             }
         }
         Ok(channels)

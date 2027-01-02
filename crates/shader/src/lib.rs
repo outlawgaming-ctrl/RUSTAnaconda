@@ -672,7 +672,7 @@ fn assembled(emitter: Emitter, cases: &BTreeMap<usize, emit::Reached>, step_limi
         let _ = writeln!(text, "static const uint {name} = {value}u;");
     }
     text += &float_constants();
-    text += &emit::typed_constants();
+    text += &emit::typed_constants(emitter.tables.contains(emit::PACKED));
     let wide = emitter.regions > COMPUTE_REGIONS_FIRST;
     let mut program = match (wide, emitter.writable) {
         (true, true) => PRELUDE_WIDE.to_string(),
@@ -1715,7 +1715,7 @@ pub(crate) mod tests {
         const TLOAD_UNORM: [u32; 2] = [0xe9c3_1000, 0x8000_0401];
         /// `BUF_FMT_8_8_8_8_UNORM`.
         const UNORM_8_8_8_8: u32 = 56;
-        let constants = emit::typed_constants();
+        let constants = emit::typed_constants(true);
         let (_, table) = constants.split_once("TYPED_FACTS[128] = { ").unwrap();
         let (table, _) = table.split_once(" }").unwrap();
         for (format, facts) in (0..).zip(table.split(", ")) {

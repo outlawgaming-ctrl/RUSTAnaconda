@@ -463,18 +463,20 @@ The typed load batch runs `buffer_load_format_x` to `xyzw`, whose format
 is the descriptor's, and the MTBUF `tbuffer_load_format_x` to `xyzw`,
 whose format is the instruction's (`anaconda_wave::memory`). It reads
 8-, 16- and 32-bit channels, one to four, as UNORM, SNORM, UINT, SINT or
-FLOAT: 39 of the unified formats. The conversions are exact, by the
-Direct3D 11.3 rules (the quotient rounded once; a half float widened,
-its subnormals made normal), and the descriptor's channel selects give
-0, 1 (1.0 for a float or normalized format) or a channel. The descriptor
-shapes and range checks are the dword loads', applied to the whole
-element; an element out of range reads 0. Each other case stops a wave by
-name: another format (scaled, packed, invalid), a channel select that is
-reserved or names a channel the format lacks, an element not aligned to
-its channel size or straddling the stride or `num_records` it is checked
-against, and a half-float NaN. The lowering reads a MUBUF load's format
-through a table of 128 entries (`TYPED_FACTS`) and an MTBUF load's as a
-constant, and normalizes by constant shifts only.
+FLOAT, and since §12.4 step 119 the scaled ones and the packed ones of
+2, 10 and 11 bits: 63 of the unified formats. The conversions are exact,
+by the Direct3D 11.3 rules (the quotient rounded once; a half float
+widened, its subnormals made normal), and the descriptor's channel
+selects give 0, 1 (1.0 for a format read as floats) or a channel. The
+descriptor shapes and range checks are the dword loads', applied to the
+whole element; an element out of range reads 0. Each other case stops a
+wave by name: another format (the 14 that step leaves out, and the
+invalid ones), a channel select that is reserved or names a channel the
+format lacks, an element not aligned to its channel size or straddling
+the stride or `num_records` it is checked against, and a NaN of 16 bits
+or fewer. The lowering reads a MUBUF load's format through a table of
+128 entries (`TYPED_FACTS`) and an MTBUF load's as a constant, and
+normalizes whole channels by constant shifts only.
 
 A write of the float mode (`s_setreg_imm32_b32`, the shader resources
 plan's D5) runs when it writes only MODE bits 7:0, leaves single floats
@@ -2599,7 +2601,7 @@ compute, and drawn from what the waves exported.
    run yet, in batches ranked by the stop census; then images in compute and
    `pos1`. The typed load batch (P4: `buffer_load_format_*`,
    `tbuffer_load_format_*`) is built (§5, after the scalar batch).
-   Proof: compiled and unit tested, each of the 39 formats, the channel
+   Proof: compiled and unit tested, each of its 39 formats, the channel
    selects, the range checks and each refusal against values worked out
    apart from the interpreter, and its guard steps seen failing when
    removed; the lowering's unsigned and signed quotient and half-float
@@ -10537,3 +10539,107 @@ compute, and drawn from what the waves exported.
      `ANACONDA_D3D12_DRED=1` and nothing else on the graphics card: in run 338
      the loading lists took a median of 243 ms beside another program. If
      every list stays far under 250 ms, 16 can rise.
+
+119. Built, typed buffer loads and stores in the packed and the scaled formats.
+     A typed access reads its element by a format number, and 39 of the 77
+     numbers ran: those of whole channels. Every other stopped as "a typed
+     buffer format other than 8-, 16- or 32-bit UNORM, SNORM, UINT, SINT or
+     FLOAT channels". In run 334, 58 of the 365 draw descriptions that the
+     scene asked for and did not get hold that stop, 45 of them the
+     G-buffer's, and 46 hold no other known one; so do 159 of the 1,094
+     pipelines logged as not linked. It was the largest stop left that a log
+     names. No log names the format, which is part of what was wrong: the
+     numbers above were worked out from counts of stops, and which formats
+     the title reads is not known. So every one whose values are settled
+     runs, 24 more.
+
+     **The rule.** `anaconda_wave::memory::TYPED_FORMATS` holds 63 formats. A
+     scaled one (`USCALED`, `SSCALED`) is of 8 or 16 bits a channel and gives
+     its whole number as a float. A packed one is a dword that holds channels
+     of 2, 10 or 11 bits: `10_11_11` and `11_11_10` as `FLOAT`, `10_10_10_2`
+     as `UNORM`, `SNORM`, `UINT` and `SINT`, and `2_10_10_10` as those and
+     scaled. Each value is exact. A quotient is rounded once, as one of 8 or
+     16 bits was. A float of 11 or 10 bits has no sign, 5 bits of exponent and
+     6 or 5 of fraction; it is a half float less its sign and its last bits,
+     so its denormals are made normal, its infinity is kept, and its NaN stops
+     as a half float's does (`HALF_NAN`). A packed element is aligned to 4
+     bytes (`UNALIGNED`) and checked against its range whole, as a 32-bit
+     channel is. A channel select of 1 gives 1.0 wherever the channels are
+     read as floats: for the scaled formats that is taken from the others and
+     was read nowhere. The 16-bit (`d16`) loads narrow the new values by step
+     103's rules.
+
+     A typed store takes the same formats by the rule it had, which chooses no
+     rounding: a value is stored as the bits that read back as it, and one that
+     no bits give stops (`STORE_VALUE`). So most computed colours still stop at
+     a store to an 11-bit float or a 10-bit quotient.
+
+     **Where the numbers and the order come from.** The numbers are those
+     llvm-mc names for this generation. Mesa's register database and the
+     vendor's RDNA 1.0 guide give the same for all 77, and the vendor's RDNA 2
+     guide for the 63 it lists, which are the 63 that run. The guides do not
+     say where in the dword a channel lies. By Mesa a name lists its channels
+     from the highest bits down, so x of `2_10_10_10` is bits 0 to 9 and w bits
+     30 and 31. That is Direct3D's R10G10B10A2, and `10_11_11` is its
+     R11G11B10. `10_10_10_2` is in Mesa's table as a format of another driver;
+     `11_11_10` is neither there nor in Direct3D, so its order rests on the
+     names' rule alone.
+
+     **What stays refused**, by name (`FORMAT`): the 14 formats the RDNA 2
+     guide leaves out (`10_11_11` and `11_11_10` other than `FLOAT`, and
+     `10_10_10_2` scaled), 0 and the numbers past 77; and a `d16` load of a
+     scaled format of 16 bits, as a half float does not hold every whole number
+     past 2,048 and how the rest round was read nowhere. The views the title
+     makes of its buffers have a table of their own
+     (`crates/memory/src/list/view.rs`, step 118), which this step leaves as it
+     was. No switch and no new hatch: a `d16` load counts as approximate as
+     before, and nothing else is.
+
+     **The shader.** An access that may meet one of these formats calls
+     `packed_lane` or `packed_typed_store` (`packed.hlsl`,
+     `packed_store.hlsl`). They have the functions that were there move the
+     element as one dword, or as integers, and make the channels from that,
+     four at once. A `buffer_load_format_*` takes its format from the
+     descriptor as it runs, so every program with one holds them and its text
+     changed; an access whose instruction names a plain format, and every
+     program without a typed access, kept theirs byte for byte. Compared in two
+     trees with a target folder each: 361 texts of 38 programs of the corpus
+     changed, every one of them with the helpers, and the texts of the other
+     12,329 pairs of a program and an entry did not. By FXC a wave's entry with
+     one `buffer_load_format_xyzw` went from 41,240 to 46,640 bytes, a pass
+     with one `buffer_store_format_x` from 40,260 to 47,204 and with one
+     `buffer_store_format_xyzw` from 71,412 to 82,340, and a store took it
+     about half as long again.
+
+     **Proof:** unit tests without the game check each of the 24 formats, its
+     channels' order and widths against the name the disassembler prints for
+     its number, and the values against ones worked out apart in exact
+     rationals. Every float of 11 and 10 bits is checked, as are every `UNORM`
+     and `SNORM` of 2 and 10 bits a `d16` load narrows, the values a store
+     refuses, and the alignment, range and overlap of a packed element. Each
+     rule was seen failing when taken out, one at a time: 68 in the interpreter
+     (each new format's number kind, each packed one's order, each scaled one's
+     width; 11 bits read as 10 and 10 as 11; the signs; subnormals, infinity
+     and NaN; the select of 1; the alignment; the `d16` refusal; the store's
+     exactness), 10 in which text an access gets, and 43 in the shader's
+     helpers, run on the graphics adapter below.
+
+     39 programs went into the corpus that compares the shaders with the
+     interpreter: 20 that load and 19 that store. Under Wine, over vkd3d-proton
+     on a software Vulkan adapter, its 1,024 programs, compiled by FXC, leave
+     each wave as the interpreter does, and the 82 that write the memory too;
+     so do the 39 compiled by DXC. As the corpus grew and FXC takes longer over
+     it, its tests are 12 parts now and not 8, and those of the programs that
+     write 40 and not 24. By the compile times measured here, on a machine
+     shared with other work, the longest of them takes no longer than the
+     longest did before; whether each stays inside CI's 300 s is not seen.
+     Those tests are written for WARP and not yet run on it, and nothing here
+     was run on a real card. Not run in the game.
+
+     **To read from the next run:** no stop should say `a typed buffer format
+     other than`. `a typed buffer format the vendor's RDNA 2 table does not
+     list, or a 16-bit scaled one loaded as 16 bits` means one of those left
+     out, and that its number is the next thing to log; `a 16-, 11- or 10-bit
+     float NaN widened by a typed load` and `a typed store of a value its
+     format does not hold exactly` mean that the title needs a rule that was
+     read nowhere.

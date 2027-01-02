@@ -7197,14 +7197,19 @@ const TLOAD_8_UNORM_X: Line = (
 const XYZW: [u32; 4] = [SELECT_X, SELECT_X + 1, SELECT_X + 2, SELECT_X + 3];
 /// A channel select the descriptor reserves.
 const SELECT_RESERVED: u32 = 2;
-/// Unified formats the interpreter does not read: `8_USCALED`, `INVALID`,
-/// `10_10_10_2_UNORM`, and the first number past the table.
-const FORMAT_8_USCALED: u32 = 3;
+/// Unified formats the interpreter does not read: `10_11_11_UNORM`, which
+/// the vendor's RDNA 2 table does not list, `INVALID`, and the first number
+/// past the table.
+const FORMAT_10_11_11_UNORM: u32 = 30;
 const FORMAT_INVALID: u32 = 0;
-const FORMAT_10_10_10_2_UNORM: u32 = 44;
 const FORMAT_PAST_TABLE: u32 = 78;
 /// Unified formats by name, where a test reads one by itself.
 const FORMAT_16_FLOAT: u32 = 13;
+const FORMAT_10_11_11_FLOAT: u32 = 36;
+const FORMAT_11_11_10_FLOAT: u32 = 43;
+const FORMAT_2_10_10_10_UNORM: u32 = 50;
+const FORMAT_2_10_10_10_SSCALED: u32 = 53;
+const FORMAT_8_8_8_8_SSCALED: u32 = 59;
 const FORMAT_16_UINT: u32 = 11;
 const FORMAT_32_UINT: u32 = 20;
 const FORMAT_32_FLOAT: u32 = 22;
@@ -7272,7 +7277,7 @@ fn a_typed_load_makes_each_channel_by_its_descriptors_format() {
     // interpreter: UNORM c / (2^n - 1), SNORM c / (2^(n-1) - 1) with the
     // most negative -1.0, each rounded once to nearest even (D3D11.3
     // §3.2.3), and half floats widened exactly (§3.1.5).
-    let cases: [(u32, u32, Line, Vec<u32>); 39] = [
+    let cases: [(u32, u32, Line, Vec<u32>); 51] = [
         (1, 2, LOAD_FORMAT_X, vec![0x3f80_0000]),
         (2, 3, LOAD_FORMAT_X, vec![0xbf80_0000]),
         (5, 1, LOAD_FORMAT_X, vec![0x0000_007f]),
@@ -7387,9 +7392,44 @@ fn a_typed_load_makes_each_channel_by_its_descriptors_format() {
             LOAD_FORMAT_XYZW,
             vec![0x80ff_7f01, 0x3c00_c000, 0x8000_ffff, 0x7fff_8001],
         ),
+        // The whole numbers themselves, as floats.
+        (3, 2, LOAD_FORMAT_X, vec![0x437f_0000]),
+        (4, 3, LOAD_FORMAT_X, vec![0xc300_0000]),
+        (9, 8, LOAD_FORMAT_X, vec![0x477f_ff00]),
+        (10, 10, LOAD_FORMAT_X, vec![0xc700_0000]),
+        (16, 2, LOAD_FORMAT_XY, vec![0x437f_0000, 0x4300_0000]),
+        (17, 2, LOAD_FORMAT_XY, vec![0xbf80_0000, 0xc300_0000]),
+        (25, 8, LOAD_FORMAT_XY, vec![0x477f_ff00, 0x4700_0000]),
+        (26, 8, LOAD_FORMAT_XY, vec![0xbf80_0000, 0xc700_0000]),
+        (
+            58,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x3f80_0000, 0x42fe_0000, 0x437f_0000, 0x4300_0000],
+        ),
+        (
+            59,
+            0,
+            LOAD_FORMAT_XYZW,
+            vec![0x3f80_0000, 0x42fe_0000, 0xbf80_0000, 0xc300_0000],
+        ),
+        (
+            67,
+            8,
+            LOAD_FORMAT_XYZW,
+            vec![0x477f_ff00, 0x4700_0000, 0x4700_0100, 0x46ff_fe00],
+        ),
+        (
+            68,
+            8,
+            LOAD_FORMAT_XYZW,
+            vec![0xbf80_0000, 0xc700_0000, 0xc6ff_fe00, 0x46ff_fe00],
+        ),
     ];
     for (format, _) in TYPED_FORMATS {
-        assert!(cases.iter().any(|case| case.0 == format), "format {format}");
+        let here = cases.iter().any(|case| case.0 == format);
+        let packed = PACKED_CASES.iter().any(|case| case.0 == format);
+        assert!(here != packed, "format {format}");
     }
     for (format, offset, line, want) in cases {
         let mut wave = typed_wave(format, XYZW, offset);
@@ -7397,6 +7437,202 @@ fn a_typed_load_makes_each_channel_by_its_descriptors_format() {
         assert_eq!(typed_read(&wave, want.len()), want, "format {format}");
     }
     assert_eq!(Wave64::refusal(&decoded(LOAD_FORMAT_XYZW)), None);
+}
+
+/// (format, dword, channels) of each packed format. The channels were put
+/// in the dword, and the dwords they give worked out in exact rationals,
+/// apart from the interpreter, as in the test above: each number's ends,
+/// each float's 1.0, infinity, least and greatest subnormal and greatest
+/// number, and every channel of its own value, so that none can be taken for
+/// another.
+const PACKED_CASES: [(u32, u32, &[u32]); 19] = [
+    // 10_11_11_FLOAT
+    (36, 0x7020_03c0, &[0x3f80_0000, 0x4000_0000, 0x3f00_0000]),
+    // 10_11_11_FLOAT
+    (36, 0x007d_f801, &[0x3580_0000, 0x477e_0000, 0x3600_0000]),
+    // 10_11_11_FLOAT
+    (36, 0xf801_ffc0, &[0x7f80_0000, 0x387c_0000, 0x7f80_0000]),
+    // 10_11_11_FLOAT
+    (36, 0xf7fe_07bf, &[0x477e_0000, 0x7f80_0000, 0x477c_0000]),
+    // 11_11_10_FLOAT
+    (43, 0x7010_01e0, &[0x3f80_0000, 0x4000_0000, 0x3f00_0000]),
+    // 11_11_10_FLOAT
+    (43, 0x003e_fc01, &[0x3600_0000, 0x477e_0000, 0x3580_0000]),
+    // 11_11_10_FLOAT
+    (43, 0xf800_ffe0, &[0x7f80_0000, 0x387c_0000, 0x7f80_0000]),
+    // 10_10_10_2_UNORM
+    (
+        44,
+        0x8000_1ffd,
+        &[0x3eaa_aaab, 0x3f80_0000, 0x3a80_2008, 0x3f00_2008],
+    ),
+    // 10_10_10_2_SNORM
+    (
+        45,
+        0xffdf_f802,
+        &[0xbf80_0000, 0xbf80_0000, 0x3f80_0000, 0xbb00_4020],
+    ),
+    // 10_10_10_2_SNORM
+    (
+        45,
+        0x0000_1807,
+        &[0xbf80_0000, 0xbf80_0000, 0x3b00_4020, 0x0000_0000],
+    ),
+    // 10_10_10_2_UINT
+    (
+        48,
+        0x8000_1ffe,
+        &[0x0000_0002, 0x0000_03ff, 0x0000_0001, 0x0000_0200],
+    ),
+    // 10_10_10_2_SINT
+    (
+        49,
+        0x8000_1ffe,
+        &[0xffff_fffe, 0xffff_ffff, 0x0000_0001, 0xffff_fe00],
+    ),
+    // 2_10_10_10_UNORM
+    (
+        50,
+        0xa000_07ff,
+        &[0x3f80_0000, 0x3a80_2008, 0x3f00_2008, 0x3f2a_aaab],
+    ),
+    // 2_10_10_10_SNORM
+    (
+        51,
+        0xbff7_fe00,
+        &[0xbf80_0000, 0x3f80_0000, 0xbb00_4020, 0xbf80_0000],
+    ),
+    // 2_10_10_10_SNORM
+    (
+        51,
+        0x4000_0601,
+        &[0xbf80_0000, 0x3b00_4020, 0x0000_0000, 0x3f80_0000],
+    ),
+    // 2_10_10_10_USCALED
+    (
+        52,
+        0xa000_07ff,
+        &[0x447f_c000, 0x3f80_0000, 0x4400_0000, 0x4000_0000],
+    ),
+    // 2_10_10_10_SSCALED
+    (
+        53,
+        0xa007_ffff,
+        &[0xbf80_0000, 0x43ff_8000, 0xc400_0000, 0xc000_0000],
+    ),
+    // 2_10_10_10_UINT
+    (
+        54,
+        0xa000_07ff,
+        &[0x0000_03ff, 0x0000_0001, 0x0000_0200, 0x0000_0002],
+    ),
+    // 2_10_10_10_SINT
+    (
+        55,
+        0xa007_ffff,
+        &[0xffff_ffff, 0x0000_01ff, 0xffff_fe00, 0xffff_fffe],
+    ),
+];
+
+#[test]
+fn a_packed_typed_load_makes_each_channel_from_its_bits_of_one_dword() {
+    for (format, dword, want) in PACKED_CASES {
+        let mut wave = typed_wave(format, XYZW, 4);
+        wave.memory.dwords[1] = dword;
+        let line = [LOAD_FORMAT_XYZ, LOAD_FORMAT_XYZW][want.len() - 3];
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("format {format}: {e}"));
+        let got = typed_read(&wave, want.len());
+        assert_eq!(got, want, "format {format} {dword:#x}: {got:x?}");
+    }
+}
+
+#[test]
+fn a_typed_formats_channels_are_its_names_from_the_last_up() {
+    // `tbuffer_load_format_x v4, v1, s[0:3], 0 offen` of each format field:
+    // the disassembler's name for it lists its channels' bits from the
+    // highest. The 14 formats of these names that the vendor's RDNA 2 table
+    // does not list are refused, with every number that has no name.
+    const NOT_LISTED: [u32; 14] = [30, 31, 32, 33, 34, 35, 37, 38, 39, 40, 41, 42, 46, 47];
+    let numbers = [
+        (Number::Unorm, "UNORM"),
+        (Number::Snorm, "SNORM"),
+        (Number::Uscaled, "USCALED"),
+        (Number::Sscaled, "SSCALED"),
+        (Number::Uint, "UINT"),
+        (Number::Sint, "SINT"),
+        (Number::Float, "FLOAT"),
+    ];
+    for format in 0..1 << 7 {
+        let words = [0xe800_1000 | format << 19, 0x8000_0401];
+        let text = anaconda_rdna::decode(&words, 0).unwrap().0.to_string();
+        let name = match text.split_once("BUF_FMT_") {
+            Some((_, rest)) => rest.split(']').next().unwrap(),
+            // MTBUF's default, which is not printed.
+            None if format == 1 => "8_UNORM",
+            None => "INVALID",
+        };
+        let Some((bits, number)) = name.rsplit_once('_') else {
+            assert_eq!(Typed::of(format), Err(FORMAT), "{format}: {name}");
+            continue;
+        };
+        if NOT_LISTED.contains(&format) {
+            assert_eq!(Typed::of(format), Err(FORMAT), "{format}: {name}");
+            continue;
+        }
+        let typed = Typed::of(format).unwrap_or_else(|e| panic!("{format}: {name}: {e}"));
+        let bits: Vec<u8> = bits.split('_').rev().map(|b| b.parse().unwrap()).collect();
+        let channels = usize::from(typed.channels);
+        assert_eq!(typed.bits[..channels], bits, "{format}: {name}");
+        assert!(typed.bits[channels..].iter().all(|b| *b == 0), "{name}");
+        let (_, number) = numbers
+            .iter()
+            .find(|(_, n)| *n == number)
+            .map(|n| (n.1, n.0))
+            .unwrap();
+        assert_eq!(typed.number, number, "{format}: {name}");
+        let whole = bits.iter().all(|b| *b == bits[0]);
+        assert_eq!(typed.bytes, if whole { bits[0] / 8 } else { 4 }, "{name}");
+        let all: u32 = bits.iter().map(|b| u32::from(*b)).sum();
+        assert_eq!(typed.element_bytes(), u64::from(all / 8), "{name}");
+    }
+}
+
+#[test]
+fn a_float_of_11_or_10_bits_is_the_number_its_exponent_and_fraction_give() {
+    // Every one (D3D11.3 §3.1.6): 5 bits of exponent, then the fraction; a
+    // double holds each exactly, and so does the half float a `d16` load
+    // gives.
+    let formats = [
+        (FORMAT_10_11_11_FLOAT, [11, 11, 10]),
+        (FORMAT_11_11_10_FLOAT, [10, 11, 11]),
+    ];
+    for (format, widths) in formats {
+        let typed = Typed::of(format).unwrap();
+        for (c, bits) in widths.into_iter().enumerate() {
+            let fraction_bits = bits - 5;
+            for raw in 0..1u32 << bits {
+                let (exponent, fraction) = (raw >> fraction_bits, raw & ((1 << fraction_bits) - 1));
+                let fraction_of_1 = f64::from(fraction) / f64::from(1 << fraction_bits);
+                let value = match (exponent, fraction) {
+                    (0, _) => fraction_of_1 * 2f64.powi(-14),
+                    (31, 0) => f64::INFINITY,
+                    (31, _) => {
+                        assert_eq!(typed.channel(c, raw), Err(HALF_NAN), "{bits}: {raw:#x}");
+                        continue;
+                    }
+                    _ => (1.0 + fraction_of_1) * 2f64.powi(exponent as i32 - 15),
+                };
+                let made = typed.channel(c, raw).unwrap();
+                assert_eq!(f64::from(f32::from_bits(made)), value, "{bits}: {raw:#x}");
+                assert_eq!(
+                    typed.widened(typed.narrowed(made)),
+                    made,
+                    "{bits}: {raw:#x}"
+                );
+                assert_eq!(typed.stored(c, made), Ok(raw), "{bits}: {raw:#x}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -7418,7 +7654,7 @@ fn an_mtbuf_load_reads_by_its_own_format() {
         (TLOAD_8_UNORM_X, 2, vec![FLOAT_ONE]),
     ];
     for (line, offset, want) in cases {
-        let mut wave = typed_wave(FORMAT_8_USCALED, XYZW, offset);
+        let mut wave = typed_wave(FORMAT_10_11_11_UNORM, XYZW, offset);
         run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{}: {e}", line.0));
         assert_eq!(typed_read(&wave, want.len()), want, "{}", line.0);
         assert_eq!(Wave64::refusal(&decoded(line)), None, "{}", line.0);
@@ -7468,7 +7704,41 @@ const KEPT_HIGH: u32 = UNTOUCHED & 0xffff_0000;
 fn a_d16_load_packs_two_results_a_vgpr_and_keeps_the_half_none_replaces() {
     // (load, format, the first three dwords read, v4 and v5). The halves
     // were worked out by hand from D3D's quotients and the binary16 format.
-    let cases: [(Line, u32, [u32; 3], [u32; 2]); 15] = [
+    let cases: [(Line, u32, [u32; 3], [u32; 2]); 20] = [
+        // 1, 1/1023, 512/1023 and 2/3; then -1, 1, -1/511 and 1.
+        (
+            LOAD_D16_XYZW,
+            FORMAT_2_10_10_10_UNORM,
+            [0xa000_07ff, 0, 0],
+            [0x1401_3c00, 0x3955_3801],
+        ),
+        (
+            LOAD_D16_XYZW,
+            51,
+            [0x7ff7_fe00, 0, 0],
+            [0x3c00_bc00, 0x3c00_9802],
+        ),
+        // 511, -512, -1 and -2; then the bytes 1, 255, 128 and 7.
+        (
+            LOAD_D16_XYZW,
+            FORMAT_2_10_10_10_SSCALED,
+            [0xbff8_01ff, 0, 0],
+            [0xe000_5ffc, 0xc000_bc00],
+        ),
+        (
+            LOAD_D16_XYZW,
+            58,
+            [0x0780_ff01, 0, 0],
+            [0x5bf8_3c00, 0x4700_5800],
+        ),
+        // The least subnormal, the greatest number and infinity, each moved
+        // up to be a half float.
+        (
+            LOAD_D16_XYZ,
+            FORMAT_10_11_11_FLOAT,
+            [0xf83d_f801, 0, 0],
+            [0x7bf0_0010, KEPT_HIGH | 0x7c00],
+        ),
         // 1/255, 127/255, 1 and 128/255, each the nearest half.
         (
             LOAD_D16_XYZW,
@@ -7551,19 +7821,19 @@ fn a_d16_load_packs_two_results_a_vgpr_and_keeps_the_half_none_replaces() {
         // The instruction's own format: single floats, half floats, dwords.
         (
             TLOAD_D16_X,
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             [0xbf80_0000, 0, 0],
             [KEPT_HIGH | 0xbc00, UNTOUCHED],
         ),
         (
             TLOAD_D16_XY,
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             [0x3c00_c000, 0, 0],
             [0x3c00_c000, UNTOUCHED],
         ),
         (
             TLOAD_D16_XYZ,
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             [1, 2, 3],
             [0x0002_0001, KEPT_HIGH | 3],
         ),
@@ -7580,9 +7850,20 @@ fn a_d16_load_packs_two_results_a_vgpr_and_keeps_the_half_none_replaces() {
     }
     // The instruction's 8_8_8_8_UNORM, by the selects w, 0, 1 and x.
     let selects = [SELECT_X + 3, SELECT_ZERO, SELECT_ONE, SELECT_X];
-    let mut wave = typed_wave(FORMAT_8_USCALED, selects, 0);
+    let mut wave = typed_wave(FORMAT_10_11_11_UNORM, selects, 0);
     run(&mut wave, &[TLOAD_D16_XYZW, ENDPGM]).unwrap();
     assert_eq!(read(&wave), [0x0000_3804, 0x1c04_3c00]);
+}
+
+#[test]
+fn a_d16_load_of_16_bit_scaled_channels_is_refused_by_the_descriptors_format() {
+    for format in [9, 10, 25, 26, 67, 68] {
+        let mut wave = typed_wave(format, XYZW, 0);
+        let before = (snapshot(&wave), low_vgprs(&wave));
+        let refused = refusal(run(&mut wave, &[LOAD_D16_X, ENDPGM]));
+        assert_eq!(refused, FORMAT, "format {format}");
+        assert!((snapshot(&wave), low_vgprs(&wave)) == before);
+    }
 }
 
 #[test]
@@ -7596,24 +7877,26 @@ fn a_d16_load_of_a_record_out_of_range_writes_zeros_and_keeps_the_high_half() {
 
 #[test]
 fn a_d16_load_rounds_every_normalized_value_to_the_nearest_half_float() {
-    // Every channel of 8 and 16 bits. A half float from 0 to 1 is a whole
-    // number of 2^-24, so the distances from c / max compare exactly.
+    // Every channel of 2, 8, 10 and 16 bits. A half float from 0 to 1 is a
+    // whole number of 2^-24, so the distances from c / max compare exactly.
     let units = |half: u32| match half >> 10 {
         0 => i64::from(half),
         e => i64::from(half & 0x3ff | 0x400) << (e - 1),
     };
-    for (bytes, number) in [
-        (1, Number::Unorm),
-        (1, Number::Snorm),
-        (2, Number::Unorm),
-        (2, Number::Snorm),
+    // (format, channel, bits): 8_UNORM, 16_UNORM and 2_10_10_10_UNORM, then
+    // the SNORM of each.
+    for (format, channel, bits) in [
+        (1, 0, 8),
+        (7, 0, 16),
+        (50, 0, 10),
+        (50, 3, 2),
+        (2, 0, 8),
+        (8, 0, 16),
+        (51, 0, 10),
+        (51, 3, 2),
     ] {
-        let typed = Typed {
-            bytes,
-            channels: 1,
-            number,
-        };
-        let bits = 8 * u32::from(bytes);
+        let typed = Typed::of(format).unwrap();
+        let number = typed.number;
         for raw in 0..1u32 << bits {
             let (sign, c, max) = match number {
                 Number::Unorm => (0, i64::from(raw), (1 << bits) - 1),
@@ -7624,7 +7907,7 @@ fn a_d16_load_rounds_every_normalized_value_to_the_nearest_half_float() {
                     (sign, signed.abs().min(max), max)
                 }
             };
-            let half = typed.narrowed(typed.channel(raw).unwrap());
+            let half = typed.narrowed(typed.channel(channel, raw).unwrap());
             assert_eq!(half & 0x8000, sign, "{number:?} {raw:#x}");
             let magnitude = half & 0x7fff;
             let off = |half: u32| (units(half) * max - (c << 24)).abs();
@@ -7650,6 +7933,18 @@ fn a_typed_loads_channel_selects_give_0_1_or_a_channel() {
     let mut wave = typed_wave(FORMAT_32_FLOAT, selects, 0);
     run(&mut wave, &[LOAD_FORMAT_XYZW, ENDPGM]).unwrap();
     assert_eq!(typed_read(&wave, 4), [0x80ff_7f01, 0, FLOAT_ONE, FLOAT_ONE]);
+
+    // And a scaled one's, packed or not: w of 2_10_10_10_SSCALED is -2, of
+    // 8_8_8_8_SSCALED -128.
+    let selects = [SELECT_X + 3, SELECT_ZERO, SELECT_ONE, SELECT_ONE];
+    for (format, w) in [
+        (FORMAT_2_10_10_10_SSCALED, -2.0f32),
+        (FORMAT_8_8_8_8_SSCALED, -128.0),
+    ] {
+        let mut wave = typed_wave(format, selects, 0);
+        run(&mut wave, &[LOAD_FORMAT_XYZW, ENDPGM]).unwrap();
+        assert_eq!(typed_read(&wave, 4), [w.to_bits(), 0, FLOAT_ONE, FLOAT_ONE]);
+    }
 
     // Only the selects of the dwords written are checked: a reserved z
     // and a w past 16_16_SNORM's two channels are left alone by xy.
@@ -7680,10 +7975,10 @@ fn a_typed_load_not_modelled_writes_nothing() {
         fn(&mut Wave64),
         Refusal,
     );
-    let cases: [Case; 14] = [
+    let cases: [Case; 15] = [
         (
-            "8_USCALED",
-            FORMAT_8_USCALED,
+            "10_11_11_UNORM",
+            FORMAT_10_11_11_UNORM,
             XYZW,
             0,
             LOAD_FORMAT_X,
@@ -7699,14 +7994,24 @@ fn a_typed_load_not_modelled_writes_nothing() {
             unchanged,
             FORMAT,
         ),
+        // Byte 2 of a packed element's dword is where no channel starts.
         (
-            "10_10_10_2_UNORM",
-            FORMAT_10_10_10_2_UNORM,
+            "a packed element at byte 2",
+            FORMAT_2_10_10_10_UNORM,
             XYZW,
-            0,
+            2,
             LOAD_FORMAT_X,
             unchanged,
-            FORMAT,
+            UNALIGNED,
+        ),
+        (
+            "a packed element's missing channel",
+            FORMAT_10_11_11_FLOAT,
+            XYZW,
+            0,
+            LOAD_FORMAT_XYZW,
+            unchanged,
+            SELECT,
         ),
         (
             "past the table",
@@ -7793,7 +8098,7 @@ fn a_typed_load_not_modelled_writes_nothing() {
         // before the selects.
         (
             "shape and format",
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             XYZW,
             0,
             LOAD_FORMAT_X,
@@ -7802,7 +8107,7 @@ fn a_typed_load_not_modelled_writes_nothing() {
         ),
         (
             "format and select",
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             reserved,
             0,
             LOAD_FORMAT_X,
@@ -7834,18 +8139,26 @@ fn a_typed_load_not_modelled_writes_nothing() {
 
 #[test]
 fn typed_forms_not_run_are_refused_whatever_the_wave_holds() {
-    let cases: [(Line, Refusal); 5] = [
+    let cases: [(Line, Refusal); 6] = [
+        // A half float does not hold every 16-bit integer.
         (
             (
-                "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_8_USCALED] offen",
-                &[0xe8181000, 0x80000401],
+                "tbuffer_load_format_d16_x v4, v1, s[0:3], 0 format:[BUF_FMT_16_SSCALED] offen",
+                &[0xe8501000, 0x80200401],
             ),
             FORMAT,
         ),
         (
             (
-                "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_UNORM] offen",
-                &[0xe9601000, 0x80000401],
+                "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_10_11_11_UNORM] offen",
+                &[0xe8f01000, 0x80000401],
+            ),
+            FORMAT,
+        ),
+        (
+            (
+                "tbuffer_load_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_10_10_10_2_USCALED] offen",
+                &[0xe9701000, 0x80000401],
             ),
             FORMAT,
         ),
@@ -7865,8 +8178,8 @@ fn typed_forms_not_run_are_refused_whatever_the_wave_holds() {
         ),
         (
             (
-                "tbuffer_store_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_8_USCALED] offen",
-                &[0xe81c1000, 0x80000401],
+                "tbuffer_store_format_x v4, v1, s[0:3], 0 format:[BUF_FMT_10_11_11_UNORM] offen",
+                &[0xe8f41000, 0x80000401],
             ),
             FORMAT,
         ),
@@ -7968,7 +8281,7 @@ fn an_indexed_typed_load_checks_its_whole_element() {
     // Lane 63's index is past the last record.
     let one_in_z = [SELECT_X, SELECT_X + 1, SELECT_ONE, SELECT_X + 3];
     type Case = (&'static str, u32, u32, u32, fn(&mut Wave64), Line, Refusal);
-    let cases: [Case; 4] = [
+    let cases: [Case; 5] = [
         // Lane 5's element at byte 12 ends past the 16-byte stride.
         (
             "past the stride",
@@ -7985,6 +8298,16 @@ fn an_indexed_typed_load_checks_its_whole_element() {
             0,
             3,
             FORMAT_32_32_UINT,
+            |wave| wave.sgprs[2] = 6,
+            LOAD_FORMAT_IDX_OFF_XY_4,
+            ELEMENT_STRADDLES,
+        ),
+        // A packed element is one dword: bytes 4 to 8 against 6.
+        (
+            "a packed element past num_records",
+            0,
+            3,
+            FORMAT_2_10_10_10_UNORM,
             |wave| wave.sgprs[2] = 6,
             LOAD_FORMAT_IDX_OFF_XY_4,
             ELEMENT_STRADDLES,
@@ -10214,6 +10537,136 @@ fn a_typed_store_writes_its_formats_channels_and_keeps_the_other_bytes() {
     assert_eq!(wave.memory.dwords, memory_with([(0, 0x0000_01ff)]));
 }
 
+#[test]
+fn a_packed_typed_store_writes_the_dword_its_load_reads() {
+    // What each packed load gives is stored as the same bits, but for the
+    // most negative SNORM, as -1.0 is the next one's too.
+    for (format, dword, channels) in PACKED_CASES {
+        let mut data = [0xdead_beef; 4];
+        data[..channels.len()].copy_from_slice(channels);
+        let want = match (format, dword) {
+            (45, 0xffdf_f802) => 0xffdf_f807,
+            (51, 0xbff7_fe00) => 0xfff7_fe01,
+            _ => dword,
+        };
+        // One given more values than channels leaves the last.
+        let mut wave = typed_store_wave(format, 4, data);
+        run(&mut wave, &[STORE_FORMAT_XYZW, ENDPGM]).unwrap_or_else(|e| panic!("{format}: {e}"));
+        let got = wave.memory.dwords[1];
+        assert_eq!(got, want, "format {format} {dword:#x}: {got:#x}");
+        assert_eq!(wave.memory.dwords, memory_with([(1, want)]));
+    }
+}
+
+#[test]
+fn a_scaled_store_writes_whole_numbers_and_a_packed_one_halves() {
+    let cases: [TypedStoreCase; 5] = [
+        // 8_8_8_8_SSCALED -128, 127, 0 and 1.
+        (
+            STORE_FORMAT_XYZW,
+            59,
+            0,
+            [0xc300_0000, 0x42fe_0000, 0, FLOAT_ONE],
+            &[(0, 0x0100_7f80)],
+        ),
+        // 8_USCALED 255 in byte 1, and 16_USCALED 65535 in the high half.
+        (
+            STORE_FORMAT_X,
+            3,
+            1,
+            [0x437f_0000, 0, 0, 0],
+            &[(0, 0x0000_ff00)],
+        ),
+        (
+            STORE_FORMAT_X,
+            9,
+            6,
+            [0x477f_ff00, 0, 0, 0],
+            &[(1, 0xffff_5001)],
+        ),
+        // The half floats 511, -512, -1 and -2 as 2_10_10_10_SSCALED, and
+        // 1, 2 and 0.5 as 10_11_11_FLOAT.
+        (
+            STORE_D16_XYZW,
+            FORMAT_2_10_10_10_SSCALED,
+            0,
+            [0xe000_5ffc, 0xc000_bc00, 7, 7],
+            &[(0, 0xbff8_01ff)],
+        ),
+        (
+            STORE_D16_XYZ,
+            FORMAT_10_11_11_FLOAT,
+            0,
+            [0x4000_3c00, 0xdead_3800, 7, 7],
+            &[(0, 0x7020_03c0)],
+        ),
+    ];
+    for (line, format, at, data, written) in cases {
+        let what = format!("{} format {format}", line.0);
+        let mut wave = typed_store_wave(format, at, data);
+        run(&mut wave, &[line, ENDPGM]).unwrap_or_else(|e| panic!("{what}: {e}"));
+        let want = memory_with(written.iter().copied());
+        assert_eq!(wave.memory.dwords, want, "{what}");
+    }
+}
+
+#[test]
+fn a_packed_or_scaled_store_of_a_value_its_bits_do_not_hold_writes_nothing() {
+    // (format, x, what x is). y, z and w are 0.
+    let cases: [(u32, u32, &str); 18] = [
+        (54, 1024, "the first integer past 10 bits"),
+        (55, 512, "the first past 10 signed bits"),
+        (FORMAT_2_10_10_10_UNORM, single(0.5), "no quotient of 1023"),
+        (FORMAT_2_10_10_10_UNORM, single(2.0), "past 1"),
+        (51, 0x8000_0000, "-0.0"),
+        (52, single(0.5), "no whole number"),
+        (52, single(1024.0), "the first past 10 bits"),
+        (52, FLOAT_MINUS_ONE, "a negative number"),
+        (52, 0x8000_0000, "-0.0"),
+        (52, 0x7fc0_0000, "a NaN"),
+        (FORMAT_2_10_10_10_SSCALED, single(512.0), "past 511"),
+        (FORMAT_2_10_10_10_SSCALED, single(-513.0), "past -512"),
+        (FORMAT_10_11_11_FLOAT, FLOAT_MINUS_ONE, "a negative float"),
+        (FORMAT_10_11_11_FLOAT, 0x8000_0000, "-0.0"),
+        (
+            FORMAT_10_11_11_FLOAT,
+            single(1.0 / 3.0),
+            "7 bits of fraction",
+        ),
+        (FORMAT_10_11_11_FLOAT, 0x7fc0_0000, "a NaN"),
+        // Half of the least subnormal of 11 bits, which one of 10 is past.
+        (FORMAT_10_11_11_FLOAT, 0x3500_0000, "under the least"),
+        (
+            FORMAT_11_11_10_FLOAT,
+            0x3580_0000,
+            "under the least of 10 bits",
+        ),
+    ];
+    for (format, x, what) in cases {
+        let mut wave = typed_store_wave(format, 0, [x, 0, 0, 0]);
+        let refused = refusal(run(&mut wave, &[STORE_FORMAT_XYZW, ENDPGM]));
+        assert_eq!(refused, STORE_VALUE, "format {format}: {what}");
+        assert_eq!(wave.memory.dwords, memory_with([]), "{format}: {what}");
+    }
+    // The last channel's value is looked at as the first's.
+    let mut wave = typed_store_wave(54, 0, [0, 0, 0, 4]);
+    let refused = refusal(run(&mut wave, &[STORE_FORMAT_XYZW, ENDPGM]));
+    assert_eq!(refused, STORE_VALUE);
+    // A packed element starts at a dword alone.
+    let mut wave = typed_store_wave(54, 2, [0; 4]);
+    let refused = refusal(run(&mut wave, &[STORE_FORMAT_XYZW, ENDPGM]));
+    assert_eq!(refused, UNALIGNED);
+    // Lanes that write one packed element meet, once an instruction.
+    let mut wave = store_wave(|_| 0);
+    wave.sgprs[3] = RAW_DWORDS & !TYPED_FIELDS | typed_fields(54, XYZW);
+    for reg in 4..8 {
+        fill(&mut wave, reg, |l| l as u32 & 3);
+    }
+    run(&mut wave, &[STORE_FORMAT_XYZW, ENDPGM]).unwrap();
+    assert_eq!(wave.memory.dwords, memory_with([(0, 0xc030_0c03)]));
+    assert_eq!(wave.lane_order_chosen, 1);
+}
+
 const STORE_D16_X: Line = (
     "buffer_store_format_d16_x v4, v1, s[0:3], 0 offen",
     &[0xe2101000, 0x80000401],
@@ -10319,28 +10772,28 @@ fn a_d16_store_writes_the_dwords_its_packed_halves_stand_for() {
         // The instruction's own format, whatever the descriptor's.
         (
             TSTORE_D16_X,
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             0,
             [0x5678_bc00, 7, 7, 7],
             &[(0, FLOAT_MINUS_ONE)],
         ),
         (
             TSTORE_D16_XY,
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             0,
             [0x3c00_c000, 7, 7, 7],
             &[(0, 0x3c00_c000)],
         ),
         (
             TSTORE_D16_XYZ,
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             0,
             [0x0002_0001, 0xdead_0003, 7, 7],
             &[(0, 1), (1, 2), (2, 3)],
         ),
         (
             TSTORE_D16_XYZW,
-            FORMAT_8_USCALED,
+            FORMAT_10_11_11_UNORM,
             0,
             [0x8000_ffff, 0x7fff_0001, 7, 7],
             &[(0, 0x8000_ffff), (1, 0x7fff_0001)],
@@ -10495,7 +10948,12 @@ fn a_typed_store_not_established_writes_nothing() {
             STORE_VALUE,
         ),
         ("a lane of four", one_lane, STORE_FORMAT_X, STORE_VALUE),
-        ("8_USCALED", x(3, 1), STORE_FORMAT_X, FORMAT),
+        (
+            "10_11_11_UNORM",
+            x(FORMAT_10_11_11_UNORM, 0),
+            STORE_FORMAT_XYZ,
+            FORMAT,
+        ),
         ("INVALID", x(0, 1), STORE_FORMAT_X, FORMAT),
         (
             "x of four",

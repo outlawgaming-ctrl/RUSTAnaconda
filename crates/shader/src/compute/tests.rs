@@ -1,4 +1,5 @@
 use super::*;
+use crate::emit::typed_constants;
 use crate::{lower, lower_lane, Launch, Stop, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST};
 use anaconda_rdna::{decode_wave, Wave};
 use anaconda_wave::memory::ADD_TID;
@@ -698,14 +699,14 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     assert!(!own.contains("refused = 4u + got;"));
     assert!(own.contains("count > 4u ? 6u : in_order ? 0u : 7u"));
     assert!(own.contains("(typed_base(0u).z != 0u ? 0u : indexed_refusal(0u))"));
-    assert!(own.contains("typed_store(0u, facts, (typed_base(0u).z == 0u), 0u, "));
+    assert!(own.contains("packed_typed_store(0u, facts, (typed_base(0u).z == 0u), 0u, "));
     // The selects in order, x y z w from the lowest field, as whole
     // fields against whole patterns.
     assert!(own.contains("count == 3u ? 0x1ffu : 0xfffu)) == (count == 1u ? 0x4u : count == 2u ? 0x2cu : count == 3u ? 0x1acu : 0xfacu)"));
     assert!(own.contains("count > 1u ? 6u : in_order ? 0u : 7u"));
     // The checks run first, the writes after, each lane through the same
     // function; the writes are typed_write's, apart from it.
-    let checking = own.find("uint got = typed_store(").unwrap();
+    let checking = own.find("uint got = packed_typed_store(").unwrap();
     let writing = own
         .find("if (got == 0u)\n{\ntyped_write(places, values, masks);\n}")
         .unwrap();
@@ -745,6 +746,64 @@ fn a_typed_store_checks_every_lane_before_it_writes_and_adds_its_helpers_once() 
     assert!(!own_text(&wave).contains("typed_store("));
 }
 
+/// `buffer_load_format_xyzw v[4:7], v1, s[0:3], 0 offen`, and the same by
+/// `tbuffer_load_format_xy` in `BUF_FMT_8_8_UNORM`, `_xyzw` in
+/// `BUF_FMT_10_10_10_2_UNORM` and `_x` in `BUF_FMT_8_SSCALED`.
+const LOAD_FORMAT: [u32; 2] = [0xe00c_1000, 0x8000_0401];
+const TLOAD_8_8_UNORM: [u32; 2] = [0xe871_1000, 0x8000_0401];
+const TLOAD_PACKED: [u32; 2] = [0xe963_1000, 0x8000_0401];
+const TLOAD_SCALED: [u32; 2] = [0xe820_1000, 0x8000_0401];
+/// `tbuffer_store_format_xyzw v[4:7], v1, s[0:3], 0
+/// format:[BUF_FMT_2_10_10_10_UINT] offen`.
+const TSTORE_PACKED: [u32; 2] = [0xe9b7_1000, 0x8000_0401];
+
+/// The texts of typed accesses in formats the prelude reads itself are as
+/// they were (§12.4 step 119): only an access that may meet a packed or a
+/// scaled format adds the helpers, and the formats to the table, once.
+#[test]
+fn only_a_typed_access_that_may_meet_a_packed_format_holds_its_helpers() {
+    let plain = typed_constants(false);
+    let loads: [(&[u32], bool); 4] = [
+        (&LOAD_FORMAT, true),
+        (&TLOAD_8_8_UNORM, false),
+        (&TLOAD_PACKED, true),
+        (&TLOAD_SCALED, true),
+    ];
+    let stores: [(&[u32], bool); 3] = [
+        (&STORE_FORMAT_IDX, true),
+        (&TSTORE_8_8_UNORM, false),
+        (&TSTORE_PACKED, true),
+    ];
+    let all = loads.map(|(words, packed)| (words, packed, false));
+    let all = all
+        .into_iter()
+        .chain(stores.map(|(words, packed)| (words, packed, true)));
+    for (words, packed, stores) in all {
+        let lowered = lower_compute(&program(&words.repeat(2)), STEP_LIMIT);
+        let own = own_text(&lowered);
+        let count = |text: &str| own.matches(text).count();
+        let once = usize::from(packed);
+        assert_eq!(count("uint packed_lane("), once, "{words:x?}");
+        let of_store = usize::from(packed && stores);
+        assert_eq!(count("uint packed_typed_store("), of_store, "{words:x?}");
+        let called = [
+            ("uint got = packed_lane(", packed && !stores),
+            ("uint got = typed_lane(", !packed && !stores),
+            ("uint got = packed_typed_store(", packed && stores),
+            ("uint got = typed_store(", !packed && stores),
+        ];
+        for (call, is) in called {
+            assert_eq!(count(call) > 0, is, "{words:x?}: {call}");
+        }
+        assert_eq!(lowered.head.contains(&plain), !packed, "{words:x?}");
+        let constants = typed_constants(packed);
+        assert!(lowered.head.contains(&constants), "{words:x?}");
+    }
+    // A program of no typed access at all holds the table too, as it was.
+    let none = lower_compute(&program(&[]), STEP_LIMIT);
+    assert!(none.head.contains(&plain));
+}
+
 /// `buffer_load_format_d16_xyz v[4:5], v1, s[0:3], 0 offen`.
 const LOAD_D16_XYZ: [u32; 2] = [0xe208_1000, 0x8000_0401];
 /// `buffer_store_format_d16_xyz v[4:5], v1, s[0:3], 0 offen`.
@@ -766,6 +825,9 @@ fn a_d16_form_packs_its_halves_and_adds_its_helpers_once() {
     assert_eq!(own.matches("u + lane) & 0xffff0000u);").count(), 2);
     assert!(!own.contains("lane_loaded[2u * HELD + lane] = "));
     assert_eq!(loads.approximations(), ["buffer_load_format_d16_xyz"; 2]);
+    // 16-bit scaled channels have no facts for it (§12.4 step 119).
+    let facts = "d16_loaded(TYPED_FACTS[(word3 >> FORMAT_SHIFT) & FORMAT_BITS])";
+    assert!(own.contains(&format!("uint facts = {facts};")), "{own}");
 
     let stores = lower_compute(&program(&STORE_D16_XYZ.repeat(2)), STEP_LIMIT);
     let own = own_text(&stores);
