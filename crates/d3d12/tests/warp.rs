@@ -22,9 +22,10 @@ use anaconda_d3d12::gpu::draw::{self, Targets};
 use anaconda_d3d12::gpu::event::Event;
 use anaconda_d3d12::gpu::replay::{Arguments, Held, Pipeline, Resolve, Unproven};
 use anaconda_d3d12::gpu::title_memory::TitleHeaps;
-use anaconda_d3d12::{Adapter, AdapterKind, GpuContext, Offscreen};
+use anaconda_d3d12::{watch, Adapter, AdapterKind, GpuContext, Offscreen};
 use anaconda_harness::require_gpu;
 use anaconda_memory::list::replay::{Barrier, Draw, Executed, Unresolved};
+use anaconda_memory::list::resolve::HANG_PIECES_LOGGED;
 use anaconda_memory::list::target::fixture as target_fixture;
 use anaconda_memory::list::target::{Target, TargetKind, TargetView};
 use anaconda_memory::list::{
@@ -37,15 +38,15 @@ use anaconda_shader::{
     VERTEX_PROFILE, VERTEX_STOPS,
 };
 use anaconda_window::blit::{blit, Image};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D12::{
-    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12GraphicsCommandList, ID3D12PipelineState,
-    ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
+    ID3D12CommandAllocator, ID3D12DescriptorHeap, ID3D12Fence, ID3D12GraphicsCommandList,
+    ID3D12PipelineState, ID3D12Resource, ID3D12RootSignature, D3D12_COMMAND_LIST_TYPE_DIRECT,
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_DESC, D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
-    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK,
-    D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_DESCRIPTOR_HEAP_TYPE_RTV, D3D12_FENCE_FLAG_NONE, D3D12_HEAP_TYPE_DEFAULT,
+    D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE, D3D12_RANGE, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
     D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATES,
     D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COMMON,
@@ -855,6 +856,98 @@ fn a_recorded_list_is_replayed_into_its_target_and_the_rest_refused() {
         sent + 6,
         "the first list, four reads, then one more list"
     );
+    drop(heaps);
+}
+
+/// The value a [`Gated`]'s gate is signalled to, to open it.
+const OPEN: u64 = 1;
+
+/// A scene's answers, for a queue held at `gate`. The gate opens twice
+/// [`watch::SLOW`] after the made draws are first counted, which is where a
+/// list is split, so the wait for that list is a slow one. Keeps how many
+/// draws were made and shown to have run each time their lines are asked
+/// for.
+struct Gated {
+    scene: Fixed,
+    gate: ID3D12Fence,
+    made: AtomicUsize,
+    asked: Arc<Mutex<Vec<(usize, usize)>>>,
+}
+
+impl Resolve for Gated {
+    fn pipeline(&self, description: usize) -> Result<Pipeline, Unresolved> {
+        self.scene.pipeline(description)
+    }
+
+    fn render_target(&self, target: &Target) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        self.scene.render_target(target)
+    }
+
+    fn arguments(&self, draw: &Draw) -> Result<Arguments, Unresolved> {
+        self.made.fetch_add(1, Ordering::SeqCst);
+        self.scene.arguments(draw)
+    }
+
+    fn pending_count(&self) -> usize {
+        let gate = self.gate.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(2 * watch::SLOW);
+            // SAFETY: the fence is live. Opening twice changes nothing.
+            unsafe { gate.Signal(OPEN) }.unwrap();
+        });
+        self.made.load(Ordering::SeqCst)
+    }
+
+    fn pending_lines(&self, _last: usize, ran: usize) -> Vec<String> {
+        let made = self.made.load(Ordering::SeqCst);
+        self.asked.lock().unwrap().push((made, ran));
+        Vec::new()
+    }
+}
+
+/// What this proves (docs/shader-draw-form.md §12.4 step 111): when the GPU
+/// takes long to run a list a draw past the bound split, the lines asked
+/// for are of that list's draws as not shown to have run, and of the draw
+/// it was split for, made last.
+#[test]
+fn a_slow_list_that_is_split_names_its_draws_as_not_shown_to_have_run() {
+    let (_turn, gpu) = require_gpu!(warp());
+    let scene = Scene::new(&gpu);
+    // SAFETY: the device is live.
+    let gate: ID3D12Fence = unsafe { gpu.device().CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    let asked = Arc::default();
+    let heaps = TitleHeaps::new(gpu.device().clone())
+        .with_draw_replay(
+            gpu.clone(),
+            Box::new(Gated {
+                scene: scene.resolver(),
+                gate: gate.clone(),
+                made: AtomicUsize::new(0),
+                asked: Arc::clone(&asked),
+            }),
+        )
+        .unwrap();
+    let mut list = Recording::new();
+    for command in prologue(&mut list) {
+        list.push(command);
+    }
+    for _ in 0..=HANG_PIECES_LOGGED {
+        list.push(Command::Draw {
+            vertices: CORNERS,
+            instances: 1,
+            start_vertex: 0,
+            start_instance: 0,
+        });
+    }
+    // SAFETY: the queue and the fence are live.
+    unsafe { gpu.queue().raw().Wait(&gate, OPEN) }.unwrap();
+    let executed = heaps.execute(&[&list]);
+    // SAFETY: the fence is live. For an execute that split no list.
+    unsafe { gate.Signal(OPEN) }.unwrap();
+    heaps.settle();
+    let made = HANG_PIECES_LOGGED + 1;
+    assert_eq!(executed.draws_made, made as u64, "{executed:?}");
+    assert_eq!(asked.lock().unwrap().first(), Some(&(made, 0)));
     drop(heaps);
 }
 

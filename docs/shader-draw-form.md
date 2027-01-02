@@ -10332,12 +10332,16 @@ compute, and drawn from what the waves exported.
      run logs were all used up before the scene. A later one is now logged too
      when it is the longest yet (`GpuWaits::add`), in steps of 50 ms, so waits
      that grow little by little add some 40 lines up to those 2 s and not one
-     each. A logged wait of 250 ms or more, which the hang watch calls slow,
-     is followed by at most 16 lines that name the draws and dispatches of its
+     each. A longest wait in the same step of 50 ms as one before it has no
+     line of its own: it shows as "longest" in the measure line alone. A
+     logged wait of 250 ms or more, which the hang watch calls slow, is
+     followed by at most 16 lines that name the draws and dispatches of its
      list, as a lost list's do. They start with "before that wait": "ran" and
      "not shown to have run" say what was known then, so the second are the
-     list's. After a split the draw or dispatch the next list is for stands
-     last among those made, and the line says so.
+     list's. After a split the draw or dispatch the next list is for is made
+     already and is counted as the last piece. Each of those lines says "piece
+     N of N is the next list's"; a slow list of 16 draws has lines for pieces 1
+     to 16 of 17, all its own, and none for piece 17.
 
      **Limits.** One draw over 2 s by itself still loses the device, and so do
      16 draws of more than 125 ms each. A list may still hold 1,024 passes of
@@ -10361,11 +10365,12 @@ compute, and drawn from what the waves exported.
      buffer there, so a dispatch that writes it starts a third; a mesh draw
      with 960 dispatches goes in one list and with 961 in two, in either
      order; an indirect mesh draw whose wait submits a full list starts one
-     and splits none; and a wait of 250 ms asks for its list's lines, one
-     under it does not. Each rule was seen failing when taken out. No list of
-     a test is slow, so the lines of one were read in a run with the 250 ms
-     and 50 ms set to nothing. The tests of lists are written for WARP and not
-     yet run on it. Not run in the game or on a real card.
+     and splits none; a wait of 250 ms asks for its list's lines, one
+     under it does not; and a list the GPU is held from for 500 ms as it is
+     split asks for them with none of its draws shown to have run. Each rule was
+     seen failing when taken out. The lines themselves were read in a run with
+     the 250 ms and 50 ms set to nothing. The tests of lists are written for
+     WARP and not yet run on it. Not run in the game or on a real card.
 
      **To read from the next run:** `list splits` and the waits `inside an
      execute`; "GPU submission ... the longest yet" and "unfinished after

@@ -1,8 +1,9 @@
 //! The host replayer of the title's recorded lists
 //! (docs/shader-draw-form.md §9.6, §9.9 step 10): each execute records the
-//! draws and clears that resolve into one host command list and submits
-//! it; the next execute, a heap's close or the frame's read-back first
-//! waits until the GPU has run it ([`Replayer::settle`], §12.4 step 23).
+//! draws and clears that resolve into one host command list, or several
+//! where a wait or the bound on one cuts it, and submits each; the next
+//! execute, a heap's close or the frame's read-back first waits until the
+//! GPU has run the last ([`Replayer::settle`], §12.4 step 23).
 //!
 //! The topology is a triangle list, the only one the decode hands on: a
 //! draw under the console's rectangle list comes as a triangle list under
@@ -1104,15 +1105,6 @@ impl Replayer {
         self.stale.written_counts()
     }
 
-    /// Replays `lists` in order into one host list, once the last
-    /// execute's list has run ([`Replayer::settle`]), and returns once it
-    /// is submitted: the GPU may still be running it, until the next
-    /// settle. Nothing is submitted when nothing was made: no draw, clear
-    /// or barrier. The stop reasons reported are those of the lists
-    /// settled since the last execute returned (this one's, when it
-    /// submitted nothing at its end). After a host failure, logged once,
-    /// every draw, clear and barrier that reaches the host is refused for
-    /// [`Unresolved::Host`].
     /// Lets go of what replay keeps for each resource in `released`, the
     /// committed resources the title released for good, and gives back
     /// what keeps their records and memory, to drop once every held write
@@ -1133,6 +1125,16 @@ impl Replayer {
             .collect()
     }
 
+    /// Replays `lists` in order into one host list, or several where a
+    /// wait or the bound on one cuts it (docs/shader-draw-form.md §12.4
+    /// steps 82 and 111), once the last execute's lists have run
+    /// ([`Replayer::settle`]), and returns once they are submitted: the GPU
+    /// may still be running the last, until the next settle. Nothing is
+    /// submitted when nothing was made: no draw, clear or barrier. The stop
+    /// reasons reported are those of the lists settled since the last
+    /// execute returned (this one's, when it submitted nothing at its end).
+    /// After a host failure, logged once, every draw, clear and barrier
+    /// that reaches the host is refused for [`Unresolved::Host`].
     pub fn execute(&mut self, lists: &[&Recording]) -> Executed {
         // The resolver's rings, the staleness and the stops the replay
         // reads are then as they were when an execute blocked to its end.
@@ -1567,8 +1569,9 @@ const FAILED: &str = "the list that failed";
 /// What it starts those of a list that was waited for long with: which of
 /// its pieces a wait before had shown to have run.
 const BEFORE_WAIT: &str = "before that wait";
-/// The same of a wait in a split, made for a piece already resolved.
-const BEFORE_SPLIT_WAIT: &str = "before that wait, the last piece made for the next list";
+/// The same of a wait in a split, made for a piece already resolved: the
+/// one numbered last, which a full list of draws leaves no line for.
+const BEFORE_SPLIT_WAIT: &str = "before that wait (piece N of N is the next list's)";
 
 /// Names the made draws and dispatches of a list, the first `ran` of which
 /// a wait showed to have run, each line started with `start`: for one that
@@ -2465,8 +2468,6 @@ impl Recorder<'_> {
         let waves = &arguments.waves;
         // SAFETY: a live buffer, held by the resolver until the list ran.
         let at = unsafe { waves.GetGPUVirtualAddress() };
-        // Before a dispatch writes one of them the list is split.
-        self.read.extend(arguments.draw.memory);
         for (n, pass) in arguments.passes.iter().enumerate() {
             // SAFETY: the list is open. The compute pipeline and its root
             // signature are kept with `pipeline` until the GPU has run the
@@ -2730,8 +2731,10 @@ impl Recorder<'_> {
         }
         let (pipeline, arguments, targets) = (set.pipeline, set.arguments, set.targets);
         // A root signature that is not wide has the first two regions alone.
+        // A mesh pipeline's always is wide: these are its waves' regions too.
         let regions = if pipeline.wide { COMPUTE_REGIONS } else { 2 };
         let memory = &arguments.memory[..regions];
+        // Before a dispatch writes one of them the list is split.
         self.read.extend(memory);
         // SAFETY: the list is open. The pipeline and root signature are
         // kept until the GPU has run the list; the views and addresses are

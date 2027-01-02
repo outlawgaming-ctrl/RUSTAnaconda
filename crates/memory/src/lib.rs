@@ -671,9 +671,10 @@ impl GpuWaits {
     /// Counts one wait by `caller` that took `waited`; true when it is to
     /// be logged: a slow one that is one of the first
     /// [`SLOW_GPU_WAITS_LOGGED`], or the longest yet by reaching a multiple
-    /// of [`SLOW_GPU_WAIT`] none before it did. So the slowest list of a
-    /// run is logged however late it comes, and in few lines however slowly
-    /// the waits grow (docs/shader-draw-form.md §12.4 step 111).
+    /// of [`SLOW_GPU_WAIT`] none before it did. So a list slower than all
+    /// before it by a whole [`SLOW_GPU_WAIT`] is logged however late it
+    /// comes, and in few lines however slowly the waits grow
+    /// (docs/shader-draw-form.md §12.4 step 111).
     pub fn add(&mut self, caller: WaitCaller, waited: std::time::Duration) -> bool {
         let multiple = |wait: std::time::Duration| wait.as_millis() / SLOW_GPU_WAIT.as_millis();
         let longest_yet = multiple(waited) > multiple(self.longest);
