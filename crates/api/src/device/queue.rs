@@ -206,7 +206,7 @@ fn executed(run: &RunContext, this: *const Object, words: Words, last_token: u64
 /// several tables was not given whole (`SlotInNoCommitPassedOver`),
 /// and each heap record of a made dispatch whose buffer was given regions
 /// for part of its span or none of it (`HeapRecordPartlyGiven`), and each
-/// made dispatch whose stop taught its program a held commit
+/// made dispatch or stage of a made draw whose stop taught a held commit
 /// (`RegionLearnedFromStop`), and each barrier record applied from the
 /// host's state (`BarrierFromHostState`), and each mesh draw the fault
 /// guard refused (`MeshDrawFaultGuarded`, docs/shader-draw-form.md §12.4

@@ -555,6 +555,8 @@ impl ReplaySeen {
 pub(crate) struct Held {
     map: AddressMap,
     regions: BTreeMap<u64, Region>,
+    /// The commits the title made so far.
+    committed: u64,
     /// Whether a region placed without unordered access was logged: a
     /// driver that refuses it refuses it for every region.
     writes_refused_logged: bool,
@@ -1009,6 +1011,12 @@ impl Held {
         Some((region.base, region.len))
     }
 
+    /// The number of the title's last commit of pages of the region at `base`,
+    /// held: no other commit of the run has it.
+    pub(crate) fn last_committed(&self, base: u64) -> u64 {
+        self.regions[&base].committed
+    }
+
     /// The committed region that holds `address`, with the pool pages under
     /// it.
     pub(crate) fn commit_of(&self, address: u64) -> Option<HeldCommit> {
@@ -1019,6 +1027,15 @@ impl Held {
             len: region.len,
             pages: region.pages.clone(),
         })
+    }
+
+    /// How many twins were let go of since the last execute began: a buffer
+    /// opened to read before the last of them may be a twin that GPU work
+    /// recorded since does not write.
+    pub(crate) fn twins_let_go(&self) -> usize {
+        let pool = self.pool.as_ref().and_then(|pool| pool.twins.as_ref());
+        self.twins.as_ref().map_or(0, |twins| twins.retired.len())
+            + pool.map_or(0, |twins| twins.retired.len())
     }
 
     /// The title's address and bytes of the upload home that holds
@@ -1424,6 +1441,9 @@ struct Region {
     /// The numbers of the pool pages it is a view of, keyed or not; empty
     /// for an allocation of its own (step 123).
     pages: Range<u64>,
+    /// The number, among all the title's commits ([`Held::committed`]), of the
+    /// last of its pages: an open that failed may succeed after the next.
+    committed: u64,
 }
 
 impl Region {
@@ -1873,6 +1893,8 @@ impl TitleHeaps {
                 twin: Twin::None,
                 pool: None,
                 pages: 0..0,
+                // Open for its life.
+                committed: 0,
             };
             held.regions.insert(base, region);
             homes.counts.made(card, started.elapsed());
@@ -2283,7 +2305,10 @@ impl TitleHeaps {
         let view = view.filter(|v| v.at == base);
         let keyed = view.map(|v| held.pool_key(v));
         let pages = view.map_or(0..0, |v| v.page..v.page + v.len.div_ceil(POOL_PAGE_BYTES));
+        held.committed += 1;
+        let committed = held.committed;
         if let Some(region) = held.regions.get_mut(&base) {
+            region.committed = committed;
             if view.is_some() {
                 region.pages = pages;
             }
@@ -2317,6 +2342,7 @@ impl TitleHeaps {
             twin: Twin::None,
             pool: keyed.flatten(),
             pages,
+            committed,
         };
         if self.opening == Opening::AtCommit {
             // Not mapped yet, so no other caller sees it opening.
@@ -2953,14 +2979,14 @@ pub fn readable(address: u64, len: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        heap_opened_text, writable_first, GpuContext, Held, OpenSlot, Region, ResidentSplit,
-        TitleHeaps, READ_ONLY_FLAGS, WRITABLE_FLAGS,
+        heap_opened_text, twins, writable_first, Bound, GpuContext, Held, HeldTwins, MadeTwin,
+        OpenSlot, Region, ResidentSplit, TitleHeaps, WriteWatch, READ_ONLY_FLAGS, WRITABLE_FLAGS,
     };
     use crate::gpu::resolve::tests::{executing, is_noted, viewed, NoDescriptions};
     use crate::gpu::timeline::tests::warp;
     use anaconda_harness::require_gpu;
     use anaconda_memory::{GpuMemory, Released};
-    use std::sync::{mpsc, Arc};
+    use std::sync::{mpsc, Arc, Mutex};
     use std::time::Duration;
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAGS;
 
@@ -2970,6 +2996,32 @@ mod tests {
         TitleHeaps::new(gpu.device().clone())
             .with_draw_resolve(gpu, Arc::new(NoDescriptions), Default::default())
             .unwrap()
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 134): a region's
+    /// twin that a use lets go of is counted, so a table of views made before
+    /// is made again.
+    #[test]
+    fn a_regions_twin_let_go_of_is_counted() {
+        let gpu = require_gpu!(warp());
+        let mut held = Held {
+            twins: Some(HeldTwins::new(Arc::default())),
+            ..Held::default()
+        };
+        assert_eq!(held.twins_let_go(), 0);
+        let (base, len) = (0x7d_0000_0000, 0x1_0000);
+        let twin = MadeTwin {
+            buffer: twins::make_twin(gpu.device(), len).unwrap(),
+            watch: Arc::new(Mutex::new(WriteWatch::new(base, len).unwrap())),
+        };
+        let bound = Bound {
+            twin: None,
+            wanted: false,
+            kept: None,
+            retired: Some(twin),
+        };
+        held.twins.as_mut().unwrap().take(base, len, bound);
+        assert_eq!(held.twins_let_go(), 1);
     }
 
     /// What this proves: the title's texture view reaches the resolver while
@@ -3071,6 +3123,7 @@ mod tests {
             twin: Default::default(),
             pool: None,
             pages: 0..0,
+            committed: 1,
         };
         held.regions.insert(0x1000, region);
         assert_eq!(held.open_unordered(0x1000), None, "held, closed");

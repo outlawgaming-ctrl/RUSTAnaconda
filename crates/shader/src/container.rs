@@ -444,6 +444,15 @@ impl Evidence {
         }
     }
 
+    /// Whether the launch rows name the view heap: the entry of a wide
+    /// draw that does reads records by indices its data holds, so its loads
+    /// reach commits no walk of its root arguments names, and it learns them
+    /// from its stops ([`LaneLaunch::learns`], §12.4 step 134).
+    fn names_view_heap(&self) -> bool {
+        let named = |map: StageMap| map.sources.iter().any(|s| s.kind == SourceKind::ViewHeap);
+        self.launch_sgprs().is_ok_and(named)
+    }
+
     /// [`Evidence::lane_launch`] of a vertex's lane that stores, whose entry is
     /// wide whatever its rows name.
     fn storing_launch(&self) -> (Result<StageMap, LaunchRefusal>, Vec<(u8, u16)>) {
@@ -1038,6 +1047,15 @@ pub struct DrawEntry {
     /// of whole dwords stops there; `None` for one with none: a typed store,
     /// an atomic and an image write are named by the entry's stops alone.
     pub written: Option<Result<BufferSite, String>>,
+    /// For an entry that learns from its stops ([`Lowered::learns`]), the
+    /// slots of its `stops` buffer that count a load from memory not given
+    /// ([`not_given_stop_slots`](crate::not_given_stop_slots)), else `None`.
+    /// It reads the commits draws' stops named through a table and its list
+    /// ([`crate::learned_list`]), and that buffer has
+    /// [`MISS_DWORDS`](crate::MISS_DWORDS) after its slots. A mesh shader's
+    /// compute entry does both, and binds that buffer too
+    /// ([`Lowered::mesh_waves`]).
+    pub learns: Option<Vec<usize>>,
     /// The bound render targets a pixel entry does not draw to
     /// ([`ConsoleShader::unwritten`]): the host pipeline must mask their
     /// writes. None for a vertex entry.
@@ -1079,9 +1097,10 @@ impl DrawEntry {
         self.setup.is_some() || quad || self.wave == Wave::Wave32
     }
 
-    /// Dwords of the entry's `stops` buffer, as
+    /// The stop slots of the entry's `stops` buffer, as
     /// [`Lowered::draw_stop_slots`] gives them, or for a mesh shader's
-    /// entry as [`mesh_stop_names`](crate::mesh_stop_names) names them.
+    /// entry as [`mesh_stop_names`](crate::mesh_stop_names) names them: its
+    /// dwords, but for those [`DrawEntry::learns`] adds.
     pub fn stop_slots(&self) -> usize {
         match self.mesh {
             Some(_) => crate::mesh::stop_slots(self.stops.len()),
@@ -1164,6 +1183,7 @@ pub fn vertex_entry(
             let lane = evidence.lane_launch();
             let launch = LaneLaunch {
                 wide: !lane.1.is_empty(),
+                learns: evidence.names_view_heap(),
                 vgprs: evidence.vgprs_given(),
                 ..LaneLaunch::default()
             };
@@ -1233,6 +1253,7 @@ pub const PIXEL_LAUNCH: LaneLaunch = LaneLaunch {
     pixel_quads: true,
     barycentrics: Some(0),
     wide: false,
+    learns: false,
     stores: false,
     vgprs: VGPRS,
 };
@@ -1267,6 +1288,7 @@ pub fn pixel_entry(
             let launch = LaneLaunch {
                 wave: wave.map_err(|error| format!("not made: {error}"))?,
                 wide: !launched.1.is_empty(),
+                learns: shader.evidence.names_view_heap(),
                 vgprs: shader.evidence.vgprs_given(),
                 ..PIXEL_LAUNCH
             };
@@ -1336,12 +1358,13 @@ pub fn mesh_entry(
                 let marked = shader.evidence.marked_otherwise();
                 marked.map_err(|error| format!("not made: {error}"))?;
                 let vgprs = shader.evidence.vgprs_given();
+                let learns = shader.evidence.names_view_heap();
                 Ok((
                     (
                         shader.evidence.launch_sgprs(),
                         shader.evidence.table_slots(),
                     ),
-                    crate::mesh::lower_mesh_given(&shader.program, vgprs, limits.mesh),
+                    crate::lower_mesh_given(&shader.program, vgprs, learns, limits.mesh),
                 ))
             }
             stage => Err(format!(
@@ -2065,6 +2088,9 @@ fn entry(
         fetch: None,
         images: lowered.images().to_vec(),
         written: None,
+        learns: lowered
+            .learns()
+            .then(|| crate::not_given_stop_slots(lowered.stops())),
         unwritten: Vec::new(),
         mesh: None,
     })

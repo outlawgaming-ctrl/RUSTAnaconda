@@ -12,6 +12,7 @@ use anaconda_wave::memory::Memory;
 use anaconda_wave::sdwa::Field;
 use anaconda_wave::{Error, Wave64, LANES, SGPRS};
 use std::fmt;
+use std::iter;
 
 /// Dwords in a 64-bit register.
 const PAIR_DWORDS: usize = 2;
@@ -265,9 +266,15 @@ pub const COMPUTE_REGIONS_FIRST: usize = 3;
 /// through its table after its regions: those its earlier stops named
 /// (docs/shader-draw-form.md §12.4 step 123).
 pub const COMPUTE_LEARNED: usize = 256;
-/// Where a wide compute entry's launch block holds how many of them it is
-/// given, after its dispatch's groups in x and in y; then each one's
-/// header, as a region's.
+/// The held commits a draw's entry that learns
+/// ([`LaneLaunch::learns`](crate::LaneLaunch::learns)) reads at most so:
+/// those any draw's stops named (step 134).
+pub const DRAWS_LEARNED: usize = 1024;
+// The search for one halves its step down to 1, which reaches each of a power
+// of two and no more.
+const _: () = assert!(COMPUTE_LEARNED.is_power_of_two() && DRAWS_LEARNED.is_power_of_two());
+/// Where a wide compute entry's launch block holds its [`learned_list`],
+/// after its dispatch's groups in x and in y.
 pub(crate) const LAUNCH_LEARNED: usize = launch_region(COMPUTE_REGIONS) + 2;
 
 /// Where region `n`'s header ([`REGION_DWORDS`] long) starts in the
@@ -387,6 +394,28 @@ pub fn give_images(
 pub fn give_written(block: &mut Vec<u32>, region: Option<usize>) {
     assert_eq!(block.len(), launch_region(COMPUTE_REGIONS) + 1);
     block.push(region.map_or(0, |n| n as u32 + 1));
+}
+
+/// The list of `learned` commits an entry searches, sorted by base: how many,
+/// then each one's header, as a region's, and for none the header of no
+/// region. A wide compute entry's ends its launch block; a draw's is a buffer
+/// of its own, which every draw reads.
+///
+/// Panics when they are more than an entry of `most` reads
+/// ([`COMPUTE_LEARNED`], [`DRAWS_LEARNED`]).
+pub fn learned_list(learned: &[Region], most: usize) -> Vec<u32> {
+    assert!(
+        learned.len() <= most,
+        "{} learned commits: the entry reads {most}",
+        learned.len()
+    );
+    // The search reads the first header before its test of the count.
+    let none = learned.is_empty().then_some(&Region::NONE);
+    let headers = learned
+        .iter()
+        .chain(none)
+        .flat_map(|commit| commit.header());
+    iter::once(learned.len() as u32).chain(headers).collect()
 }
 
 /// The launch block of one pass of a replayed mesh draw
@@ -786,12 +815,7 @@ impl Layout {
             regions.len()
         );
         let wide = regions.len() == COMPUTE_REGIONS;
-        let most = if wide { COMPUTE_LEARNED } else { 0 };
-        assert!(
-            learned.len() <= most,
-            "{} learned commits: the entry reads {most}",
-            learned.len()
-        );
+        let learned = learned_list(learned, if wide { COMPUTE_LEARNED } else { 0 });
         let mut block = self.launch(wave, [regions[0], regions[1]], None);
         block[LAUNCH_FIRST_GROUP] = first_group;
         block[LAUNCH_GROUP_SGPR] = group_sgpr.into();
@@ -802,8 +826,7 @@ impl Layout {
         debug_assert_eq!(block.len(), launch_region(regions.len()));
         block.extend(&groups[..2]);
         if wide {
-            block.push(learned.len() as u32);
-            block.extend(learned.iter().flat_map(|commit| commit.header()));
+            block.extend(learned);
         }
         block
     }
@@ -1177,8 +1200,8 @@ mod tests {
         regions[..4].copy_from_slice(&[region, second, third, fourth]);
         regions[7] = eighth;
         let compute = layout.compute_launch(&wave, &regions, 9, 12, groups, &[]);
-        assert_eq!(compute.len(), LAUNCH_END + 5 * REGION_DWORDS + 2 + 1);
-        assert_eq!(compute.len(), launch_region(COMPUTE_REGIONS) + 2 + 1);
+        assert_eq!(compute.len(), LAUNCH_END + 6 * REGION_DWORDS + 2 + 1);
+        assert_eq!(compute.len(), LAUNCH_LEARNED + 1 + REGION_DWORDS);
         assert_eq!(compute[..LAUNCH_FIRST_GROUP], block[..LAUNCH_FIRST_GROUP]);
         assert_eq!(
             compute[LAUNCH_FIRST_GROUP..],
@@ -1205,6 +1228,9 @@ mod tests {
                 0x70,
                 5,
                 6,
+                0,
+                0,
+                0,
                 0
             ]
         );
@@ -1488,6 +1514,26 @@ mod tests {
             (launch_region(COMPUTE_REGIONS_FIRST) + 2).next_multiple_of(LAUNCH_ALIGN_DWORDS),
             "no count"
         );
+    }
+
+    #[test]
+    fn a_learned_list_is_its_count_then_its_headers_and_never_shorter_than_one() {
+        let commit = |n: u64| Region {
+            base: 0xb_0000_0000 + n * 0x2_0000,
+            dwords: 0x8000,
+        };
+        let commits: Vec<_> = (0..DRAWS_LEARNED as u64).map(commit).collect();
+        // The search reads a first header also of none.
+        assert_eq!(learned_list(&[], DRAWS_LEARNED), [0, 0, 0, 0]);
+        assert_eq!(
+            learned_list(&commits[1..2], DRAWS_LEARNED),
+            [1, 0x2_0000, 0xb, 0x8000]
+        );
+        let full = learned_list(&commits, DRAWS_LEARNED);
+        assert_eq!(full.len(), 1 + DRAWS_LEARNED * REGION_DWORDS);
+        assert_eq!(full[0], DRAWS_LEARNED as u32);
+        let over = std::panic::catch_unwind(|| learned_list(&commits, DRAWS_LEARNED - 1));
+        assert!(over.is_err(), "more than the entry reads");
     }
 
     #[test]

@@ -326,14 +326,16 @@ pub enum Said {
     /// §12.4 steps 86 and 93): its first failure only.
     SlotCommit(u64),
     /// A held commit at this base that a wide compute entry's table of
-    /// learned commits could not be given, and why
-    /// (docs/shader-draw-form.md §12.4 step 123): its first failure only.
+    /// learned commits, or the one draws share, could not be given, and why
+    /// (docs/shader-draw-form.md §12.4 steps 123 and 134): its first failure
+    /// only.
     LearnedCommit(u64),
-    /// A compute program's wide entry reported an address its loads were
-    /// not given, and what it taught, by kind (docs/shader-draw-form.md
-    /// §12.4 step 56): its first such report only.
+    /// An entry of a compute program or a description reported an address
+    /// its loads were not given, and what it taught, by kind
+    /// (docs/shader-draw-form.md §12.4 steps 56 and 134): its first such
+    /// report only.
     Miss(
-        usize,
+        Subject,
         std::mem::Discriminant<anaconda_memory::list::learned::Miss>,
     ),
     /// A made draw or dispatch that reached no stop.
@@ -377,7 +379,7 @@ impl fmt::Display for Said {
             Said::HeapRecordCommit(base) => write!(f, "heap record commit {base:#x}"),
             Said::SlotCommit(base) => write!(f, "mesh slot commit {base:#x}"),
             Said::LearnedCommit(base) => write!(f, "learned commit {base:#x}"),
-            Said::Miss(program, kind) => write!(f, "miss {program} {kind:?}"),
+            Said::Miss(subject, kind) => write!(f, "miss {subject} {kind:?}"),
             Said::Unreached(subject) => write!(f, "{subject}: no stop reached"),
             Said::WrittenNotGiven(description) => write!(f, "written region {description}"),
             Said::ImageNotGiven(subject, image) => write!(f, "{subject}: {image:?} not given"),

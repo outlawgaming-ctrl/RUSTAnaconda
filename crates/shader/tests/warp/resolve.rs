@@ -18,6 +18,7 @@
 //! Not exercised here: a depth target, hardware, and a write-watched
 //! region.
 
+mod learned;
 mod vertex_store;
 
 use super::draw::{
@@ -87,14 +88,15 @@ use anaconda_rdna::Wave;
 use anaconda_shader::container::PIXEL_LAUNCH;
 use anaconda_shader::{
     assembly, draw_stop_names, lower_compute, lower_compute_shared, lower_compute_sized,
-    lower_lane, lower_lane_fetching, lower_lane_with, lower_mesh, mesh_stop_names,
-    not_given_stop_slots, triangle, ColourTarget, GroupForm, ImageUse, LaneLaunch, Launch, Linkage,
-    Lowered, PixelLaunch, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST, STATIC_SHAPE_BYTES,
+    lower_lane, lower_lane_fetching, lower_lane_with, lower_mesh, lower_mesh_given,
+    mesh_stop_names, not_given_stop_slots, triangle, ColourTarget, GroupForm, ImageUse, LaneLaunch,
+    Launch, Linkage, Lowered, PixelLaunch, COMPUTE_REGIONS, COMPUTE_REGIONS_FIRST,
+    STATIC_SHAPE_BYTES,
 };
 use anaconda_wave::compute::GROUP_THREADS;
 use anaconda_wave::export::ColourFormat;
 use anaconda_wave::fetch::{Fetch, Format, Input, FLOAT_BYTES};
-use anaconda_wave::memory::{Memory, RAW_BOUNDED};
+use anaconda_wave::memory::{Memory, RAW_BOUNDED, RAW_DWORDS};
 use anaconda_wave::VGPRS;
 use std::collections::{BTreeSet, HashSet};
 use std::ops::Range;
@@ -280,6 +282,7 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
         launch: Ok(Box::leak(Box::new(sgpr_launch()))),
         stop_slots: [vs.draw_stop_slots(), ps.draw_stop_slots(), 0],
         stop_names: [&[], &[]],
+        learns: [vs, ps].map(learns),
         fetch: None,
         interpolates: setup.is_some(),
         images: [images_of(vs), images_of(ps)],
@@ -287,6 +290,13 @@ fn pipeline_launched(vs: &Lowered, ps: &Lowered, pixel: &PixelLaunch) -> DrawPip
         written: None,
         mesh: None,
     }
+}
+
+/// The `stops` slots of `lowered`'s entry that count a load not given, where
+/// it learns from its stops.
+fn learns(lowered: &Lowered) -> Option<&'static [usize]> {
+    let slots = || &*not_given_stop_slots(lowered.stops()).leak();
+    lowered.learns().then(slots)
 }
 
 /// What links a pixel program's attribute 0 to what `vs` hands on.
@@ -341,16 +351,25 @@ fn mesh_pipeline_of(
     sources: Vec<Source>,
     table_slots: [&'static [(u8, u16)]; 2],
 ) -> DrawPipeline<'static> {
-    let lowered = lower_mesh(mesh, STEP_LIMIT);
+    mesh_pipeline_lowered(&lower_mesh(mesh, STEP_LIMIT), ps, sources, table_slots)
+}
+
+/// As [`mesh_pipeline_of`] of a mesh program `lowered`.
+fn mesh_pipeline_lowered(
+    lowered: &Lowered,
+    ps: &Lowered,
+    sources: Vec<Source>,
+    table_slots: [&'static [(u8, u16)]; 2],
+) -> DrawPipeline<'static> {
     let launch: &SgprLaunch = Box::leak(Box::new(SgprLaunch {
         sources,
         prim_mask_sgpr: Some(USER_SGPRS as u8),
     }));
     DrawPipeline {
-        vertex: super::shared(assembly(&lowered).unwrap()),
+        vertex: super::shared(assembly(lowered).unwrap()),
         geometry: None,
         pixel: Some(super::shared(pixel_shape(
-            &lowered,
+            lowered,
             ps,
             &PixelLaunch::default(),
         ))),
@@ -366,9 +385,10 @@ fn mesh_pipeline_of(
             0,
         ],
         stop_names: [&[], &[]],
+        learns: [lowered, ps].map(learns),
         fetch: None,
         interpolates: false,
-        images: [images_of(&lowered), images_of(ps)],
+        images: [images_of(lowered), images_of(ps)],
         table_slots,
         written: None,
         mesh: Some(MeshPipeline {
@@ -5238,6 +5258,7 @@ const WIDE_LANE: LaneLaunch = LaneLaunch {
     pixel_quads: false,
     barycentrics: None,
     wide: true,
+    learns: false,
     stores: false,
     vgprs: VGPRS,
 };
@@ -6102,18 +6123,21 @@ fn chain_title(
     heaps: &[Allocation],
     walked: &[Allocation],
 ) -> (Title, ViewHeap) {
-    chain_title_of(TitleHeaps::new(gpu.device().clone()), gpu, heaps, walked)
+    let memory = TitleHeaps::new(gpu.device().clone());
+    chain_title_of(CHAIN, memory, gpu, heaps, walked)
 }
 
-/// As [`chain_title`], over the title heaps `memory`.
+/// As [`chain_title`] of `program`, launched as [`CHAIN`], over the title
+/// heaps `memory`.
 fn chain_title_of(
+    program: &[u32],
     memory: TitleHeaps,
     gpu: &Arc<GpuContext>,
     heaps: &[Allocation],
     walked: &[Allocation],
 ) -> (Title, ViewHeap) {
     let Counts(heap_loads) = heap_loads();
-    let chain = lowered_program(CHAIN, heap_loads.launch, vec![(0, 0)]);
+    let chain = lowered_program(program, heap_loads.launch, vec![(0, 0)]);
     let fill = |dwords: &mut [u32]| dwords.fill(UNTOUCHED);
     let title = Title::of_heaps(memory, gpu, chain, BTreeSet::new(), fill);
     let heap = clear_of_title(&title, heaps);
@@ -6497,7 +6521,7 @@ fn a_learned_view_is_read_at_its_page_of_its_pool_chunks_twin() {
     let memory = TitleHeaps::new(gpu.device().clone())
         .with_pool_vram(true, None, true, Some(gpu.adapter().clone()))
         .without_pool_trim_thread();
-    let (title, span) = chain_title_of(memory, &gpu, &heaps, &walked);
+    let (title, span) = chain_title_of(CHAIN, memory, &gpu, &heaps, &walked);
     for allocation in targets.iter().chain([&other]) {
         allocation.commit(title.heaps());
     }

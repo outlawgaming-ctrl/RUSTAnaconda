@@ -911,14 +911,24 @@ pub struct DrawPipeline<'a> {
     /// (`anaconda_pipeline::launch::combined`). Per description, not per
     /// host pipeline: it is not part of what makes one.
     pub launch: Result<&'a Launch, LaunchRefusal>,
-    /// The dwords of the vertex, pixel and geometry entries' `stops`
-    /// buffers; 0 for the geometry of a pipeline with no geometry entry.
+    /// The stop slots of the vertex, pixel and geometry entries' `stops`
+    /// buffers, a dword each, before the address one that learns reports
+    /// ([`DrawPipeline::learns`]); 0 for the geometry of a pipeline with no
+    /// geometry entry.
     pub stop_slots: [usize; 3],
     /// What each slot of the vertex and pixel entries' `stops` buffers
     /// counts (`anaconda_shader::draw_stop_names`), for the log; a slot
     /// past them is named by its number. Empty at the title's create of a
     /// pipeline, where no draw keeps them.
     pub stop_names: [&'a [String]; 2],
+    /// For the vertex entry (a mesh pipeline's waves') and for the pixel
+    /// entry, where it learns from its stops
+    /// (`anaconda_shader::container::DrawEntry::learns`,
+    /// docs/shader-draw-form.md §12.4 step 134), the slots of its `stops`
+    /// buffer that count a load from memory not given: the buffer then has
+    /// the `anaconda_shader::MISS_DWORDS` of that load's address after its
+    /// slots. `None` for an entry that does not.
+    pub learns: [Option<&'a [usize]>; 2],
     /// What the vertex entry's fetch plan reads of a vertex
     /// (`anaconda_shader::input::plan`, design vertex-fetch.md F4), `None`
     /// for an entry that fetches nothing or whose plan is refused.
@@ -960,7 +970,8 @@ impl DrawPipeline<'_> {
     /// is wide.
     pub fn wide(&self) -> bool {
         let named = self.table_slots.iter().any(|slots| !slots.is_empty());
-        self.mesh.is_some() || named || self.written.is_some()
+        let learns = self.learns.iter().any(Option::is_some);
+        self.mesh.is_some() || named || learns || self.written.is_some()
     }
 }
 

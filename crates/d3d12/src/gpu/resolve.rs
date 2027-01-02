@@ -64,7 +64,10 @@
 //!   writes it through a buffer of its own ([`WrittenRegion`]), and the draw
 //!   counts `Hatch::VertexStoreAssumed`. Not given, as when the regions are
 //!   at their most before it, logged once a description with why, it stops
-//!   only the lanes that reach the store.
+//!   only the lanes that reach the store. Past its regions, an entry of it
+//!   that learns (`DrawFacts::learns`, step 134) reads the held commits that
+//!   earlier draws' stops named, through a table of raw views the draws of an
+//!   execute share ([`DrawResolver::draws_table`]).
 //! - A draw whose pipeline's fetch plan is not its description's entries'
 //!   is dropped ([`Unresolved::LayoutChanged`], design vertex-fetch.md
 //!   F3), logged once a description with both input layouts. A draw whose
@@ -155,8 +158,8 @@ use super::context::GpuContext;
 use super::draw::{host_format, ComputeFacts, DrawPipelines};
 use super::loaded::{LoadedTextures, HELD_BYTES_MOST, STAGING_BYTES};
 use super::replay::{
-    self, Arguments, ComputeArguments, HeapRecordCounts, MeshArguments, MeshPass, Pipeline,
-    Resolve, WrittenRegion,
+    self, Arguments, ComputeArguments, DrawsLearned, HeapRecordCounts, MeshArguments, MeshPass,
+    Pipeline, Resolve, WrittenRegion,
 };
 use super::title_memory::{self, writable_first, Opened, SharedHeld, Use};
 use crate::compile_queue::Tier;
@@ -175,8 +178,8 @@ use anaconda_memory::list::evidence::{
     HEAP_RECORD_DWORDS,
 };
 use anaconda_memory::list::learned::{
-    held_commits, learned_regions, learned_table, miss_line, Given, HeldCommit, LearnedCommits,
-    LearnedCounts, LEARNED_COMMITS_MOST,
+    draws_views, held_commits, learned_regions, learned_table, miss_line, DrawsViews, Given,
+    HeldCommit, LearnedCommits, LearnedCounts, Learner, DRAWS_LEARNED_MOST, LEARNED_COMMITS_MOST,
 };
 use anaconda_memory::list::replay::{
     groups_in_all, passed_log_mark, Barrier, Bindings, ComputeDispatch, Draw, MadeDispatch,
@@ -210,9 +213,9 @@ use anaconda_memory::sections::{run_sections, Access};
 use anaconda_memory::{if_free, Descriptions, StageTime};
 use anaconda_pipeline::launch::{Launch, SourceKind};
 use anaconda_shader::{
-    compute_pass_launches, draw_launch, give_images, give_written, images_read, wide_draw_launch,
-    BufferSite, ImageSite, ImageUse, Region, COMPUTE_LEARNED, COMPUTE_REGIONS,
-    COMPUTE_REGIONS_FIRST, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
+    compute_pass_launches, draw_launch, give_images, give_written, images_read, learned_list,
+    wide_draw_launch, BufferSite, ImageSite, ImageUse, Region, COMPUTE_LEARNED, COMPUTE_REGIONS,
+    COMPUTE_REGIONS_FIRST, DRAWS_LEARNED, IMAGES_READ, IMAGES_STORED, MISS_DWORDS,
 };
 use anaconda_texture::Description;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -235,16 +238,18 @@ const _: () = {
 // Proposed, not measured: a block is 40 bytes an image and 548 more, or
 // 612 for a draw with a wide entry and each pass of a mesh draw, rounded
 // up to 512, so this holds 2048 draws of 37 images an execute, or 1638
-// with a wide entry. Measure it in the next scene run (rule 19).
+// with a wide entry. The list of draws' learned commits takes 12 KB at most,
+// once an execute and again after a twin was let go of. Measure it in the
+// next scene run (rule 19).
 const LAUNCH_RING_BYTES: u64 = 4 << 20;
 /// Bytes of the dispatches' own launch ring: the launch blocks of one
 /// execute's compute passes, which take no room of its draws
 /// (docs/shader-draw-form.md §12.4 step 82).
-// Proposed, not measured: a pass's block is 560 bytes, or 624 on a wide
+// Proposed, not measured: a pass's block is 560 bytes, or 640 on a wide
 // entry, so this holds 33 dispatches of 320 by 180 groups an execute. A
-// wide entry's learned commits add 12 bytes each to every pass, 3,072 at
-// most, so two dispatches of the most passes still fit. A
-// dispatch's images add 40 bytes each, once for all its passes.
+// wide entry's learned commits after the first add 12 bytes each to every
+// pass, 3,696 in all at most, so two dispatches of the most passes still fit.
+// A dispatch's images add 40 bytes each, once for all its passes.
 // Measure it in the first run that makes such dispatches (rule 19).
 const COMPUTE_LAUNCH_RING_BYTES: u64 = 8 << 20;
 /// Bytes of the stop ring: the `stops` buffers of one execute's draws and
@@ -257,20 +262,28 @@ const STOP_RING_BYTES: u64 = 8 << 20;
 const DWORD_BYTES: u64 = 4;
 /// Dwords of a T#.
 const T_DWORDS: usize = 8;
-/// The views the image heap holds: those of the tables of one execute's
-/// draws and dispatches.
+/// The views the image heap holds for one execute's images and dispatches'
+/// learned commits.
 // Proposed, not measured: 32 a draw for 2048 draws. A draw past them is
 // refused and logged; grow it if a run logs it full.
 const IMAGE_VIEWS: usize = 1 << 16;
 /// The views a table of images spans at most, whatever it holds.
 const TABLE_VIEWS: usize = IMAGES_READ + IMAGES_STORED;
-/// The views the heap holds past [`IMAGE_VIEWS`]: as many as the widest
-/// table a root signature declares spans, a wide compute entry's learned
-/// commits', so one bound at the last view taken stays in the heap.
-const VIEWS_PAST: usize = COMPUTE_LEARNED;
-const _: () = assert!(TABLE_VIEWS <= VIEWS_PAST);
-// As many as are kept a program, so no commit kept is without a view.
+/// The views the heap holds after those for the tables of the commits draws
+/// learned, so that they refuse no draw its images: of one table an execute,
+/// and of those made again once a twin was let go of.
+// Proposed, not measured: past them a table has fewer commits, and the log
+// counts those left out.
+const DRAWS_TABLE_VIEWS: usize = 4 * DRAWS_LEARNED;
+/// The views the heap holds past both: as many as the widest table a root
+/// signature declares spans, that of draws' learned commits, so one bound at
+/// the last view taken stays in the heap.
+const VIEWS_PAST: usize = DRAWS_LEARNED;
+const _: () = assert!(TABLE_VIEWS <= VIEWS_PAST && COMPUTE_LEARNED <= VIEWS_PAST);
+// As many as are kept a program, so no commit kept is without a view, and as
+// many as are kept for draws, of which one may take several.
 const _: () = assert!(COMPUTE_LEARNED == LEARNED_COMMITS_MOST);
+const _: () = assert!(DRAWS_LEARNED == DRAWS_LEARNED_MOST);
 
 /// What one title resource's host texture is made from: the resource
 /// object, its copied description's fields, and the kind of target view it
@@ -412,6 +425,26 @@ struct WideGiven {
     written: Option<(usize, WrittenRegion)>,
 }
 
+/// What a draw's vertices store by: their launch's SGPRs, where the V# of the
+/// buffer lies, and whether their entry learns (`DrawFacts::learns`).
+type Stores<'a> = (&'a [(u8, u32)], &'a BufferSite, bool);
+
+/// The held commits draws' stops named, as the draws of an execute read them
+/// ([`DrawResolver::draws_table`]).
+#[derive(Clone)]
+struct DrawsTable {
+    /// What each binds.
+    bound: DrawsLearned,
+    /// The header of each view, in order.
+    headers: Arc<[Region]>,
+    /// The same, base and bytes, which the address a stop reports is judged
+    /// against.
+    spans: Arc<[(u64, u64)]>,
+    /// The twins let go of ([`title_memory::Held::twins_let_go`]) when it was
+    /// made.
+    twins_let_go: usize,
+}
+
 /// The first real resolver: it shares the heaps' regions and draw
 /// pipelines, and owns the targets and the two rings.
 pub struct DrawResolver {
@@ -530,18 +563,28 @@ struct Inner {
     /// §12.4 steps 86 and 93): apart from `heap_opens_refused`, as a commit
     /// without unordered access fails only a dispatch.
     read_opens_refused: RefusedOpens,
-    /// The held commits each compute program's stops named
-    /// (docs/shader-draw-form.md §12.4 step 56).
+    /// The held commits each compute program's stops named, and those draws'
+    /// did (docs/shader-draw-form.md §12.4 steps 56 and 134).
     learned: LearnedCommits,
-    /// Whether a compute dispatch is given none of them
+    /// Whether a compute dispatch or a draw is given none of them
     /// (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`); reports are still read.
     no_learned: bool,
-    /// The run's learned regions so far, for the totals line.
+    /// The run's learned regions of dispatches so far, for the totals line.
     learned_counts: LearnedCounts,
     /// `learned_counts`' total when its line was last printed.
     learned_logged: u64,
-    /// Dispatches whose report taught their program a commit since the
-    /// last [`Resolve::learned_from_stop`] (`Hatch::RegionLearnedFromStop`).
+    /// The run's learned commits of draws so far, for a line of their own.
+    draws_learned: LearnedCounts,
+    /// `draws_learned`' total when that line was last printed.
+    draws_learned_logged: u64,
+    /// What draws that learn read since the last [`Resolve::ran`]; `None`
+    /// before the first.
+    draws_table: Option<DrawsTable>,
+    /// The base and bytes of each commit kept for draws that is still held,
+    /// once a draw whose vertices store asked for them since then.
+    draws_spans: Option<Arc<[(u64, u64)]>>,
+    /// Reports that taught a program or the draws a commit since the last
+    /// [`Resolve::learned_from_stop`] (`Hatch::RegionLearnedFromStop`).
     learned_unreported: u64,
     /// The textures filled in this execute.
     filled: HashSet<TextureKey>,
@@ -556,6 +599,8 @@ struct Inner {
     /// The views of the image heap given out since the last
     /// [`Resolve::ran`], from its first.
     image_views: usize,
+    /// Those of [`DRAWS_TABLE_VIEWS`].
+    draws_views: usize,
     /// Made draws still to probe (`ANACONDA_DRAW_PROBE`), and how many
     /// were.
     probes_left: u64,
@@ -692,7 +737,10 @@ impl DrawResolver {
         )?;
         // A table spans its root signature's ranges, inside the heap also
         // where it is the last and shorter.
-        let images = shader_visible_heap(&device, (IMAGE_VIEWS + VIEWS_PAST) as u32)?;
+        let images = shader_visible_heap(
+            &device,
+            (IMAGE_VIEWS + DRAWS_TABLE_VIEWS + VIEWS_PAST) as u32,
+        )?;
         // SAFETY: a live device.
         let image_step = unsafe {
             device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
@@ -735,11 +783,16 @@ impl DrawResolver {
                 no_learned: false,
                 learned_counts: LearnedCounts::default(),
                 learned_logged: 0,
+                draws_learned: LearnedCounts::default(),
+                draws_learned_logged: 0,
+                draws_table: None,
+                draws_spans: None,
                 learned_unreported: 0,
                 filled: HashSet::new(),
                 by_address: HashMap::new(),
                 written: HashSet::new(),
                 image_views: 0,
+                draws_views: 0,
                 probes_left: 0,
                 probed: 0,
                 probed_descriptions: HashSet::new(),
@@ -799,10 +852,11 @@ impl DrawResolver {
         self.inner.lock().unwrap().no_heap_records = true;
     }
 
-    /// Gives a compute dispatch no commit learned from an earlier stop, as
-    /// a region or in its table, as before docs/shader-draw-form.md §12.4
-    /// step 56 (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`), to compare against;
-    /// the wide entry still reports the address and the lines still say it.
+    /// Gives a compute dispatch or a draw no commit learned from an earlier
+    /// stop, as a region or in its table, as before docs/shader-draw-form.md
+    /// §12.4 step 56 (`ANACONDA_LEARNED_REGIONS_NOT_GIVEN`), to compare
+    /// against; the entries still report the address and the lines still say
+    /// it.
     pub fn give_no_learned_regions(&self) {
         self.inner.lock().unwrap().no_learned = true;
     }
@@ -845,6 +899,11 @@ impl DrawResolver {
     /// given for it, without waiting, as [`DrawResolver::draw_regions`].
     pub fn learned_counts(&self) -> Option<LearnedCounts> {
         if_free(&self.inner, |inner| inner.learned_counts)
+    }
+
+    /// The same of draws and the tables they share.
+    pub fn draws_learned_counts(&self) -> Option<LearnedCounts> {
+        if_free(&self.inner, |inner| inner.draws_learned)
     }
 
     /// The descriptor of `target`'s view, made with its texture at first
@@ -929,7 +988,7 @@ impl DrawResolver {
         what: Subject,
         uses: &[ImageUse],
         sgprs: &[(u8, u32)],
-        (regions, low): (&[Region], usize),
+        (regions, low): ([&[Region]; 2], usize),
         read: u32,
     ) -> Vec<Option<GivenImage>> {
         let given = |image: &ImageUse| {
@@ -960,19 +1019,21 @@ impl DrawResolver {
     }
 
     /// The title address of the T# at `site` and its words, read there, for a
-    /// wave launched with `sgprs` and given `regions`, as
-    /// [`DrawResolver::images`] says, or why there are none.
+    /// wave launched with `sgprs` and given `regions`, its own and then its
+    /// learned commits, as [`DrawResolver::images`] says, or why there are
+    /// none.
     // shortcut: a load two T#s of a draw share is read for each; keep a
     // draw's dwords once the `T#s` time on the measure line asks for it.
     fn t_sharp(
         &self,
         site: &ImageSite,
         sgprs: &[(u8, u32)],
-        regions: &[Region],
+        regions: [&[Region]; 2],
         low: usize,
     ) -> Result<(u64, [u32; T_DWORDS]), String> {
         let spans = regions
-            .iter()
+            .into_iter()
+            .flatten()
             .map(|region| (region.base, u64::from(region.dwords) * DWORD_BYTES));
         let read = |at, count| self.title_words(at, count).map(|(_, dwords)| dwords);
         let at = image_address(sgprs, site, spans, low, read)?;
@@ -1164,28 +1225,22 @@ impl DrawResolver {
         start.ptr + (first * self.image_step) as u64
     }
 
-    /// The table a wide compute entry reads `commits` through: a raw view
-    /// of each in order, in the image heap until the next
-    /// [`Resolve::ran`], by its GPU handle. With none it takes no view and
+    /// The table learned commits are read through, from view `first` of the
+    /// image heap on: a raw view of the base and bytes of each of `views`,
+    /// which lie in its commit, in order, by its GPU handle. With none it
     /// still gives a handle, as the root signature declares the table.
     // shortcut: every dispatch makes its views anew; keep a program's for
     // the execute once a run's `tables` time asks for it.
-    fn commit_table(
-        &self,
-        inner: &mut Inner,
-        what: Subject,
-        commits: &[Opened],
-    ) -> Result<u64, Unresolved> {
-        let first = inner.views_taken(what, commits.len())?;
-        for (n, commit) in commits.iter().enumerate() {
+    fn commit_table(&self, first: usize, views: &[(&Opened, (u64, u64))]) -> u64 {
+        for (n, &(commit, span)) in views.iter().enumerate() {
             let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
                 Format: DXGI_FORMAT_R32_TYPELESS,
                 ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
                 Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
                 Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
                     Buffer: D3D12_BUFFER_SRV {
-                        FirstElement: commit.at / DWORD_BYTES,
-                        NumElements: commit_region(commit.span()).dwords,
+                        FirstElement: commit.offset(span.0) / DWORD_BYTES,
+                        NumElements: commit_region(span).dwords,
                         StructureByteStride: 0,
                         Flags: D3D12_BUFFER_SRV_FLAG_RAW,
                     },
@@ -1195,10 +1250,11 @@ impl DrawResolver {
             // SAFETY: the buffer, the description and the heap slot outlive
             // the call; the commit lies inside the buffer from `at`, which
             // is a multiple of the 64 KiB a buffer or a pool page is placed
-            // at, so of a raw view's 16 bytes.
+            // at, so of a raw view's 16 bytes, and so does a view's start in
+            // it.
             unsafe { (self.device).CreateShaderResourceView(&commit.buffer, Some(&desc), handle) };
         }
-        Ok(self.table_at(first))
+        self.table_at(first)
     }
 
     /// The learned `commits` `what`'s dispatch, given the regions `given`,
@@ -1232,17 +1288,88 @@ impl DrawResolver {
                 eprintln!("[graphics] resolve: {line}");
             }
         }
-        let open = |commit: HeldCommit| {
-            let at = commit.base;
-            self.walked_region(
-                at,
-                |i| &mut i.read_opens_refused,
-                Said::LearnedCommit,
-                || self.read_opened(at),
-            )
+        let commits = table.commits.iter();
+        commits.filter_map(|c| self.learned_commit(c)).collect()
+    }
+
+    /// A learned commit opened for reading; `None`, said once, for one that
+    /// does not open.
+    fn learned_commit(&self, commit: &HeldCommit) -> Option<Opened> {
+        let open = || self.read_opened(commit.base);
+        self.walked_region(
+            commit.base,
+            |i| &mut i.read_opens_refused,
+            Said::LearnedCommit,
+            open,
+        )
+        .ok()
+    }
+
+    /// The held commits that stops of draws named, for the entries of `what`
+    /// that learn (docs/shader-draw-form.md §12.4 step 134): one table for
+    /// the draws of an execute, whatever regions each is given, as draws
+    /// write no region but the one their vertices store to, whose reads
+    /// beside the store `Hatch::VertexStoreAssumed` counts. Made again once a
+    /// twin was let go of: work recorded since writes the title's memory under
+    /// it, where later draws must read. Takes the held lock, then `inner`,
+    /// never both.
+    fn draws_table(&self, what: Subject) -> Result<DrawsTable, Unresolved> {
+        // Before any commit opens, so a twin let go of meanwhile has the next
+        // draw make it again.
+        let twins_let_go = self.held.lock().unwrap().twins_let_go();
+        let learned = {
+            let inner = self.inner.lock().unwrap();
+            let made = inner.draws_table.as_ref();
+            if let Some(table) = made.filter(|table| table.twins_let_go == twins_let_go) {
+                return Ok(table.clone());
+            }
+            inner.learned_by(Learner::Draws)
         };
-        let commits = table.commits.into_iter();
-        commits.filter_map(|commit| open(commit).ok()).collect()
+        let started = Instant::now();
+        let (commits, forgotten) = {
+            let held = self.held.lock().unwrap();
+            held_commits(&learned, |at| held.commit_of(at))
+        };
+        let opened: Vec<_> = (commits.iter())
+            .filter_map(|commit| self.learned_commit(commit))
+            .collect();
+        let spans: Vec<_> = opened.iter().map(Opened::span).collect();
+        let mut inner = self.inner.lock().unwrap();
+        for base in forgotten {
+            inner.learned.forget(Learner::Draws, base);
+        }
+        // With no room left a table leaves commits out and refuses no draw:
+        // most draws reach none of them.
+        let room = DRAWS_TABLE_VIEWS - inner.draws_views;
+        let DrawsViews { views, left_out } = draws_views(&spans, DRAWS_LEARNED.min(room));
+        let of: Vec<_> = views.iter().map(|&(n, span)| (&opened[n], span)).collect();
+        let table = self.commit_table(IMAGE_VIEWS + inner.draws_views, &of);
+        inner.draws_views += of.len();
+        let spans: Arc<[_]> = views.iter().map(|&(_, span)| span).collect();
+        let headers: Arc<[_]> = spans.iter().map(|&span| commit_region(span)).collect();
+        let at = inner
+            .launch
+            .write(&learned_list(&headers, DRAWS_LEARNED))
+            .ok_or_else(|| inner.arguments_refused(what, ArgumentsRefusal::LaunchRing))?;
+        let list = inner.launch.address + at;
+        let commit_at = |(commit, _): &(&Opened, _)| commit.gpu_address(commit.base);
+        let mut read: Vec<_> = of.iter().map(commit_at).collect();
+        // Once a commit of several views.
+        read.dedup();
+        let counts = &mut inner.draws_learned;
+        counts.left_out += (commits.len() - opened.len() + left_out) as u64;
+        if !views.is_empty() {
+            counts.table(views.len(), started.elapsed(), Duration::ZERO);
+        }
+        let read = read.into();
+        let made = DrawsTable {
+            bound: DrawsLearned { table, list, read },
+            headers,
+            spans,
+            twins_let_go,
+        };
+        inner.draws_table = Some(made.clone());
+        Ok(made)
     }
 
     /// Logs, once per description, each table `draw` binds: the committed
@@ -1474,9 +1601,12 @@ impl DrawResolver {
         key: fn(u64) -> Said,
         open: impl FnOnce() -> Result<R, RegionRefusal>,
     ) -> Result<R, RegionRefusal> {
-        let commit = self.held.lock().unwrap().region_of(at);
-        let commit = commit.ok_or(RegionRefusal::NotHeld(at))?;
-        if !refused(&mut self.inner.lock().unwrap()).try_now(commit) {
+        let (commit, committed) = {
+            let held = self.held.lock().unwrap();
+            let commit = held.region_of(at).ok_or(RegionRefusal::NotHeld(at))?;
+            (commit, held.last_committed(commit.0))
+        };
+        if !refused(&mut self.inner.lock().unwrap()).try_now(commit, committed) {
             return Err(RegionRefusal::NotOpened(format!(
                 "the commit {:#x}+{:#x} did not open before and is skipped for a while",
                 commit.0, commit.1
@@ -1484,7 +1614,7 @@ impl DrawResolver {
         }
         open().inspect_err(|why| {
             let mut inner = self.inner.lock().unwrap();
-            refused(&mut inner).failed(commit);
+            refused(&mut inner).failed(commit, committed);
             let said = inner.said.first(key(commit.0), |key| {
                 format!(
                     "{key}+{:#x} not given: {why}; skipped for its next {SKIPPED_TRIES} tries",
@@ -1667,7 +1797,7 @@ impl DrawResolver {
         draw: &Bindings,
         launch: &Launch,
         slots: &StageSlots,
-        (sgprs, written): (&[(u8, u32)], Option<&BufferSite>),
+        written: Option<Stores<'_>>,
         [root, table]: [ReadRegion; 2],
     ) -> Result<WideGiven, Unresolved> {
         let refused = |why| {
@@ -1701,7 +1831,7 @@ impl DrawResolver {
         // stages read there what it held before: one of the two
         // `Hatch::VertexStoreAssumed` counts.
         let written = written.and_then(|site| {
-            let region = self.written_region(sgprs, site, &given, &buffers);
+            let region = self.written_region(site, &given, &buffers);
             region
                 .inspect_err(|why| self.written_not_given(draw.description, why))
                 .ok()
@@ -1738,15 +1868,14 @@ impl DrawResolver {
     /// The region of title memory a draw's vertices store to
     /// (docs/shader-draw-form.md §12.4 step 130): the held commit in which
     /// the buffer starts whose V# `site` finds, for waves launched with
-    /// `sgprs` and given the regions `given` and then those of `buffers`,
-    /// opened to write. Or why there is none, among them a V# in a
-    /// descriptor whose last view the host did not serve, which names
-    /// another buffer than the title's. Lanes that reach the store then
-    /// stop, counted.
+    /// `sgprs` and given the regions `given`, then those of `buffers` and,
+    /// where their entry `learns`, the commits draws learned, opened to write.
+    /// Or why there is none, among them a V# in a descriptor whose last view
+    /// the host did not serve, which names another buffer than the title's.
+    /// Lanes that reach the store then stop, counted.
     fn written_region(
         &self,
-        sgprs: &[(u8, u32)],
-        site: &BufferSite,
+        (sgprs, site, learns): Stores<'_>,
         given: &[GivenRegion<ReadRegion>],
         buffers: &[SlotBuffer],
     ) -> Result<WrittenRegion, String> {
@@ -1755,6 +1884,10 @@ impl DrawResolver {
             let at = buffers.iter().map(|buffer| buffer.view.address);
             at.filter_map(|at| held.region_of(at)).collect()
         };
+        let learned = learns.then(|| self.draws_spans());
+        let named = named
+            .into_iter()
+            .chain(learned.iter().flat_map(|l| l.iter().copied()));
         // A buffer's commit answers no 32-bit address here, which at worst
         // finds no region.
         let spans = given.iter().map(|g| read_span(&g.region)).chain(named);
@@ -1771,6 +1904,25 @@ impl DrawResolver {
         let (base, len) = written_span(&region);
         let buffer = self.held.lock().unwrap().writer(&self.device, base)?;
         Ok(WrittenRegion { buffer, base, len })
+    }
+
+    /// [`Inner::draws_spans`], found once an execute. Takes `inner`, then the
+    /// held lock, never both.
+    fn draws_spans(&self) -> Arc<[(u64, u64)]> {
+        let learned = {
+            let inner = self.inner.lock().unwrap();
+            if let Some(spans) = &inner.draws_spans {
+                return spans.clone();
+            }
+            inner.learned_by(Learner::Draws)
+        };
+        let spans: Arc<[_]> = {
+            let held = self.held.lock().unwrap();
+            let held = learned.iter().filter_map(|&at| held.region_of(at));
+            held.collect()
+        };
+        self.inner.lock().unwrap().draws_spans = Some(spans.clone());
+        spans
     }
 
     /// Says `why` the vertices of a draw of `description` are given no region
@@ -2001,27 +2153,35 @@ fn heap_span(heap: ViewHeap) -> Span {
     }
 }
 
-/// The dwords a wave may read in a region of `len` bytes, or `None` when
-/// it is over 4 GiB: a 32-bit address names one byte only in a region of
-/// under 4 GiB (`anaconda_wave::memory::widened`).
-/// Where the vertex, pixel and geometry stop slots start in the piece at
-/// `stops` holding `slots` of each, in that order. A stage with no slots
-/// (no pixel entry, §12.4 step 27, or no geometry entry) gets the base:
-/// one past the slots before it may lie past the piece, and a root UAV
-/// must lie inside its buffer. Nothing reads it then.
-fn stage_stops(stops: u64, [vertex, pixel, geometry]: [usize; 3]) -> [u64; 3] {
-    let at = |before: usize, slots: usize| {
-        if slots == 0 {
-            stops
-        } else {
-            stops + before as u64 * DWORD_BYTES
-        }
-    };
-    [stops, at(vertex, pixel), at(vertex + pixel, geometry)]
+/// The dword each stage's `stops` buffer starts at in their piece, and the
+/// piece's dwords: each stage's `slots` in order, followed by
+/// [`MISS_DWORDS`] where the stage `reports` the address of a load it was not
+/// given.
+fn piece_parts(slots: [usize; 3], reports: [bool; 3]) -> ([usize; 3], usize) {
+    let mut end = 0;
+    let starts = std::array::from_fn(|stage| {
+        let start = end;
+        end += slots[stage] + if reports[stage] { MISS_DWORDS } else { 0 };
+        start
+    });
+    (starts, end)
+}
+
+/// The address of each stage's `stops` buffer in the piece at `stops`, where
+/// those of `slots` start at the dwords `starts` ([`piece_parts`]). A stage
+/// with no slots (no pixel entry, §12.4 step 27, or no geometry entry) gets
+/// the base: one past the slots before it may lie past the piece, and a root
+/// UAV must lie inside its buffer. Nothing reads it then.
+fn stage_stops(stops: u64, slots: [usize; 3], starts: [usize; 3]) -> [u64; 3] {
+    std::array::from_fn(|stage| match slots[stage] {
+        0 => stops,
+        _ => stops + starts[stage] as u64 * DWORD_BYTES,
+    })
 }
 
 /// The dwords of a region of `len` bytes as a dispatch is given them, or
-/// `None` over 4 GiB.
+/// `None` over 4 GiB: a 32-bit address names one byte only in a region of no
+/// more (`anaconda_wave::memory::widened`).
 pub(super) fn region_dwords(len: u64) -> Option<u32> {
     (len <= 1 << u32::BITS).then_some((len / DWORD_BYTES) as u32)
 }
@@ -2211,6 +2371,15 @@ impl Inner {
         Ok(first)
     }
 
+    /// The bases of the commits kept for `learner`, none while
+    /// [`Inner::no_learned`].
+    fn learned_by(&self, learner: Learner) -> Vec<u64> {
+        match self.no_learned {
+            true => Vec::new(),
+            false => self.learned.of(learner).to_vec(),
+        }
+    }
+
     /// `made`'s value, or `None` with its error logged the first time.
     fn logged_ok<T>(&mut self, made: Result<T, String>) -> Option<T> {
         made.map_err(|e| self.log_once(e)).ok()
@@ -2247,12 +2416,13 @@ struct Pending {
     what: Subject,
     /// The stage of each of its `stops` buffers, in their order.
     stages: [&'static str; 3],
-    /// Dwords of each `stops` buffer, in that order in the piece: a
+    /// The slots of each `stops` buffer, in that order in the piece: a
     /// draw's vertex, pixel and geometry ones, a dispatch's one.
     stop_slots: [usize; 3],
     /// What the first two buffers' slots count.
     stop_names: Arc<[Vec<String>; 2]>,
-    /// A dispatch's: what its piece says of loads not given.
+    /// A dispatch's, and that of a draw with an entry that learns: what its
+    /// piece says of loads not given.
     report: Option<StopReport>,
     /// What it runs, for the lines that name a failed list's last pieces
     /// ([`Resolve::pending_lines`], §12.4 step 61).
@@ -2279,21 +2449,23 @@ fn piece_name(piece: &Pending) -> String {
     }
 }
 
-/// What a made dispatch's stop piece says of loads it was not given
-/// (docs/shader-draw-form.md §12.4 step 56).
+/// What a made dispatch's or draw's stop piece says of loads it was not
+/// given (docs/shader-draw-form.md §12.4 steps 56 and 134).
 struct StopReport {
-    program: usize,
-    /// The slots that count a load not given.
-    not_given: Arc<[usize]>,
-    /// What it was given, when its entry is wide, so that the piece holds
-    /// [`MISS_DWORDS`] after its slots: the flag, then the address's low
-    /// and high halves; else `None`.
+    /// Whom it teaches.
+    learner: Learner,
+    /// The slots of each of the first two `stops` buffers that count a load
+    /// not given; `None` for a draw's entry that does not learn.
+    not_given: [Option<Arc<[usize]>>; 2],
+    /// What it was given, when its entries learn, so that each such buffer
+    /// holds [`MISS_DWORDS`] after its slots: the flag, then the address's
+    /// low and high halves; else `None`.
     given: Option<Given>,
 }
 
-/// A reported address: its program, the address, and what its dispatch was
-/// given.
-type Reported = (usize, u64, Given);
+/// A reported address: whom it teaches, whose stop it was, the address, and
+/// what that dispatch or draw was given.
+type Reported = (Learner, Subject, u64, Given);
 
 /// The address a report's [`MISS_DWORDS`] hold, if a wave wrote one.
 fn reported_address(miss: &[u32]) -> Option<u64> {
@@ -2304,7 +2476,56 @@ fn reported_address(miss: &[u32]) -> Option<u64> {
 }
 
 impl Pending {
-    /// One line for each stop reason `counts`, the piece read back, says
+    /// Whether each stage's buffer ends with an address it reports.
+    fn reports(&self) -> [bool; 3] {
+        match &self.report {
+            Some(report) if report.given.is_some() => {
+                let [first, second] = report.not_given.each_ref().map(Option::is_some);
+                [first, second, false]
+            }
+            _ => [false; 3],
+        }
+    }
+
+    /// The count of every slot, each stage's after the one before's, and the
+    /// address each stage's waves reported, from the `piece` read back.
+    fn split(&self, piece: &[u32]) -> (Vec<u32>, [Option<u64>; 3]) {
+        let reports = self.reports();
+        let (starts, _) = piece_parts(self.stop_slots, reports);
+        let mut counts = Vec::with_capacity(piece.len());
+        let reported = std::array::from_fn(|stage| {
+            let (slots, rest) = piece[starts[stage]..].split_at(self.stop_slots[stage]);
+            counts.extend_from_slice(slots);
+            let miss = reports[stage].then(|| &rest[..MISS_DWORDS])?;
+            reported_address(miss)
+        });
+        (counts, reported)
+    }
+
+    /// As [`Pending::split`], from its piece of `stops`.
+    fn read_back(&self, stops: &Ring) -> (Vec<u32>, [Option<u64>; 3]) {
+        let (_, dwords) = piece_parts(self.stop_slots, self.reports());
+        self.split(&stops.read(self.at, dwords))
+    }
+
+    /// The address each stage `reported` whose lanes stopped for a load not
+    /// given, by `counts`, the count of every slot. Of no other: a wave that
+    /// stopped for another reason may have missed a load the compiler asked
+    /// for anyway.
+    fn missed(&self, counts: &[u32], reported: [Option<u64>; 3]) -> Vec<Option<u64>> {
+        let (mut missed, mut from) = (Vec::new(), 0);
+        let not_given = self.report.iter().flat_map(|report| &report.not_given);
+        for ((not_given, slots), address) in not_given.zip(self.stop_slots).zip(reported) {
+            let stopped = |&slot: &usize| counts.get(from + slot).is_some_and(|&n| n != 0);
+            if not_given.iter().flat_map(|n| n.iter()).any(stopped) {
+                missed.push(address);
+            }
+            from += slots;
+        }
+        missed
+    }
+
+    /// One line for each stop reason `counts`, the count of every slot, says
     /// lanes reached, by stage, so a run ranks what waves hit first, with
     /// that reason's lane count; none when no stop was reached.
     fn reached(&self, counts: &[u32]) -> Vec<(String, u32)> {
@@ -2904,11 +3125,7 @@ impl Resolve for DrawResolver {
         // flags take; then the commits there now, under one held lock.
         let (refuse_unheld, no_heap_records, learned) = {
             let inner = self.inner.lock().unwrap();
-            let learned = if inner.no_learned {
-                Vec::new()
-            } else {
-                inner.learned.of(program).to_vec()
-            };
+            let learned = inner.learned_by(Learner::Program(program));
             (inner.refuse_unheld, inner.no_heap_records, learned)
         };
         let (learned, forgotten) = {
@@ -3165,7 +3382,7 @@ impl Resolve for DrawResolver {
             regions: given.iter().map(|g| written_span(&g.region)).collect(),
             table: in_table.then(|| table.iter().map(Opened::span).collect()),
         };
-        let read: Vec<_> = (told.table.iter().flatten())
+        let read: Vec<_> = (told.table.iter().flat_map(|table| table.iter()))
             .map(|&span| commit_region(span))
             .collect();
         // The waves load a T#'s address through the table too, where no
@@ -3174,7 +3391,7 @@ impl Resolve for DrawResolver {
             what,
             &facts.images,
             &sgprs,
-            (&[&regions[..], &read].concat(), regions.len()),
+            ([&regions[..], &read[..]], regions.len()),
             STATE_NON_PIXEL_SHADER_RESOURCE,
         );
         let mut inner = self.inner.lock().unwrap();
@@ -3193,7 +3410,11 @@ impl Resolve for DrawResolver {
         let wide = count == COMPUTE_REGIONS;
         let tabling = Instant::now();
         let learned = match wide {
-            true => Some(self.commit_table(&mut inner, what, &table)?),
+            true => {
+                let views: Vec<_> = table.iter().map(|commit| (commit, commit.span())).collect();
+                let first = inner.views_taken(what, views.len())?;
+                Some(self.commit_table(first, &views))
+            }
             false => None,
         };
         tabled += tabling.elapsed();
@@ -3228,7 +3449,7 @@ impl Resolve for DrawResolver {
             inner.learned_counts.table(table.len(), tabled, walked);
         }
         for base in forgotten {
-            inner.learned.forget(program, base);
+            inner.learned.forget(Learner::Program(program), base);
         }
         if inner.said.first_time(Said::Made(program)) {
             let more: Vec<_> = given
@@ -3320,8 +3541,8 @@ impl Resolve for DrawResolver {
             stop_slots: [slots, 0, 0],
             stop_names: facts.stop_names.clone(),
             report: Some(StopReport {
-                program,
-                not_given: facts.not_given_stops.clone(),
+                learner: Learner::Program(program),
+                not_given: [Some(facts.not_given_stops.clone()), None],
                 given: wide.then_some(told),
             }),
             targets: None,
@@ -3501,7 +3722,7 @@ impl Resolve for DrawResolver {
             .map(|&n| &inner.pending[n]);
         // A piece not pending is not known to have run: taken as stopped.
         piece.map_or(true, |p| {
-            let counts = inner.stops.read(p.at, p.stop_slots.iter().sum());
+            let (counts, _) = p.read_back(&inner.stops);
             stops_reached(&counts) != 0
         })
     }
@@ -3529,28 +3750,19 @@ impl Resolve for DrawResolver {
         let pending = std::mem::take(&mut inner.pending);
         inner.pending_at.clear();
         let mut read = StopsRead::default();
-        // The addresses wide dispatches reported, looked up with `inner`
-        // let go (§12.4 step 56).
+        // The addresses wide dispatches and draws that learn reported, looked
+        // up with `inner` let go (§12.4 steps 56 and 134).
         let mut misses = Vec::new();
         for draw in &pending {
-            let slots: usize = draw.stop_slots.iter().sum();
-            let counts = inner.stops.read(draw.at, slots);
+            let (counts, reported) = draw.read_back(&inner.stops);
             read += StopsRead::of(&counts, draw.stop_slots);
-            // Taken only when a slot of a load not given counted: a wave
-            // that stopped for another reason may have missed a load the
-            // compiler asked for anyway.
-            let report = draw.report.as_ref().filter(|report| {
-                (report.not_given.iter()).any(|&slot| counts.get(slot).is_some_and(|&c| c != 0))
-            });
-            match report.map(|report| (report.program, &report.given)) {
-                Some((program, Some(given))) => {
-                    let at = draw.at + slots as u64 * DWORD_BYTES;
-                    if let Some(address) = reported_address(&inner.stops.read(at, MISS_DWORDS)) {
-                        misses.push((program, address, given.clone()));
-                    }
+            for address in draw.missed(&counts, reported) {
+                match draw.report.as_ref().map(|r| (r.learner, &r.given)) {
+                    Some((learner, Some(given))) => misses.extend(
+                        address.map(|address| (learner, draw.what, address, given.clone())),
+                    ),
+                    _ => inner.learned_counts.default_stopped += 1,
                 }
-                Some((_, None)) => inner.learned_counts.default_stopped += 1,
-                None => {}
             }
             let lines = draw.reached(&counts);
             // Made only the first time: most draws and dispatches stop
@@ -3576,7 +3788,8 @@ impl Resolve for DrawResolver {
         // capture of any frame shows what that frame's draws wrote.
         inner.filled.clear();
         let execute = inner.executes;
-        inner.image_views = 0;
+        (inner.image_views, inner.draws_views) = (0, 0);
+        (inner.draws_table, inner.draws_spans) = (None, None);
         inner.launch.free(execute);
         inner.compute_launch.free(execute);
         inner.stops.free(execute);
@@ -3595,6 +3808,11 @@ impl Resolve for DrawResolver {
         if passed_log_mark(inner.learned_logged, counts.total()) {
             inner.learned_logged = counts.total();
             eprintln!("[graphics] replay: {counts}");
+        }
+        let counts = inner.draws_learned;
+        if passed_log_mark(inner.draws_learned_logged, counts.total()) {
+            inner.draws_learned_logged = counts.total();
+            eprintln!("[graphics] replay: {}", counts.draws_line());
         }
         drop(inner);
         // Once an execute, so at most one graphics create here (§12.4 step
@@ -3622,10 +3840,10 @@ impl Resolve for DrawResolver {
 
 impl DrawResolver {
     /// Learns the held commit at each address `misses` reported, by its
-    /// program and what its dispatch was given
-    /// (docs/shader-draw-form.md §12.4 step 56): one held lookup each,
-    /// with `inner` let go; a line once a program and outcome. Takes the
-    /// held lock, then `inner`, never both.
+    /// learner and what its dispatch or draw was given
+    /// (docs/shader-draw-form.md §12.4 steps 56 and 134): one held lookup
+    /// each, with `inner` let go; a line once a program or description and
+    /// outcome. Takes the held lock, then `inner`, never both.
     fn learn(&self, misses: Vec<Reported>) {
         if misses.is_empty() {
             return;
@@ -3634,24 +3852,26 @@ impl DrawResolver {
             let held = self.held.lock().unwrap();
             misses
                 .iter()
-                .map(|(_, at, _)| held.region_of(*at))
+                .map(|(_, _, at, _)| held.region_of(*at))
                 .collect()
         };
         let mut inner = self.inner.lock().unwrap();
-        for ((program, address, given), commit) in misses.into_iter().zip(commits) {
-            let miss = inner.learned.missed(program, address, &given, |_| commit);
-            inner.learned_counts.add(miss);
-            // Counted only when later dispatches are given it.
+        for ((learner, what, address, given), commit) in misses.into_iter().zip(commits) {
+            let miss = inner.learned.missed(learner, address, &given, |_| commit);
+            match learner {
+                Learner::Program(_) => inner.learned_counts.add(miss),
+                Learner::Draws => inner.draws_learned.add(miss),
+            }
+            // Counted only when later dispatches or draws are given it.
             inner.learned_unreported += u64::from(miss.taught() && !inner.no_learned);
             if inner
                 .said
-                .first_time(Said::Miss(program, std::mem::discriminant(&miss)))
+                .first_time(Said::Miss(what, std::mem::discriminant(&miss)))
             {
-                let kept = inner.learned.of(program).len();
+                let kept = inner.learned.of(learner).len();
                 eprintln!(
-                    "[graphics] resolve: {}: {}",
-                    Subject::Program(program),
-                    miss_line(address, miss, kept, given.most_kept())
+                    "[graphics] resolve: {what}: {}",
+                    miss_line(address, miss, kept, given.most_kept(learner))
                 );
             }
         }
@@ -3831,7 +4051,8 @@ impl DrawResolver {
             .as_deref()
             .map(|slots| {
                 let started = Instant::now();
-                let stores = (&sgprs[..], facts.written.as_ref());
+                let site = facts.written.as_ref();
+                let stores = site.map(|site| (&sgprs[..], site, facts.learns[0].is_some()));
                 let given = self.given_regions(draw, launch, slots, stores, first_two);
                 let took = started.elapsed();
                 self.inner.lock().unwrap().draw_regions.add(took);
@@ -3863,11 +4084,23 @@ impl DrawResolver {
             None => (regions.to_vec(), regions.len()),
         };
         let subject = Subject::Description(draw.description);
+        // After its regions: opening the one its vertices store to may let go
+        // of a twin this would read.
+        let learns = facts.learns.each_ref().map(Option::is_some);
+        let learned = match learns {
+            [false, false] => None,
+            _ => Some(self.draws_table(subject)?),
+        };
         let images = {
-            let of = |uses, state| self.images(subject, uses, &sgprs, (&read[..], low), state);
+            let of = |stage: usize, state| {
+                let learned = learned.as_ref().filter(|_| learns[stage]);
+                let headers = learned.map_or(&[][..], |learned| &learned.headers);
+                let (uses, given) = (&facts.images[stage], [&read[..], headers]);
+                self.images(subject, uses, &sgprs, (given, low), state)
+            };
             [
-                of(&facts.images[0], STATE_NON_PIXEL_SHADER_RESOURCE),
-                of(&facts.images[1], STATE_PIXEL_SHADER_RESOURCE),
+                of(0, STATE_NON_PIXEL_SHADER_RESOURCE),
+                of(1, STATE_PIXEL_SHADER_RESOURCE),
             ]
         };
         let [vertex_words, pixel_words] = [0, 1].map(|stage: usize| image_words(&images[stage]));
@@ -3891,7 +4124,7 @@ impl DrawResolver {
         for (block, _) in &mut blocks {
             give_images(block, 1, &vertex_words, &pixel_words);
         }
-        let slots = facts.stop_slots.iter().sum();
+        let (starts, stop_dwords) = piece_parts(facts.stop_slots, [learns[0], learns[1], false]);
         let mut inner = self.inner.lock().unwrap();
         // Made before any ring space is taken: it is what can fail.
         let waves = match (work, wave_dwords) {
@@ -3924,7 +4157,7 @@ impl DrawResolver {
         }
         let stops_at = inner
             .stops
-            .write(&vec![0; slots])
+            .write(&vec![0; stop_dwords])
             .ok_or_else(|| inner.arguments_refused(subject, ArgumentsRefusal::StopsRing))?;
         let first_made = inner.logged.insert(made);
         if first_made {
@@ -3973,7 +4206,14 @@ impl DrawResolver {
             stages: DRAW_STAGES,
             stop_slots: facts.stop_slots,
             stop_names: facts.stop_names.clone(),
-            report: None,
+            report: learned.as_ref().map(|learned| StopReport {
+                learner: Learner::Draws,
+                not_given: facts.learns.clone(),
+                given: Some(Given {
+                    regions: read.iter().map(|&region| read_span(&(0, region))).collect(),
+                    table: Some(learned.spans.clone()),
+                }),
+            }),
             targets: Some(draw.targets.len()),
             first_made,
         });
@@ -4017,7 +4257,7 @@ impl DrawResolver {
         // The target replay fills is this draw's first, not the one shown.
         let fill = inner.fill && placeholder && first.is_some_and(|key| inner.filled.insert(key));
         let [vertex_stops, pixel_stops, geometry_stops] =
-            stage_stops(inner.stops.address + stops_at, facts.stop_slots);
+            stage_stops(inner.stops.address + stops_at, facts.stop_slots, starts);
         // A mesh draw of 0 groups has no pass, so no block: the ring's base
         // stands in, as nothing reads it.
         let launch = launches
@@ -4053,6 +4293,7 @@ impl DrawResolver {
                 given.walked.ended(|end| end != WalkEnd::Whole) as u64
             }),
             written: given.and_then(|given| Some(given.written?.1)),
+            learned: learned.map(|learned| learned.bound),
         };
         Ok((arguments, waves.map(|waves| (waves, launches))))
     }
@@ -4099,8 +4340,9 @@ pub(super) mod tests {
     use crate::gpu::draw::{
         compile, compute_pipeline, compute_root_signature, COMPUTE_IMAGE_ROOT, COMPUTE_WAVES_ROOT,
     };
-    use crate::gpu::tiles::{read_back, run_once, HostPages};
+    use crate::gpu::tiles::{read_back, run_once, HostPages, TILE_BYTES};
     use crate::gpu::timeline::tests::warp;
+    use crate::gpu::title_memory::TitleHeaps;
     use anaconda_harness::require_gpu;
     use anaconda_memory::list::barrier::{HostBarrier, STATE_TEXTURE_READ};
     use anaconda_memory::list::shader_view::fixture::{
@@ -4109,9 +4351,13 @@ pub(super) mod tests {
     };
     use anaconda_memory::list::shader_view::TextureView;
     use anaconda_memory::list::target::{fixture, READ_ONLY_DEPTH};
+    use anaconda_memory::GpuMemory;
     use anaconda_shader::{
         IMAGE_REGISTER, INTEGER_IMAGE_REGISTER, PROFILE, WRITABLE_IMAGE_REGISTER,
         WRITABLE_INTEGER_IMAGE_REGISTER,
+    };
+    use windows::Win32::System::Memory::{
+        VirtualAlloc, VirtualFree, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
     };
 
     pub(in crate::gpu) struct NoDescriptions;
@@ -4968,11 +5214,12 @@ pub(super) mod tests {
             base: 0x7d_0000_0000,
             len: 0x100,
         };
-        let commits = |commits: &[Opened]| {
+        let commits = |views: &[(&Opened, (u64, u64))]| {
             let inner = &mut resolver.inner.lock().unwrap();
-            resolver.commit_table(inner, Subject::Program(0), commits)
+            let first = inner.views_taken(Subject::Program(0), views.len())?;
+            Ok::<_, Unresolved>(resolver.commit_table(first, views))
         };
-        let commit = std::slice::from_ref(&commit);
+        let commit = &[(&commit, commit.span())];
         assert!(matches!(commits(commit), Err(Unresolved::Arguments)));
         assert_eq!(commits(&[]), Ok(resolver.table_at(IMAGE_VIEWS)));
         resolver.ran();
@@ -4980,6 +5227,133 @@ pub(super) mod tests {
         assert_eq!(resolver.inner.lock().unwrap().image_views, 1);
         resolver.ran();
         assert_eq!(table(&[image(false)]).unwrap(), first);
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 step 134): with no
+    /// view left for it a draw that learns gets a table of no commit, each one
+    /// left out counted, and is not refused; the next execute's gets the one
+    /// held and takes no view of the images, and is given the same again,
+    /// while the base of one no longer held is forgotten; and a twin let go of
+    /// has the next draw make it again.
+    #[test]
+    fn draws_share_one_table_with_views_of_its_own() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let pages = HostPages::new(1).unwrap();
+        let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), BTreeSet::new())
+            .unwrap();
+        let held = (pages.at() as u64, TILE_BYTES);
+        heaps.commit(held.0, held.1).unwrap();
+        let resolver = heaps.resolver().unwrap();
+        // Two dwords of it, and one in a commit the title freed since.
+        let freed = (0x7d_0000_0000, TILE_BYTES);
+        for (at, commit) in [(held.0 + 8, held), (freed.0, freed)] {
+            let given = Given::default();
+            let mut inner = resolver.inner.lock().unwrap();
+            let learned = &mut inner.learned;
+            let miss = learned.missed(Learner::Draws, at, &given, |_| Some(commit));
+            assert!(miss.taught());
+        }
+        let table = || resolver.draws_table(Subject::Description(0)).unwrap();
+        let counts = || {
+            let counts = resolver.draws_learned_counts().unwrap();
+            (counts.tables.count, counts.views, counts.left_out)
+        };
+        let end = IMAGE_VIEWS + DRAWS_TABLE_VIEWS;
+        resolver.inner.lock().unwrap().draws_views = DRAWS_TABLE_VIEWS;
+        let empty = table();
+        assert_eq!(empty.bound.table, resolver.table_at(end));
+        assert!(empty.spans.is_empty() && empty.bound.read.is_empty());
+        assert_eq!(counts(), (0, 0, 1));
+        let learned = |resolver: &DrawResolver| {
+            let inner = resolver.inner.lock().unwrap();
+            inner.learned.of(Learner::Draws).to_vec()
+        };
+        assert_eq!(learned(resolver), [held.0], "the freed one is forgotten");
+        assert_eq!(resolver.draws_spans()[..], [held]);
+        resolver.ran();
+        // Whose last view an image takes.
+        resolver.inner.lock().unwrap().image_views = IMAGE_VIEWS - 1;
+        let first = table();
+        assert_eq!(first.bound.table, resolver.table_at(IMAGE_VIEWS));
+        let image = [image_use(Shape::Plane, false, false)];
+        let images = {
+            let inner = &mut resolver.inner.lock().unwrap();
+            resolver.image_table(inner, Subject::Program(0), &image, &[None])
+        };
+        assert!(images.is_ok());
+        assert_eq!(first.spans[..], [held]);
+        assert_eq!(first.headers[..], [commit_region(held)]);
+        assert_eq!(first.bound.read.len(), 1);
+        assert_eq!(counts(), (1, 1, 1));
+        assert_eq!(table().bound, first.bound, "the same one");
+        assert_eq!(counts(), (1, 1, 1));
+        let mut inner = resolver.inner.lock().unwrap();
+        inner.draws_table.as_mut().unwrap().twins_let_go += 1;
+        drop(inner);
+        let second = table().bound;
+        assert_ne!(second.list, first.bound.list);
+        assert_eq!(second.table, resolver.table_at(IMAGE_VIEWS + 1));
+        assert_eq!(counts(), (2, 2, 1));
+        resolver.give_no_learned_regions();
+        resolver.ran();
+        assert!(table().spans.is_empty());
+        assert_eq!(counts(), (2, 2, 1));
+    }
+
+    /// What this proves (docs/shader-draw-form.md §12.4 steps 52 and 134): a
+    /// learned commit that did not open, as half of its allocation was only
+    /// reserved, is left out of the draws' table, and is in the first one made
+    /// after the title committed the rest, not skipped for the tries left; nor
+    /// is the commit of another reserve made where that one was, later.
+    #[test]
+    fn a_learned_commit_is_tried_again_once_more_of_it_is_committed() {
+        let gpu = Arc::new(require_gpu!(warp()));
+        let heaps = TitleHeaps::new(gpu.device().clone())
+            .with_draw_resolve(gpu.clone(), Arc::new(NoDescriptions), BTreeSet::new())
+            .unwrap();
+        let half = TILE_BYTES as usize;
+        let reserve = |at: Option<*const std::ffi::c_void>| {
+            // SAFETY: a reserve of this test's own, freed below.
+            unsafe { VirtualAlloc(at, 2 * half, MEM_RESERVE, PAGE_READWRITE) }
+        };
+        let room = reserve(None);
+        let held = (room as u64, 2 * TILE_BYTES);
+        let commit = |bytes| {
+            // SAFETY: pages of that reserve.
+            let at = unsafe { VirtualAlloc(Some(room), bytes, MEM_COMMIT, PAGE_READWRITE) };
+            assert_eq!(at, room);
+            heaps.commit(held.0, bytes as u64).unwrap();
+        };
+        commit(half);
+        let resolver = heaps.resolver().unwrap();
+        {
+            let learned = &mut resolver.inner.lock().unwrap().learned;
+            let given = Given::default();
+            let miss = learned.missed(Learner::Draws, held.0, &given, |_| Some(held));
+            assert!(miss.taught());
+        }
+        let spans = || {
+            resolver.ran();
+            resolver.draws_table(Subject::Description(0)).unwrap().spans
+        };
+        // SAFETY: that reserve, over which a release leaves no heap open.
+        let free = || unsafe { VirtualFree(room, 0, MEM_RELEASE) }.is_ok();
+        let another = || {
+            assert!(heaps.release(held.0, 0, &mut &free));
+            assert_eq!(reserve(Some(room)), room);
+        };
+        assert!(spans().is_empty());
+        commit(2 * half);
+        assert_eq!(spans()[..], [held]);
+        another();
+        commit(half);
+        assert!(spans().is_empty());
+        another();
+        commit(2 * half);
+        assert_eq!(spans()[..], [held]);
+        drop(heaps);
+        assert!(free());
     }
 
     /// What this proves: a T# of a resource never bound as a target finds
@@ -5219,12 +5593,73 @@ pub(super) mod tests {
     #[test]
     fn a_stage_with_no_stop_slots_points_inside_the_piece() {
         let s = 0x1000;
-        assert_eq!(stage_stops(s, [3, 2, 1]), [s, s + 12, s + 20]);
+        let at = |slots, reports| stage_stops(s, slots, piece_parts(slots, reports).0);
+        let none = [false; 3];
+        assert_eq!(at([3, 2, 1], none), [s, s + 12, s + 20]);
         // No pixel entry: its slots and the geometry's would start one
         // past the vertex slots, past a piece of 3.
-        assert_eq!(stage_stops(s, [3, 0, 0]), [s, s, s]);
-        assert_eq!(stage_stops(s, [3, 0, 1]), [s, s, s + 12]);
-        assert_eq!(stage_stops(s, [3, 2, 0]), [s, s + 12, s]);
+        assert_eq!(at([3, 0, 0], none), [s, s, s]);
+        assert_eq!(at([3, 0, 1], none), [s, s, s + 12]);
+        assert_eq!(at([3, 2, 0], none), [s, s + 12, s]);
+        // The three dwords of an address after the slots of each stage that
+        // reports one.
+        assert_eq!(piece_parts([3, 2, 1], none), ([0, 3, 5], 6));
+        let vertex = [true, false, false];
+        assert_eq!(piece_parts([3, 2, 1], vertex), ([0, 6, 8], 9));
+        assert_eq!(at([3, 2, 1], vertex), [s, s + 24, s + 32]);
+        assert_eq!(at([3, 0, 0], vertex), [s, s, s]);
+        let both = [true, true, false];
+        assert_eq!(piece_parts([3, 2, 1], both), ([0, 6, 11], 12));
+    }
+
+    #[test]
+    fn a_stage_reports_its_address_only_where_a_load_not_given_stopped_it() {
+        let learns = |slots: &[usize]| Some(Arc::from(slots));
+        let pending = |not_given, given| Pending {
+            at: 0,
+            what: Subject::Description(7),
+            work: PieceWork::Draw {
+                vertices: 3,
+                instances: 1,
+            },
+            stages: DRAW_STAGES,
+            stop_slots: [3, 2, 1],
+            stop_names: Arc::default(),
+            report: Some(StopReport {
+                learner: Learner::Draws,
+                not_given,
+                given,
+            }),
+            targets: Some(1),
+            first_made: false,
+        };
+        let given = Some(Given::default());
+        // Vertex slots, its address, pixel slots, its address, geometry slot.
+        let both = pending([learns(&[2]), learns(&[0, 1])], given.clone());
+        let piece = [0, 0, 5, 1, 0x40, 0x2, 0, 7, 1, 0x80, 0x3, 9];
+        let (counts, reported) = both.split(&piece);
+        assert_eq!(counts, [0, 0, 5, 0, 7, 9]);
+        assert_eq!(reported, [Some(0x2_0000_0040), Some(0x3_0000_0080), None]);
+        assert_eq!(
+            both.missed(&counts, reported),
+            [Some(0x2_0000_0040), Some(0x3_0000_0080)]
+        );
+        // The vertex entry stopped for another reason, and the pixel's only
+        // stopped in the slot of the same number of the stage before it.
+        let counts = [0, 5, 0, 0, 0, 9];
+        assert!(both.missed(&counts, reported).is_empty());
+        let counts = [1, 1, 0, 0, 0, 0];
+        assert!(both.missed(&counts, reported).is_empty());
+        // Only the pixel entry learns: the vertex buffer has no address.
+        let pixel = pending([None, learns(&[1])], given);
+        let (counts, reported) = pixel.split(&[0, 0, 5, 0, 7, 1, 0x80, 0x3, 9]);
+        assert_eq!(counts, [0, 0, 5, 0, 7, 9]);
+        assert_eq!(reported, [None, Some(0x3_0000_0080), None]);
+        assert_eq!(pixel.missed(&counts, reported), [Some(0x3_0000_0080)]);
+        // A dispatch's default entry has no address, and is counted.
+        let default = pending([learns(&[2]), None], None);
+        let (counts, reported) = default.split(&[0, 0, 5, 0, 7, 9]);
+        assert_eq!(default.missed(&counts, reported), [None]);
     }
 
     #[test]

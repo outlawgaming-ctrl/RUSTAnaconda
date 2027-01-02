@@ -45,8 +45,8 @@ pub const MESH_TIERS_SWITCH: &str = "ANACONDA_MESH_TIERS";
 /// Switch leaving a wide compute entry's job in its program's tier, as
 /// before docs/shader-draw-form.md §12.4 step 56.
 pub const WIDE_ENTRY_NOT_FIRST_SWITCH: &str = "ANACONDA_WIDE_ENTRY_NOT_FIRST";
-/// Switch giving a compute dispatch no commit learned from an earlier
-/// stop, as before docs/shader-draw-form.md §12.4 step 56.
+/// Switch giving a compute dispatch or a draw no commit learned from an
+/// earlier stop, as before docs/shader-draw-form.md §12.4 step 56.
 pub const LEARNED_REGIONS_NOT_GIVEN_SWITCH: &str = "ANACONDA_LEARNED_REGIONS_NOT_GIVEN";
 /// Switch refusing a mesh draw whose targets are the signature every
 /// device loss followed (docs/shader-draw-form.md §12.4 step 64); on by
@@ -201,9 +201,9 @@ pub struct Options {
     /// first in the compile queue, from [`WIDE_ENTRY_NOT_FIRST_SWITCH`]
     /// (docs/shader-draw-form.md §12.4 step 56).
     pub wide_entry_not_first: bool,
-    /// Whether a compute dispatch is given no commit learned from an
-    /// earlier stop, from [`LEARNED_REGIONS_NOT_GIVEN_SWITCH`]
-    /// (docs/shader-draw-form.md §12.4 step 56).
+    /// Whether a compute dispatch or a draw is given no commit learned from
+    /// an earlier stop, from [`LEARNED_REGIONS_NOT_GIVEN_SWITCH`]
+    /// (docs/shader-draw-form.md §12.4 steps 56 and 134).
     pub learned_regions_not_given: bool,
     /// Whether a mesh draw whose targets are the signature every device
     /// loss followed is refused, from [`MESH_FAULT_GUARD_SWITCH`]

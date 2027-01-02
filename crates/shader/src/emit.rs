@@ -571,6 +571,12 @@ pub(crate) struct Emitter<'a> {
     /// they read (`Wave64::stores`, `crate::LaneLaunch::stores`): buffer
     /// stores are lowered, and no atomic.
     pub(crate) stores: bool,
+    /// Whether the waves, if given more regions than
+    /// [`COMPUTE_REGIONS_FIRST`], read commits that earlier stops named after
+    /// them, and report what they were not given (`crate::Lowered::learns`):
+    /// a compute program's, and a draw's whose launch names the view heap
+    /// (`crate::LaneLaunch::learns`).
+    pub(crate) learns: bool,
     /// The memory regions writable waves are given
     /// (`crate::COMPUTE_REGIONS_FIRST`, or `crate::COMPUTE_REGIONS` for a
     /// wide entry, §12.4 step 46); the stores and atomics reach each. Of
@@ -634,6 +640,7 @@ impl<'a> Emitter<'a> {
             barycentrics: None,
             writable: false,
             stores: false,
+            learns: false,
             regions: COMPUTE_REGIONS_FIRST,
             gather_assumed: None,
             gathers: false,
@@ -674,6 +681,7 @@ impl<'a> Emitter<'a> {
             barycentrics: self.barycentrics,
             writable: self.writable,
             stores: self.stores,
+            learns: self.learns,
             regions: self.regions,
             gather_assumed: self.gather_assumed,
             share_always: self.share_always,

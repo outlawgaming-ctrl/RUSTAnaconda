@@ -418,6 +418,7 @@ fn shape_pipeline<'a>(
         launch: Err(LaunchRefusal::NotRead),
         stop_slots: [0; 3],
         stop_names: [&[], &[]],
+        learns: [None; 2],
         fetch: None,
         interpolates: false,
         images: [&[], &[]],

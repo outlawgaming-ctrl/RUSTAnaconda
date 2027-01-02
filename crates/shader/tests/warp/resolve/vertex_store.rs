@@ -13,7 +13,7 @@ use std::sync::atomic::AtomicBool;
 /// descriptor is in slot 0 of table 1, and exports it. The table's low half
 /// is in s14. Synthetic encodings.
 #[rustfmt::skip]
-const STORES_VERTEX: &[u32] = &[
+pub(super) const STORES_VERTEX: &[u32] = &[
     0xbe80_0308, // s_mov_b32 s0, s8
     0x8801_ff09, 0x0001_0000, // s_or_b32 s1, s9, 0x10000
     0xbe82_03c1, // s_mov_b32 s2, -1
@@ -37,7 +37,7 @@ const STORES_VERTEX: &[u32] = &[
 const LOADED_AT: usize = 9;
 const THROUGH_BUFFER: [u32; 2] = [0xf428_0102, 0xfa00_0000];
 const TABLE_SGPR: u8 = 14;
-const STORED_STRIDE: u32 = 16;
+pub(super) const STORED_STRIDE: u32 = 16;
 
 /// The descriptions: [`STORES_VERTEX`] with [`COLOUR_PIXEL`], the rows of
 /// both naming their tables' slots; it with the pixel shape, its rows naming
