@@ -10961,8 +10961,8 @@ compute, and drawn from what the waves exported.
      The resource may not lie at address 0, which now holds for method 19 too.
 
      The table of typed formats has 39 rows, where it had 12: each format
-     Direct3D takes for a typed buffer whose channels a wave reads in memory
-     order. Method 19 reads the same table, so its 31 refused calls over a
+     Direct3D takes for a typed buffer whose channels are of 8, 16 or 32 bits
+     in memory order. Method 19 reads the same table, so its 31 refused calls over a
      buffer that run 334 logged (formats 62, 57 and 50) are served as well.
 
      A typed read-only record keeps its element's bytes as its stride. That
@@ -11171,9 +11171,9 @@ compute, and drawn from what the waves exported.
 
      39 programs went into the corpus that compares the shaders with the
      interpreter: 20 that load and 19 that store. Under Wine, over vkd3d-proton
-     on a software Vulkan adapter, its 1,024 programs, compiled by FXC, leave
-     each wave as the interpreter does, and the 82 that write the memory too;
-     so do the 39 compiled by DXC. Two of the 39 were changed after that, for
+     on a software Vulkan adapter, its 1,024 programs (before the join with
+     steps 120 to 133), compiled by FXC, leave each wave as the interpreter
+     does, and the 82 that write the memory too; so do the 39 compiled by DXC. Two of the 39 were changed after that, for
      the review's first two rules, and run again, with the parts of the corpus
      that hold them; eight loads that share a function were run there by FXC.
      As the corpus grew and FXC takes longer over it, its tests went from 8
