@@ -1929,8 +1929,8 @@ pub const FLOWS: &[&[u32]] = &[
     ],
     // Through a bound of 0x102 bytes (OOB_SELECT 3): 16_UINT with an index
     // past it gives 0; then 16_16_UINT without one, of the last whole element
-    // within it or, where s4 is odd, the one after, which is refused
-    // (NOT_GIVEN), though its memory is given.
+    // within it or, where s4 is odd, the one 5 bytes on: past the bound
+    // (NOT_GIVEN, though its memory is given) before it is UNALIGNED.
     &[
         0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
         0xffff_ff00,
@@ -1940,12 +1940,50 @@ pub const FLOWS: &[&[u32]] = &[
         0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
         0x3101_4fac,
         0x8704_8104, // s_and_b32 s4, s4, 1
-        0x8f04_8204, // s_lshl_b32 s4, s4, 2
+        0x9304_8504, // s_mul_i32 s4, s4, 5
         0x7e02_0204, // v_mov_b32 v1, s4
         0xe858_2104, // tbuffer_load_format_x v6, v1, s[0:3], 0 format:[BUF_FMT_16_UINT] idxen offset:260
         0x8000_0601,
         0xe8d9_10fc, // tbuffer_load_format_xy v[4:5], v1, s[0:3], 0 format:[BUF_FMT_16_16_UINT] offen offset:252
         0x8000_0401,
+        ENDPGM,
+    ],
+    // The same 16_16_UINT with an index: where s4 is odd it starts within the
+    // bound and ends past it (ELEMENT_STRADDLES) before it is UNALIGNED.
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe82_03ff, // s_mov_b32 s2, 0x102
+        0x0000_0102,
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0x8704_8104, // s_and_b32 s4, s4, 1
+        0x9304_8504, // s_mul_i32 s4, s4, 5
+        0x7e04_0204, // v_mov_b32 v2, s4
+        0xe8d9_30fc, // tbuffer_load_format_xy v[4:5], v[1:2], s[0:3], 0 format:[BUF_FMT_16_16_UINT] idxen offen offset:252
+        0x8000_0401,
+        ENDPGM,
+    ],
+    // 32_UINT at byte 4 GiB, -16 and 16, of record 0: out of range, so 0, by a
+    // stride of 16 (OOB_SELECT 0) and then by a bound of 64 bytes (OOB_SELECT 3).
+    &[
+        0xbe80_03ff, // s_mov_b32 s0, 0xffffff00
+        0xffff_ff00,
+        0xbe81_03ff, // s_mov_b32 s1, 0x100001
+        0x0010_0001,
+        0xbe82_03c0, // s_mov_b32 s2, 64
+        0xbe83_03ff, // s_mov_b32 s3, 0x1014fac
+        0x0101_4fac,
+        0x7e02_0280, // v_mov_b32 v1, 0
+        0x7e04_02d0, // v_mov_b32 v2, -16
+        0xe8a0_3010, // tbuffer_load_format_x v4, v[1:2], s[0:3], 0 format:[BUF_FMT_32_UINT] idxen offen offset:16
+        0x8000_0401,
+        0xbe81_0381, // s_mov_b32 s1, 1
+        0xbe83_03ff, // s_mov_b32 s3, 0x31014fac
+        0x3101_4fac,
+        0xe8a0_3010, // tbuffer_load_format_x v5, v[1:2], s[0:3], 0 format:[BUF_FMT_32_UINT] idxen offen offset:16
+        0x8000_0501,
         ENDPGM,
     ],
     // The instruction's formats of the same channels, in order.
